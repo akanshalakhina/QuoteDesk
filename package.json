@@ -1,0 +1,13 @@
+{
+  "name": "dynamic-invoice-automation",
+  "version": "1.0.0",
+  "description": "Quote/invoice in under 60 minutes for service businesses with dynamic pricing. Cache -> rules -> AI pipeline to keep AI cost minimal.",
+  "main": "backend/server.js",
+  "scripts": {
+    "start": "node backend/server.js"
+  },
+  "optionalDependencies": {
+    "@anthropic-ai/sdk": "latest"
+  },
+  "engines": { "node": ">=18" }
+}

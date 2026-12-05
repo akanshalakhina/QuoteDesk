@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Invoice &amp; Dynamic Pricing Automation — System Architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --ink:#1a2233;
+  --ink2:#374151;
+  --mute:#5b667a;
+  --line:#d9e0ec;
+  --soft:#f5f7fb;
+  --navy:#13294b;
+  --blue:#1d4ed8;
+  --blue-soft:#eff4ff;
+  --teal:#0f766e;
+  --teal-soft:#eefaf8;
+  --rose:#be185d;
+  --rose-soft:#fdf2f7;
+  --amber:#b45309;
+  --amber-soft:#fffbeb;
+}
+
+*{box-sizing:border-box;min-width:0}
+body{
+  margin:0;
+  background:#f4f6f9;
+  color:var(--ink);
+  font:15px/1.62 "Inter",system-ui,-apple-system,"Segoe UI",sans-serif;
+}
+
+.page{
+  max-width:920px;
+  margin:28px auto;
+  background:#ffffff;
+  padding:42px 48px;
+  border:1px solid var(--line);
+  border-radius:8px;
+}
+
+/* Clean document title */
+.doc-title{
+  border-bottom:2px solid var(--navy);
+  padding-bottom:14px;
+  margin-bottom:20px;
+}
+.doc-title h1{
+  margin:0 0 8px;
+  font-size:26px;
+  line-height:1.22;
+  font-weight:700;
+  color:var(--navy);
+  letter-spacing:-0.015em;
+}
+.doc-title p.subtitle{
+  margin:0;
+  font-size:15px;
+  color:var(--ink2);
+  max-width:74ch;
+}
+
+/* Headings & text */
+h2{
+  margin:22px 0 8px;
+  font-size:18.5px;
+  line-height:1.25;
+  font-weight:700;
+  color:var(--navy);
+  border-bottom:1px solid var(--line);
+  padding-bottom:5px;
+}
+h3{
+  margin:14px 0 5px;
+  font-size:15px;
+  line-height:1.3;
+  font-weight:600;
+  color:var(--ink);
+}
+p{margin:0 0 10px;color:var(--ink2)}
+ul,ol{margin:6px 0 12px;padding-left:20px;color:var(--ink2)}
+li{margin:4px 0}
+li b{color:var(--ink)}
+
+/* Boxes & Grids */
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:10px 0 14px}
+@media(max-width:740px){
+  .page{padding:24px 20px;margin:0;border:0;border-radius:0}
+  .grid2{grid-template-columns:1fr}
+}
+
+.box{
+  border:1px solid var(--line);
+  border-radius:7px;
+  padding:13px 15px;
+  background:#fff;
+}
+.box h3{margin-top:0}
+
+.note{
+  background:var(--soft);
+  border-left:3.5px solid var(--navy);
+  padding:10px 14px;
+  border-radius:0 6px 6px 0;
+  margin:12px 0;
+  font-size:14px;
+  color:var(--ink2);
+}
+.note.teal{background:var(--teal-soft);border-left-color:var(--teal)}
+.note b{color:var(--ink)}
+
+/* Diagrams */
+.diagram-card{
+  border:1px solid var(--line);
+  border-radius:8px;
+  padding:14px 14px 10px;
+  background:#fff;
+  margin:12px 0 14px;
+}
+figure{margin:0}
+figcaption{
+  margin-top:8px;
+  font-size:12.5px;
+  color:var(--mute);
+  line-height:1.45;
+}
+svg.dia{width:100%;height:auto;display:block}
+
+/* Tables & Code */
+table{width:100%;border-collapse:collapse;font-size:13.5px;margin:8px 0 12px}
+th,td{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{background:var(--soft);font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;color:var(--mute)}
+tr:last-child td{border-bottom:0}
+.n{text-align:right;white-space:nowrap;font-family:"IBM Plex Mono",Consolas,monospace;font-size:12.5px}
+.nw{white-space:nowrap}
+code{
+  font:12.5px/1.4 "IBM Plex Mono",Consolas,monospace;
+  background:var(--soft);
+  padding:1px 5px;
+  border-radius:4px;
+  color:var(--ink);
+}
+.example-quote{
+  font-style:italic;
+  background:var(--soft);
+  border-left:2.5px solid var(--mute);
+  padding:7px 10px;
+  margin:6px 0 8px;
+  font-size:13px;
+  color:var(--ink2);
+}
+
+/* ================== PRINT RULES (NO HEADER, NO FOOTER) ================== */
+@page{
+  size:A4;
+  margin:12mm 13mm 12mm 13mm;
+}
+
+@media print{
+  *{
+    -webkit-print-color-adjust:exact !important;
+    print-color-adjust:exact !important;
+  }
+  body{
+    background:#ffffff !important;
+    font-size:9.3pt;
+    line-height:1.44;
+  }
+  .page{
+    max-width:none;
+    margin:0;
+    padding:0;
+    border:0;
+    border-radius:0;
+  }
+  .doc-title{margin-bottom:10pt;padding-bottom:8pt}
+  .doc-title h1{font-size:18.5pt;margin-bottom:5pt}
+  .doc-title p.subtitle{font-size:9.5pt;line-height:1.42}
+
+  h2{font-size:11.8pt;margin:9pt 0 4pt;padding-bottom:2.5pt;break-after:avoid;page-break-after:avoid}
+  h3{font-size:9.6pt;margin:5pt 0 2.5pt;break-after:avoid;page-break-after:avoid}
+  p{margin-bottom:4.5pt}
+  ul,ol{margin:3pt 0 5pt}
+  li{margin:1.6pt 0}
+
+  .grid2{grid-template-columns:1fr 1fr !important;gap:8pt;margin:4.5pt 0 6pt}
+  .box{padding:6.5pt 8.5pt;break-inside:avoid;page-break-inside:avoid}
+  .note{padding:6pt 9pt;margin:6pt 0;font-size:8.4pt;line-height:1.35;break-inside:avoid;page-break-inside:avoid}
+  .diagram-card{padding:7.5pt 8.5pt 5.5pt;margin:5.5pt 0 7pt;break-inside:avoid;page-break-inside:avoid}
+  figcaption{font-size:7.6pt;margin-top:4pt;line-height:1.32}
+
+  table{font-size:7.8pt;margin:3.5pt 0 5pt}
+  th,td{padding:2.8pt 5pt}
+  th{font-size:6.9pt}
+  .n{font-size:7.5pt}
+  tr{break-inside:avoid;page-break-inside:avoid}
+  thead{display:table-header-group}
+
+  code{font-size:7.6pt}
+  .example-quote{font-size:7.9pt;line-height:1.3;padding:3.8pt 6.5pt;margin:3pt 0 3.5pt}
+  .page-break{break-before:page;page-break-before:always}
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- DOCUMENT TITLE -->
+  <div class="doc-title">
+    <h1>Invoice &amp; Dynamic Pricing Automation — System Architecture</h1>
+    <p class="subtitle">
+      A simple, practical blueprint for sending accurate quotations and invoices to clients within 60 minutes—handling both standard fixed-price items and dynamic software quotes while keeping AI and monthly costs near zero.
+    </p>
+  </div>
+
+  <!-- SECTION 1 -->
+  <h2>1. What Problem We Are Solving (Standard vs. Dynamic Pricing)</h2>
+  <p>
+    Invoicing works very differently for a product store compared to a software services company. Our system is designed to handle both cleanly in one place:
+  </p>
+
+  <div class="grid2">
+    <div class="box">
+      <h3>1. Standard / Fixed-Price Invoicing (Store Style)</h3>
+      <p>
+        When a business sells fixed inventory or standard repeatable packages (for example, a 5-page company website, hosting setup, or monthly maintenance), pricing is simple. You register your items and prices once. When a client asks for them, the system matches the items, calculates the bill automatically, and sends it right away.
+      </p>
+    </div>
+    <div class="box">
+      <h3>2. Dynamic Pricing (Software &amp; Custom Services)</h3>
+      <p>
+        For custom software work, there is no single fixed price tag. We have to look at <b>what features the client wants</b>, <b>how many hours</b> developers and designers will need, <b>project complexity</b> (simple vs. advanced), and <b>urgency</b>. Our system reads the client's message, figures out the building blocks, calculates the exact dynamic price from our rate card, and ensures a full quote reaches them within an hour.
+      </p>
+    </div>
+  </div>
+
+  <div class="note teal">
+    <b>Why we send a Quotation first and convert to a Tax Invoice later:</b> Within 60 minutes, the client receives a formal <b>Quotation / Proforma Invoice</b> showing every line item, total cost with 18% GST, timeline, and payment link. Once the client accepts or pays the advance, the system upgrades that exact record into a numbered <b>GST Tax Invoice</b>—so we don't create GST liability on unconfirmed leads, and nobody has to type the data twice.
+  </div>
+
+  <!-- SECTION 2: HIGH-LEVEL SYSTEM WORKFLOW -->
+  <h2>2. How Our System Works End-to-End (Standard + Dynamic)</h2>
+  <p>
+    Whether an inquiry comes from our website form, email, WhatsApp, or notes from a quick client call, it follows one simple path from start to finish:
+  </p>
+
+  <div class="diagram-card">
+    <figure>
+      <svg class="dia" viewBox="0 0 960 285" role="img" aria-label="High-level system workflow from client inquiry to standard or dynamic pricing, safety check, delivery in under 60 minutes, and tax invoice conversion.">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#13294b"/></marker>
+          <marker id="arr-rose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#be185d"/></marker>
+        </defs>
+        <g font-family="Inter, sans-serif" font-size="12" fill="#1a2233">
+
+          <!-- Step 1: Client Reaches Out -->
+          <rect x="10" y="54" width="155" height="145" rx="8" fill="#f5f7fb" stroke="#13294b" stroke-width="1.5"/>
+          <text x="87" y="80" text-anchor="middle" font-weight="700" font-size="13" fill="#13294b">1. Client Inquiry</text>
+          <text x="87" y="104" text-anchor="middle" fill="#374151">Website Form</text>
+          <text x="87" y="123" text-anchor="middle" fill="#374151">Email / WhatsApp</text>
+          <text x="87" y="142" text-anchor="middle" fill="#374151">Call / Meeting Notes</text>
+          <text x="87" y="169" text-anchor="middle" font-size="11" fill="#5b667a">(English or Hinglish)</text>
+          <text x="87" y="185" text-anchor="middle" font-size="11" fill="#5b667a">Clock starts: 0 min</text>
+
+          <line x1="165" y1="126" x2="185" y2="126" stroke="#13294b" stroke-width="1.5"/>
+
+          <!-- Step 2: Smart Scope & Routing -->
+          <rect x="210" y="18" width="215" height="92" rx="8" fill="#eefaf8" stroke="#0f766e" stroke-width="1.5"/>
+          <text x="317" y="42" text-anchor="middle" font-weight="700" font-size="12.5" fill="#0f766e">Standard / Repeat Request</text>
+          <text x="317" y="62" text-anchor="middle" fill="#374151">Matches registered packages</text>
+          <text x="317" y="80" text-anchor="middle" fill="#374151">or past cached quotes</text>
+          <text x="317" y="98" text-anchor="middle" font-weight="600" font-size="11" fill="#0f766e">Instant · &#8377;0 AI Cost</text>
+
+          <rect x="210" y="140" width="215" height="96" rx="8" fill="#eff4ff" stroke="#1d4ed8" stroke-width="1.5"/>
+          <text x="317" y="164" text-anchor="middle" font-weight="700" font-size="12.5" fill="#1d4ed8">Dynamic / Custom Request</text>
+          <text x="317" y="184" text-anchor="middle" fill="#374151">Reads features, quantities,</text>
+          <text x="317" y="202" text-anchor="middle" fill="#374151">complexity &amp; urgency</text>
+          <text x="317" y="222" text-anchor="middle" font-weight="600" font-size="11" fill="#1d4ed8">Rules first · AI only if unsure</text>
+
+          <path d="M185 126 V64 H207" fill="none" stroke="#13294b" stroke-width="1.4" marker-end="url(#arr)"/>
+          <path d="M185 126 V188 H207" fill="none" stroke="#13294b" stroke-width="1.4" marker-end="url(#arr)"/>
+
+          <!-- Step 3: Pricing Engine -->
+          <path d="M425 64 H452 V120" fill="none" stroke="#13294b" stroke-width="1.4"/>
+          <path d="M425 188 H452 V134" fill="none" stroke="#13294b" stroke-width="1.4"/>
+          <line x1="452" y1="126" x2="478" y2="126" stroke="#13294b" stroke-width="1.5" marker-end="url(#arr)"/>
+
+          <rect x="482" y="60" width="160" height="132" rx="8" fill="#13294b"/>
+          <text x="562" y="86" text-anchor="middle" font-weight="700" font-size="13" fill="#ffffff">2. Price Engine</text>
+          <text x="562" y="108" text-anchor="middle" fill="#dbe5f8">Hours &times; Role Rates</text>
+          <text x="562" y="126" text-anchor="middle" fill="#dbe5f8">&times; Complexity (1–1.5&times;)</text>
+          <text x="562" y="144" text-anchor="middle" fill="#dbe5f8">+ PM, QA &amp; Buffer</text>
+          <text x="562" y="162" text-anchor="middle" fill="#dbe5f8">+ Rush / Disc + 18% GST</text>
+          <text x="562" y="181" text-anchor="middle" font-size="11" fill="#9fb6eb">100% Rate Card Math</text>
+
+          <!-- Step 4: Check & Deliver -->
+          <line x1="642" y1="126" x2="660" y2="126" stroke="#13294b" stroke-width="1.5"/>
+
+          <rect x="680" y="18" width="268" height="92" rx="8" fill="#ffffff" stroke="#13294b" stroke-width="1.5"/>
+          <text x="814" y="41" text-anchor="middle" font-weight="700" font-size="12.5" fill="#13294b">3A. Auto-Send (Confident &amp; &le; &#8377;5L)</text>
+          <text x="814" y="61" text-anchor="middle" fill="#374151">PDF Quotation + Payment Link</text>
+          <text x="814" y="79" text-anchor="middle" fill="#374151">Sent automatically in &lt; 1 minute</text>
+          <text x="814" y="98" text-anchor="middle" font-size="11" font-weight="600" fill="#0f766e">Client accepts &rarr; Converts to Tax Invoice</text>
+
+          <rect x="680" y="140" width="268" height="96" rx="8" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
+          <text x="814" y="163" text-anchor="middle" font-weight="700" font-size="12.5" fill="#b45309">3B. Quick Review Queue (Unsure / &gt; &#8377;5L)</text>
+          <text x="814" y="183" text-anchor="middle" fill="#374151">Draft ready with live 60-min countdown</text>
+          <text x="814" y="201" text-anchor="middle" fill="#374151">Team adjusts quantities &amp; clicks "Approve"</text>
+          <text x="814" y="220" text-anchor="middle" font-size="11" font-weight="600" fill="#b45309">Alert at 40 mins so we never miss 1 hour</text>
+
+          <path d="M660 126 V64 H677" fill="none" stroke="#13294b" stroke-width="1.4" marker-end="url(#arr)"/>
+          <path d="M660 126 V188 H677" fill="none" stroke="#13294b" stroke-width="1.4" marker-end="url(#arr)"/>
+
+          <!-- Learning loop back -->
+          <path d="M814 236 V266 H317 V239" fill="none" stroke="#be185d" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#arr-rose)"/>
+          <text x="565" y="259" text-anchor="middle" font-size="11.5" font-weight="600" fill="#be185d">Approved quotes are saved back to memory — repeat requests never need AI again</text>
+        </g>
+      </svg>
+      <figcaption>
+        <b>System Overview:</b> Both standard fixed packages and dynamic software inquiries enter the same system, get priced strictly from our rate card, and reach the client within 60 minutes. Every approved quote teaches the cache so future quotes get faster and cheaper.
+      </figcaption>
+    </figure>
+  </div>
+
+  <!-- SECTION 3: BACKEND ARCHITECTURE -->
+  <div class="page-break"></div>
+  <h2>3. Backend Architecture: How Our Server Works Inside</h2>
+  <p>
+    Instead of letting an AI invent quotes from scratch, our backend separates <b>understanding what the client asked for</b> from <b>calculating the price</b>. Every incoming request passes through five clear backend components inside our Node.js server:
+  </p>
+
+  <div class="diagram-card">
+    <figure>
+      <svg class="dia" viewBox="0 0 960 462" role="img" aria-label="Detailed backend architecture showing server.js routing to extractor.js 4-step pipeline, pricing.js reading ratecard.json, safety gate decide(), invoice.js generator, db.js storage, and Quote Desk UI feedback loop.">
+        <defs>
+          <marker id="b-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#13294b"/></marker>
+          <marker id="b-rose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#be185d"/></marker>
+        </defs>
+        <g font-family="Inter, sans-serif" font-size="11.5" fill="#1a2233">
+
+          <!-- Outer Backend Server Container -->
+          <rect x="176" y="14" width="600" height="320" rx="10" fill="#f8fafd" stroke="#13294b" stroke-width="1.8" stroke-dasharray="6 3"/>
+          <text x="192" y="36" font-weight="700" font-size="12.5" fill="#13294b">BACKEND SERVER (Node.js · backend/server.js)</text>
+
+          <!-- Left Intake & API -->
+          <rect x="10" y="88" width="136" height="115" rx="8" fill="#ffffff" stroke="#13294b" stroke-width="1.5"/>
+          <text x="78" y="112" text-anchor="middle" font-weight="700" font-size="12.5" fill="#13294b">Client / Channels</text>
+          <text x="78" y="134" text-anchor="middle" fill="#374151">Web Form</text>
+          <text x="78" y="152" text-anchor="middle" fill="#374151">Email / WhatsApp</text>
+          <text x="78" y="170" text-anchor="middle" fill="#374151">Meeting Notes</text>
+          <text x="78" y="191" text-anchor="middle" font-size="10.5" fill="#1d4ed8">POST /api/inquiries</text>
+
+          <line x1="146" y1="145" x2="194" y2="145" stroke="#13294b" stroke-width="1.5" marker-end="url(#b-arr)"/>
+
+          <!-- Module 1: Extractor (4 Lanes inside) -->
+          <rect x="198" y="52" width="236" height="248" rx="8" fill="#ffffff" stroke="#13294b" stroke-width="1.5"/>
+          <text x="316" y="73" text-anchor="middle" font-weight="700" font-size="12.5" fill="#13294b">1. Scope Extractor</text>
+          <text x="316" y="88" text-anchor="middle" font-size="10.5" fill="#5b667a">backend/src/extractor.js (cheapest first)</text>
+
+          <rect x="212" y="98" width="208" height="38" rx="5" fill="#eefaf8" stroke="#0f766e" stroke-width="1.2"/>
+          <text x="222" y="114" font-weight="600" fill="#0f766e">Step 1 · Exact Cache (&#8377;0)</text>
+          <text x="222" y="129" font-size="10.5" fill="#374151">Seen this exact brief before?</text>
+
+          <rect x="212" y="144" width="208" height="38" rx="5" fill="#eefaf8" stroke="#0f766e" stroke-width="1.2"/>
+          <text x="222" y="160" font-weight="600" fill="#0f766e">Step 2 · Similar Cache (&#8377;0)</text>
+          <text x="222" y="175" font-size="10.5" fill="#374151">82%+ match &rarr; reuse scope + qty</text>
+
+          <rect x="212" y="190" width="208" height="38" rx="5" fill="#eff4ff" stroke="#1d4ed8" stroke-width="1.2"/>
+          <text x="222" y="206" font-weight="600" fill="#1d4ed8">Step 3 · Keyword Rules (&#8377;0)</text>
+          <text x="222" y="221" font-size="10.5" fill="#374151">English + Hinglish words &amp; numbers</text>
+
+          <rect x="212" y="236" width="208" height="48" rx="5" fill="#fdf2f7" stroke="#be185d" stroke-width="1.4"/>
+          <text x="222" y="253" font-weight="600" fill="#be185d">Step 4 · Small AI (~&#8377;0.03)</text>
+          <text x="222" y="268" font-size="10.5" fill="#374151">Only if Steps 1–3 are unsure.</text>
+          <text x="222" y="280" font-size="10" fill="#be185d">Returns module IDs only (no prices)</text>
+
+          <!-- Arrow Extractor -> Pricing -->
+          <line x1="434" y1="145" x2="468" y2="145" stroke="#13294b" stroke-width="1.5" marker-end="url(#b-arr)"/>
+          <text x="451" y="137" text-anchor="middle" font-size="10" fill="#5b667a">items</text>
+
+          <!-- Module 2: Pricing Engine -->
+          <rect x="472" y="52" width="142" height="140" rx="8" fill="#ffffff" stroke="#13294b" stroke-width="1.5"/>
+          <text x="543" y="73" text-anchor="middle" font-weight="700" font-size="12.5" fill="#13294b">2. Pricing Engine</text>
+          <text x="543" y="88" text-anchor="middle" font-size="10.5" fill="#5b667a">src/pricing.js</text>
+          <text x="543" y="112" text-anchor="middle" fill="#374151">Hours &times; Role Rate</text>
+          <text x="543" y="129" text-anchor="middle" fill="#374151">&times; Complexity</text>
+          <text x="543" y="146" text-anchor="middle" fill="#374151">+ PM, QA, Buffer</text>
+          <text x="543" y="163" text-anchor="middle" fill="#374151">+ Rush / Discount</text>
+          <text x="543" y="180" text-anchor="middle" font-weight="600" fill="#13294b">+ 18% GST &amp; Weeks</text>
+
+          <!-- Module 3: Safety Gate -->
+          <line x1="543" y1="192" x2="543" y2="216" stroke="#13294b" stroke-width="1.5" marker-end="url(#b-arr)"/>
+          <rect x="472" y="220" width="142" height="80" rx="8" fill="#ffffff" stroke="#13294b" stroke-width="1.5"/>
+          <text x="543" y="241" text-anchor="middle" font-weight="700" font-size="12.5" fill="#13294b">3. Safety Gate</text>
+          <text x="543" y="258" text-anchor="middle" font-size="10.5" fill="#374151">Confidence &ge; 75%?</text>
+          <text x="543" y="273" text-anchor="middle" font-size="10.5" fill="#374151">Total &le; &#8377;5,00,000?</text>
+          <text x="543" y="288" text-anchor="middle" font-size="10.5" fill="#374151">Items &amp; Email OK?</text>
+
+          <!-- Module 4: Invoice Generator -->
+          <path d="M614 240 H630 V120 H644" fill="none" stroke="#0f766e" stroke-width="1.5" marker-end="url(#b-arr)"/>
+          <rect x="622" y="166" width="16" height="32" rx="3" fill="#f8fafd"/>
+          <text x="633" y="182" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e" transform="rotate(-90 633 182)">Pass</text>
+
+          <rect x="648" y="52" width="114" height="140" rx="8" fill="#13294b"/>
+          <text x="705" y="75" text-anchor="middle" font-weight="700" font-size="12.5" fill="#ffffff">4. Quote &amp; Send</text>
+          <text x="705" y="91" text-anchor="middle" font-size="10.5" fill="#9fb6eb">src/invoice.js</text>
+          <text x="705" y="116" text-anchor="middle" fill="#dbe5f8">Builds printable</text>
+          <text x="705" y="133" text-anchor="middle" fill="#dbe5f8">Quotation PDF</text>
+          <text x="705" y="155" text-anchor="middle" fill="#dbe5f8">Emails / WhatsApps</text>
+          <text x="705" y="172" text-anchor="middle" fill="#dbe5f8">with payment link</text>
+
+          <!-- Arrow out to Client -->
+          <line x1="762" y1="115" x2="808" y2="115" stroke="#13294b" stroke-width="1.5" marker-end="url(#b-arr)"/>
+          <rect x="812" y="65" width="138" height="100" rx="8" fill="#eefaf8" stroke="#0f766e" stroke-width="1.5"/>
+          <text x="881" y="91" text-anchor="middle" font-weight="700" font-size="12.5" fill="#0f766e">Client Inbox</text>
+          <text x="881" y="111" text-anchor="middle" fill="#374151">Quotation PDF</text>
+          <text x="881" y="129" text-anchor="middle" fill="#374151">Within 60 mins</text>
+          <text x="881" y="151" text-anchor="middle" font-size="10.5" font-weight="600" fill="#0f766e">Tax Invoice on pay</text>
+
+          <!-- Hold -> Quote Desk UI -->
+          <line x1="614" y1="270" x2="808" y2="270" stroke="#b45309" stroke-width="1.5" marker-end="url(#b-arr)"/>
+          <text x="708" y="262" text-anchor="middle" font-size="10.5" font-weight="600" fill="#b45309">Hold if unsure or &gt; &#8377;5L</text>
+          <rect x="812" y="218" width="138" height="104" rx="8" fill="#fffbeb" stroke="#b45309" stroke-width="1.5"/>
+          <text x="881" y="241" text-anchor="middle" font-weight="700" font-size="12.5" fill="#b45309">Review Desk</text>
+          <text x="881" y="258" text-anchor="middle" font-size="10.5" fill="#374151">Internal Team UI</text>
+          <text x="881" y="276" text-anchor="middle" fill="#374151">Live 60-min timer</text>
+          <text x="881" y="294" text-anchor="middle" fill="#374151">Edit qty &amp; 1-click</text>
+          <text x="881" y="311" text-anchor="middle" font-weight="600" fill="#b45309">Approve &amp; Send</text>
+
+          <!-- Approve arrow -->
+          <path d="M812 242 H790 V155 H766" fill="none" stroke="#13294b" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#b-arr)"/>
+          <rect x="782" y="180" width="16" height="48" rx="3" fill="#ffffff"/>
+          <text x="793" y="204" text-anchor="middle" font-size="9.5" font-weight="600" fill="#13294b" transform="rotate(-90 793 204)">Approve</text>
+
+          <!-- Storage Layer at Bottom -->
+          <rect x="198" y="356" width="275" height="64" rx="8" fill="#ffffff" stroke="#13294b" stroke-width="1.5"/>
+          <text x="335" y="379" text-anchor="middle" font-weight="700" font-size="12.5" fill="#13294b">5A. Quotes &amp; Learned Cache</text>
+          <text x="335" y="397" text-anchor="middle" font-size="10.5" fill="#374151">src/db.js &amp; PostgreSQL Storage</text>
+          <text x="335" y="412" text-anchor="middle" font-size="10" fill="#5b667a">Stores all quotes, SLA stats &amp; past templates</text>
+
+          <rect x="494" y="356" width="268" height="64" rx="8" fill="#ffffff" stroke="#13294b" stroke-width="1.5"/>
+          <text x="628" y="379" text-anchor="middle" font-weight="700" font-size="12.5" fill="#13294b">5B. Rate Card &amp; Service Catalog</text>
+          <text x="628" y="397" text-anchor="middle" font-size="10.5" fill="#374151">data/ratecard.json (editable from UI)</text>
+          <text x="628" y="412" text-anchor="middle" font-size="10" fill="#5b667a">Service modules, role rates, GST %, &#8377;5L cap</text>
+
+          <!-- Connections to DB & Ratecard -->
+          <line x1="316" y1="300" x2="316" y2="352" stroke="#13294b" stroke-width="1.3" marker-end="url(#b-arr)"/>
+          <line x1="564" y1="192" x2="564" y2="352" stroke="#13294b" stroke-width="1.3" stroke-dasharray="4 3"/>
+
+          <!-- Human learning feedback line -->
+          <path d="M881 322 V442 H335 V424" fill="none" stroke="#be185d" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#b-rose)"/>
+          <text x="615" y="456" text-anchor="middle" font-size="11" font-weight="600" fill="#be185d">When human clicks Approve, the finalized scope is saved back to Cache so AI isn't needed next time</text>
+        </g>
+      </svg>
+      <figcaption>
+        <b>Backend Architecture:</b> The Node.js server coordinates five clean modules. Scope extraction runs through Steps 1–4 (cheapest first) and hands only a list of service IDs to the Pricing Engine. Every approved quote writes back to the Cache so the backend gets smarter over time.
+      </figcaption>
+    </figure>
+  </div>
+
+  <h3>Step-by-Step: What Happens Inside the Backend on Every Request</h3>
+  <ol>
+    <li><b>Step 1 — Exact Repeat Check (<code>&#8377;0</code>):</b> The backend cleans the message (lowercase, removes filler words like <i>please, chahiye, hai, aur</i>) and checks if we have seen this exact inquiry before. If yes, we reuse the proven scope instantly.</li>
+    <li><b>Step 2 — Similar Past Quote Check (<code>&#8377;0</code>):</b> If it's not an exact repeat, the backend compares it against all past quotes. If a new client asks for something ~82% similar (for example, another clothing store website), we reuse that approved structure and just update quantities like <i>"12 pages"</i> or <i>"6 months maintenance"</i>.</li>
+    <li><b>Step 3 — Keyword &amp; Hinglish Rules (<code>&#8377;0</code>):</b> If no past quote matches, our rule engine scans for keywords across our service catalog in English and Hinglish (e.g., <i>"android aur ios dono"</i> sets mobile app quantity to 2; <i>"urgent / jaldi"</i> turns on rush pricing). Clear messages finish right here with zero AI cost.</li>
+    <li><b>Step 4 — Small AI Fallback (<code>~&#8377;0.03</code>):</b> Only when Steps 1–3 cannot understand a vague or messy message does the backend call <b>Claude Haiku 5.5</b>. The AI is strictly limited to picking matching items from our service catalog and flagging anything unusual for our team—it never writes prices.</li>
+    <li><b>Step 5 — Pricing, Safety Check &amp; Learning:</b> <code>pricing.js</code> calculates the exact dynamic price from <code>ratecard.json</code>. Safe, confident quotes under &#8377;5,00,000 send automatically; bigger or uncertain ones pause for 1-click review, which immediately saves the final answer into the cache.</li>
+  </ol>
+
+  <h3>Core Backend API Endpoints (<code>backend/server.js</code>)</h3>
+  <table>
+    <thead><tr><th>Endpoint</th><th>What It Does</th></tr></thead>
+    <tbody>
+      <tr><td class="nw"><code>POST /api/inquiries</code></td><td>Takes incoming requirement text, runs Steps 1–4 + dynamic pricing, and auto-sends if safe</td></tr>
+      <tr><td class="nw"><code>GET / PUT /api/quotes/:id</code></td><td>Loads a quote or lets a reviewer edit quantities, complexity, or urgency with live repricing</td></tr>
+      <tr><td class="nw"><code>POST /api/quotes/:id/approve</code></td><td>Sends the reviewed quotation to the client and saves the approved scope to cache</td></tr>
+      <tr><td class="nw"><code>GET /api/quotes/:id/invoice</code></td><td>Generates the printable Quotation / Proforma PDF (and upgrades to Tax Invoice on acceptance)</td></tr>
+      <tr><td class="nw"><code>GET / PUT /api/ratecard</code></td><td>Reads or updates hourly rates, overheads, GST %, and auto-send limits</td></tr>
+    </tbody>
+  </table>
+
+  <!-- SECTION 4: DYNAMIC PRICING + COSTS + 60-MIN SLA -->
+  <div class="page-break"></div>
+  <h2>4. How Dynamic Pricing Works</h2>
+  <p>
+    Because software services vary by size and difficulty, <code>pricing.js</code> calculates every quotation dynamically using four inputs from our editable rate card: <b>which features are needed</b>, <b>how many units</b>, <b>project complexity</b>, and <b>urgency</b>.
+  </p>
+
+  <div class="grid2">
+    <div class="box">
+      <h3>How Each Dynamic Quote Is Calculated</h3>
+      <ol style="margin-bottom:0">
+        <li><b>Feature Hours:</b> Base Developer + Designer hours per item &times; quantity &times; Complexity multiplier (<code>1.0&times;</code> Simple, <code>1.25&times;</code> Medium, <code>1.5&times;</code> High).</li>
+        <li><b>Role Rates:</b> Dev &#8377;1,200/hr · Design &#8377;1,000/hr · PM &#8377;1,500/hr · QA &#8377;800/hr (editable anytime).</li>
+        <li><b>PM &amp; QA Overheads:</b> Add <code>10%</code> of total hours for Project Management + <code>15%</code> of dev hours for QA Testing.</li>
+        <li><b>Buffer, Rush &amp; Loyalty:</b> Add <code>10%</code> contingency buffer; add <code>+20%</code> if urgent (and speed up delivery weeks by 25%); give <code>&minus;5%</code> discount to returning clients.</li>
+        <li><b>GST &amp; Timeline:</b> Add <code>18%</code> GST on top. Delivery weeks = total hours &divide; (3 team members &times; 6 hrs/day).</li>
+      </ol>
+    </div>
+
+    <div class="box">
+      <h3>Three Real Examples</h3>
+      <div class="example-quote"><b>1. Clear Standard Site:</b> "Need a simple 5 page company website with login, hosting and deployment setup."</div>
+      <p style="font-size:13px"><b>Result:</b> Handled by Rules (<code>&#8377;0</code> AI) &rarr; 91.7 hrs (~2 weeks) &rarr; <b>&#8377;1,35,875</b> &rarr; Passes safety gate &rarr; <b>Auto-sent in &lt; 1 sec.</b></p>
+
+      <div class="example-quote"><b>2. Hinglish Urgent App:</b> "Hume ek mobile app chahiye android aur ios dono pe, login with OTP, payment UPI se, admin panel, reports, urgent hai."</div>
+      <p style="font-size:13px"><b>Result:</b> Rules detect 2 platforms + 4 modules + Rush (+20%) &rarr; 470.8 hrs (4 weeks) &rarr; <b>&#8377;8,46,633</b> &rarr; Held in Review Queue because it exceeds &#8377;5L.</p>
+
+      <div class="example-quote"><b>3. Vague Startup Brief:</b> "We are a logistics startup, want something custom, not sure what we need, share pricing."</div>
+      <p style="font-size:13px;margin-bottom:0"><b>Result:</b> Rules aren't sure &rarr; Small AI suggests core modules (~&#8377;0.03) &rarr; Held for team review &rarr; Saved to cache once approved.</p>
+    </div>
+  </div>
+
+  <h2>5. Keeping AI &amp; Monthly Costs Near Zero</h2>
+  <p>
+    A key requirement was keeping recurring monthly bills as small as possible. Because 70%–90% of inquiries are answered by our free cache and keyword rules, AI token spend stays negligible—and everything else runs on a simple, low-cost stack.
+  </p>
+
+  <div class="grid2">
+    <div class="box">
+      <h3>Monthly AI Cost (Claude Haiku 5.5)</h3>
+      <table>
+        <thead><tr><th>Inquiries / Mo</th><th class="n">AI Share</th><th class="n">Est. Bill</th></tr></thead>
+        <tbody>
+          <tr><td>1,000 (worst case, empty cache)</td><td class="n">100%</td><td class="n">&approx; &#8377;24 ($0.28)</td></tr>
+          <tr><td>1,000 (Month 1 cold start)</td><td class="n">30%</td><td class="n">&approx; &#8377;7 ($0.08)</td></tr>
+          <tr><td>1,000 (warmed cache)</td><td class="n">10%</td><td class="n"><b>&approx; &#8377;2.5 ($0.03)</b></td></tr>
+          <tr><td>10,000 (high volume, warmed)</td><td class="n">10%</td><td class="n">&approx; &#8377;24 ($0.28)</td></tr>
+        </tbody>
+      </table>
+      <p style="font-size:11.5px;color:var(--mute);margin:0">Note: Real-time AI calls avoid multi-hour Batch delays.</p>
+    </div>
+
+    <div class="box">
+      <h3>Full Production Running Cost</h3>
+      <table>
+        <thead><tr><th>Layer</th><th>Low-Cost Choice</th><th class="n">Est. / Mo</th></tr></thead>
+        <tbody>
+          <tr><td class="nw">Server + DB</td><td>1 small Linux VPS (Node + Postgres)</td><td class="n">&#8377;450–850</td></tr>
+          <tr><td class="nw">Cache Search</td><td>Built-in / local pgvector</td><td class="n">&#8377;0</td></tr>
+          <tr><td class="nw">PDF Engine</td><td>Built-in Chromium</td><td class="n">&#8377;0</td></tr>
+          <tr><td class="nw">Email</td><td>Resend free tier / Amazon SES</td><td class="n">&#8377;0–50</td></tr>
+          <tr><td class="nw">WhatsApp</td><td>Meta Cloud API (optional)</td><td class="n">Usage-based</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <h2>6. How We Guarantee the 60-Minute Promise Safely</h2>
+  <div class="grid2">
+    <div class="box">
+      <h3>When Quotes Auto-Send Immediately</h3>
+      <ul>
+        <li>At least one service item was matched.</li>
+        <li>System confidence is <b>75% or higher</b>.</li>
+        <li>Total amount is <b>&#8377;5,00,000 or less</b> (editable anytime).</li>
+        <li>We have a valid client email address.</li>
+      </ul>
+      <p style="font-size:12.5px;margin:0">If all four pass, the client receives their Quotation PDF (valid 15 days, 40/40/20 payment terms) within seconds.</p>
+    </div>
+
+    <div class="box">
+      <h3>When Quotes Pause for Quick Human Review</h3>
+      <ul>
+        <li><b>0 mins:</b> Draft appears in Review Desk with a live 60-min timer. Reviewer can adjust hours/items and click <b>Approve &amp; send</b>.</li>
+        <li><b>40 mins:</b> If still unsent, the system pings the assigned owner on WhatsApp or Slack.</li>
+        <li><b>55 mins:</b> Escalates to team lead so the 1-hour promise is never missed.</li>
+      </ul>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

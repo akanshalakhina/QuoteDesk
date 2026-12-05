@@ -1,0 +1,8 @@
+node_modules/
+.env
+# runtime data (client quotes, sent mail, learned cache)
+backend/data/*
+!backend/data/ratecard.json
+npm-debug.log*
+.DS_Store
+Thumbs.db

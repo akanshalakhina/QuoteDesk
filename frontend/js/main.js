@@ -1,0 +1,111 @@
+import { api, esc, I, $, $$, onOffline, stageOf, isDraft, toast } from './ui.js';
+import { overview } from './views/overview.js';
+import { newQuote } from './views/newquote.js';
+import { review } from './views/review.js';
+import { quotes } from './views/quotes.js';
+import { detail } from './views/detail.js';
+import { settings } from './views/settings.js';
+
+const view = $('#view');
+let rateCard = null;
+let current = null; // view handle with optional tick()
+
+// ---------- static chrome ----------
+const NAV = { overview: [I.overview, 'Overview'], review: [I.inbox, 'Review desk'], quotes: [I.file, 'Quotes'], settings: [I.sliders, 'Rate card'] };
+$$('.nav a').forEach((a) => { const [ic, label] = NAV[a.dataset.nav]; a.innerHTML = `${ic}<span>${label}</span>${a.dataset.nav === 'review' ? '<span class="count" data-count></span>' : ''}`; });
+$('.newbtn').innerHTML = `${I.plus}New quote`;
+$('#openNav').innerHTML = I.menu;
+$('#closeNav').innerHTML = I.x;
+$('#mNew').innerHTML = I.plus;
+
+const side = $('#side'), scrim = $('#scrim');
+const setNav = (open) => { side.classList.toggle('open', open); scrim.hidden = !open; };
+$('#openNav').addEventListener('click', () => setNav(true));
+$('#closeNav').addEventListener('click', () => setNav(false));
+scrim.addEventListener('click', () => setNav(false));
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && side.classList.contains('open')) setNav(false); });
+
+// rows that link somewhere: click or Enter
+view.addEventListener('click', (e) => {
+  if (e.target.closest('a,button,input,select,textarea,label')) return;
+  const tr = e.target.closest('[data-href]');
+  if (tr) location.hash = tr.dataset.href.slice(1);
+});
+view.addEventListener('keydown', (e) => {
+  const tr = e.target.closest('[data-href]');
+  if (tr && e.key === 'Enter') location.hash = tr.dataset.href.slice(1);
+});
+
+// ---------- offline banner + reconnect ----------
+let offline = false, retry;
+onOffline((isOff) => {
+  if (isOff === offline) return;
+  offline = isOff;
+  $('#offline').hidden = !isOff;
+  clearInterval(retry);
+  if (isOff) retry = setInterval(() => api('/api/stats').then(() => route(true)).catch(() => {}), 4000);
+});
+
+// ---------- sidebar counts ----------
+async function refreshNav() {
+  try {
+    const [s, qs] = await Promise.all([api('/api/stats'), api('/api/quotes')]);
+    const open = qs.filter(isDraft);
+    const risk = open.some((q) => stageOf(q) !== 'on_track');
+    const c = $('[data-count]');
+    c.textContent = open.length || '';
+    c.classList.toggle('risk', risk);
+    c.title = risk ? 'Some drafts are past the 40 minute alert' : '';
+    $('#sideFoot').innerHTML = `<span><i class="dot${s.aiEnabled ? ' on' : ''}"></i>${s.aiEnabled ? 'AI lane on' : 'AI lane off, rules and cache only'}</span><span>Target ${s.slaMinutes} min per quote</span><span><i class="dot${s.email === 'resend' ? ' on' : ''}"></i>${s.email === 'resend' ? 'Email on, via Resend' : 'Email off, saved to outbox'}</span>`;
+  } catch { /* offline banner covers it */ }
+}
+
+// ---------- router ----------
+// #overview  #new  #review  #quotes[-filter]  #quote-<id>  #settings[-catalog]
+async function route(soft = false) {
+  if (soft instanceof Event) soft = false;
+  const h = (location.hash || '#overview').slice(1);
+  const [name, ...rest] = h.split('-');
+  const sub = rest.join('-');
+  const key = name === 'quote' ? 'quotes' : name === 'new' ? 'new' : name;
+  $$('.nav a, .newbtn').forEach((a) => a.classList.toggle('on', a.dataset.nav === key));
+  setNav(false);
+  current = null;
+  const y = window.scrollY;
+  if (!soft) view.innerHTML = '<div class="skel" style="width:30%;height:28px"></div><div class="skel" style="width:60%"></div>';
+  try {
+    if (!rateCard) rateCard = await api('/api/ratecard');
+    const ctx = { sub, id: sub, rateCard, refreshNav, setRateCard: (rc) => { rateCard = rc; } };
+    if (name === 'new') newQuote(view, ctx);
+    else if (name === 'review') await review(view, ctx);
+    else if (name === 'quotes') await quotes(view, ctx);
+    else if (name === 'quote' && sub) current = await detail(view, ctx);
+    else if (name === 'settings') await settings(view, ctx);
+    else await overview(view, ctx);
+    document.title = `${{ new: 'New quote', review: 'Review desk', quotes: 'Quotes', quote: 'Quote', settings: 'Rate card' }[name] || 'Overview'} · Quote Desk`;
+  } catch (e) {
+    view.innerHTML = `<div class="card"><div class="empty"><b>Could not load this page</b><span>${esc(e.message)}</span><button class="btn" data-retry style="margin-top:8px">Try again</button></div></div>`;
+    $('[data-retry]', view)?.addEventListener('click', route);
+  }
+  if (soft) window.scrollTo(0, y);
+  else { view.focus({ preventScroll: true }); window.scrollTo(0, 0); }
+  refreshNav();
+}
+window.addEventListener('hashchange', route);
+route();
+
+// keep clocks honest without re-rendering forms
+setInterval(() => {
+  current?.tick?.();
+  const name = (location.hash || '#overview').slice(1).split('-')[0];
+  if (['overview', 'review', 'quotes', ''].includes(name) && !document.querySelector('input:focus') && !$('#dlg').open) route(true);
+  else refreshNav();
+}, 60000);
+
+// keyboard: N for new quote when not typing
+document.addEventListener('keydown', (e) => {
+  if (e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.closest('input,textarea,select,[contenteditable]') && !$('#dlg').open) {
+    location.hash = 'new';
+  }
+});
+window.addEventListener('unhandledrejection', (e) => { toast(e.reason?.message || 'Something went wrong', 'err'); });

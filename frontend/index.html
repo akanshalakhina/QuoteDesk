@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quote Desk</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="side" id="side">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 10V4.5A5.5 5.5 0 0 1 15.5 10Z" fill="currentColor"/></svg>
+      <span>Quote Desk</span>
+      <button class="iconbtn only-mobile" id="closeNav" aria-label="Close menu"></button>
+    </div>
+    <a class="primary newbtn" href="#new" data-nav="new"></a>
+    <nav class="nav" aria-label="Main">
+      <a href="#overview" data-nav="overview"></a>
+      <a href="#review" data-nav="review"></a>
+      <a href="#quotes" data-nav="quotes"></a>
+      <a href="#settings" data-nav="settings"></a>
+    </nav>
+    <div class="side-foot" id="sideFoot"></div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <div class="main">
+    <header class="mobilebar only-mobile">
+      <button class="iconbtn" id="openNav" aria-label="Open menu"></button>
+      <span class="brand-sm">Quote Desk</span>
+      <a class="iconbtn" href="#new" aria-label="New quote" id="mNew"></a>
+    </header>
+    <div class="offline" id="offline" hidden>Cannot reach the server. Start it with <code>npm start</code> and this page reconnects on its own.</div>
+    <main id="view" tabindex="-1"></main>
+  </div>
+</div>
+
+<dialog id="dlg"></dialog>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
