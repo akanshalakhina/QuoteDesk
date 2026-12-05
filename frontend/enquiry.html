@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Get a quotation</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{--ink:#171717;--ink2:#525252;--mute:#737373;--line:rgba(23,23,23,.14);--accent:#2447c9;--accent-ink:#1e3aa8;--neg:#dc2626;--pos:#16a34a}
+  *{box-sizing:border-box}
+  body{margin:0;background:#fafafa;font:15px/1.6 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink)}
+  main{max-width:600px;margin:0 auto;padding:48px 20px 64px}
+  h1{font-size:28px;font-weight:600;letter-spacing:-.01em;margin:0 0 8px}
+  .lead{color:var(--ink2);margin:0 0 28px}
+  form{background:#fff;border:1px solid var(--line);border-radius:12px;padding:24px;display:grid;gap:16px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  label{display:grid;gap:6px;font-size:13px;font-weight:500;color:var(--ink2)}
+  .opt{font-weight:400;color:var(--mute)}
+  input,textarea{font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:#fff;width:100%}
+  textarea{min-height:150px;resize:vertical}
+  input:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:-1px;border-color:transparent}
+  .hint{font-size:12px;font-weight:400;color:var(--mute)}
+  .hp{position:absolute;left:-9999px}
+  button{font:inherit;font-weight:600;border:0;border-radius:8px;padding:12px 20px;background:var(--accent);color:#fff;cursor:pointer;justify-self:start}
+  button:hover{background:var(--accent-ink)}
+  button[disabled]{opacity:.6;cursor:wait}
+  .err{color:var(--neg);font-size:14px;min-height:1em}
+  .done{background:#fff;border:1px solid var(--line);border-radius:12px;padding:28px}
+  .done h2{font-size:22px;margin:0 0 8px}
+  .done p{color:var(--ink2);margin:0 0 8px}
+  .steps{margin:24px 0 0;padding:0;list-style:none;display:grid;gap:10px;color:var(--ink2);font-size:14px}
+  .steps b{color:var(--ink);font-weight:500}
+  @media (max-width:560px){.row{grid-template-columns:1fr}main{padding-top:28px}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Get a quotation</h1>
+  <p class="lead">Tell us what you need, in English or Hinglish. A priced quotation reaches your inbox, usually within minutes.</p>
+
+  <form id="f" novalidate>
+    <div class="row">
+      <label>Your name<input name="name" autocomplete="name" required></label>
+      <label>Email<input name="email" type="email" autocomplete="email" required></label>
+    </div>
+    <label><span>Company <span class="opt">optional</span></span><input name="company" autocomplete="organization"></label>
+    <label>What do you need?
+      <textarea name="text" required placeholder="For example: 8 page website with login, Razorpay payment and an admin panel. Urgent hai, next week se start karna hai."></textarea>
+      <span class="hint">Mention counts where you can, like 12 pages, Android and iOS, 3 months support.</span>
+    </label>
+    <label class="hp" aria-hidden="true">Website<input name="website" tabindex="-1" autocomplete="off"></label>
+    <div class="err" id="err" role="alert"></div>
+    <button type="submit" id="go">Send my requirement</button>
+  </form>
+
+  <div class="done" id="done" hidden>
+    <h2>Thank you</h2>
+    <p id="doneText"></p>
+    <ul class="steps">
+      <li><b>1.</b> Open the quotation email and check the scope and price.</li>
+      <li><b>2.</b> Press <b>Accept quotation</b> in the email.</li>
+      <li><b>3.</b> Your tax invoice is created and emailed to you straight away.</li>
+    </ul>
+  </div>
+</main>
+<script>
+  const f = document.getElementById('f'), err = document.getElementById('err'), go = document.getElementById('go');
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    err.textContent = '';
+    const data = Object.fromEntries(new FormData(f));
+    if (!data.name.trim()) return (err.textContent = 'Please add your name.');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email.trim())) return (err.textContent = 'Please check your email address.');
+    if (data.text.trim().length < 10) return (err.textContent = 'Please describe what you need in a sentence or two.');
+    go.disabled = true; go.textContent = 'Preparing your quotation…';
+    try {
+      const r = await fetch('/api/public/enquiry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+      const out = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(out.error || 'Something went wrong. Please try again.');
+      document.getElementById('doneText').textContent = out.status === 'sent'
+        ? `Quotation ${out.number} has been emailed to ${out.email}.`
+        : `We have your requirement (${out.number}). Our team is checking the scope and will email your quotation to ${out.email} within the hour.`;
+      f.hidden = true; document.getElementById('done').hidden = false;
+    } catch (ex) {
+      err.textContent = ex.message; go.disabled = false; go.textContent = 'Send my requirement';
+    }
+  });
+</script>
+</body>
+</html>

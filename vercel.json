@@ -1,8 +1,16 @@
 {
   "buildCommand": "",
   "outputDirectory": "frontend",
-  "rewrites": [{ "source": "/api/:path*", "destination": "/api?path=:path*" }],
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "/api?path=:path*"
+    }
+  ],
   "functions": {
-    "api/index.js": { "includeFiles": "backend/**" }
+    "api/index.js": {
+      "includeFiles": "backend/**",
+      "maxDuration": 30
+    }
   }
 }

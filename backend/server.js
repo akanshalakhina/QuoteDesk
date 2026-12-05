@@ -7,6 +7,7 @@ const db = require('./src/db');
 const { extract, learn, forget, aiAvailable, MODEL } = require('./src/extractor');
 const { price } = require('./src/pricing');
 const invoice = require('./src/invoice');
+const intake = require('./src/intake');
 
 const PORT = process.env.PORT || 4000;
 const FRONTEND = path.join(__dirname, '..', 'frontend');
@@ -29,6 +30,9 @@ const readBody = (req) => new Promise((ok, bad) => {
   req.on('end', () => { try { ok(s ? JSON.parse(s) : {}); } catch (e) { bad(Object.assign(new Error('Invalid JSON body'), { code: 400 })); } });
 });
 const bad = (msg) => Object.assign(new Error(msg), { code: 400 });
+const readRaw = (req) => new Promise((ok) => { let s = ''; req.on('data', (c) => { s += c; if (s.length > 2e6) req.destroy(); }); req.on('end', () => ok(s)); });
+// Our own sender address, so a bounce or auto-reply to our emails is never quoted
+const OWN_FROM = (String(process.env.EMAIL_FROM || '').match(/<([^>]+)>/)?.[1] || process.env.EMAIL_FROM || 'onboarding@resend.dev').toLowerCase();
 const findQuote = (id) => db.load().quotes.find((q) => q.id === id);
 const now = () => new Date().toISOString();
 const log = (q, type, text) => { (q.events ||= []).push({ at: now(), type, text }); };
@@ -154,6 +158,7 @@ function stats() {
     cacheEntries: s.cache.length,
     aiEnabled: aiAvailable(),
     email: invoice.emailMode,
+    inbound: !!process.env.RESEND_WEBHOOK_SECRET,
     storage: db.storage,
     model: MODEL,
     slaMinutes: SLA_MIN, alertMinutes: ALERT_MIN, escalateMinutes: ESCALATE_MIN,
@@ -252,6 +257,53 @@ async function quoteAction(q, action, req, base) {
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 
+// ---------- Automatic intake: client enquiry form and inbound email ----------
+async function intakeRoute(req, res, p, url, base) {
+  // Public enquiry form (frontend/enquiry.html): the client types their own details and requirement
+  if (p === '/api/public/enquiry' && req.method === 'POST') {
+    const b = await readBody(req);
+    if (b.website) { await json(res, 200, { ok: true }); return true; } // honeypot field, filled only by bots
+    if (!String(b.email || '').trim()) throw bad('Please add your email so we can send the quotation');
+    const q = await createQuote({ name: b.name, email: b.email, company: b.company, source: 'form', text: b.text }, base);
+    await json(res, 201, { ok: true, number: q.number, status: q.status === 'sent' ? 'sent' : 'review', email: q.client.email });
+    return true;
+  }
+  // Resend inbound email webhook (event email.received)
+  if (p === '/api/intake/resend' && req.method === 'POST') {
+    const raw = await readRaw(req);
+    intake.verifySvix(raw, req.headers);
+    const evt = JSON.parse(raw);
+    if (evt.type !== 'email.received') { await json(res, 200, { ignored: evt.type }); return true; }
+    const d = evt.data || {};
+    const store = db.load();
+    store.inbound ||= [];
+    if (store.inbound.includes(d.email_id)) { await json(res, 200, { duplicate: true }); return true; } // Resend retries
+    const mail = await intake.fetchReceived(d.email_id);
+    const from = mail.headers?.from || mail.from || d.from;
+    const result = await quoteFromEmail({ from, subject: mail.subject || d.subject, text: mail.text, html: mail.html }, base);
+    store.inbound = [d.email_id, ...store.inbound].slice(0, 300);
+    db.save();
+    await json(res, 200, result);
+    return true;
+  }
+  // Generic forwarder: POST {from, subject, text|html} with header x-intake-secret
+  if (p === '/api/intake/email' && req.method === 'POST') {
+    intake.checkSecret(req.headers, url);
+    const b = await readBody(req);
+    await json(res, 200, await quoteFromEmail({ from: b.name ? `${b.name} <${b.from}>` : b.from, subject: b.subject, text: b.text, html: b.html }, base));
+    return true;
+  }
+  return false;
+}
+
+async function quoteFromEmail(mail, base) {
+  const body = intake.inquiryFromEmail(mail);
+  if (!body.email || body.email === OWN_FROM || /mailer-daemon|no-?reply|postmaster/i.test(body.email)) return { ignored: 'automated sender' };
+  if (body.text.length < 10) return { ignored: 'empty message' };
+  const q = await createQuote(body, base);
+  return { number: q.number, status: q.status, reason: q.reason };
+}
+
 // ---------- Client-facing pages (links in the emails) ----------
 // GET shows the quote with an Accept button; only the POST accepts, so mail scanners that open links cannot accept by mistake.
 async function publicRoute(req, res, p, url, base) {
@@ -290,6 +342,7 @@ async function handler(req, res) {
   try {
     if (p.startsWith('/api/')) await db.init();
     if (await publicRoute(req, res, p, url, base)) return;
+    if (await intakeRoute(req, res, p, url, base)) return;
     if (p === '/api/inquiries' && req.method === 'POST') return json(res, 201, withSla(await createQuote(await readBody(req), base)));
     if (p === '/api/quotes' && req.method === 'GET') return json(res, 200, db.load().quotes.map(withSla));
     if (p === '/api/stats') return json(res, 200, stats());
@@ -334,7 +387,7 @@ async function handler(req, res) {
     res.writeHead(200, { 'Content-Type': (MIME[path.extname(file)] || 'text/plain') + '; charset=utf-8', 'Cache-Control': 'no-cache' });
     fs.createReadStream(file).pipe(res);
   } catch (e) {
-    json(res, [400, 502].includes(e.code) ? e.code : 500, { error: e.message }).catch(() => {});
+    json(res, [400, 401, 502].includes(e.code) ? e.code : 500, { error: e.message }).catch(() => {});
   }
 }
 

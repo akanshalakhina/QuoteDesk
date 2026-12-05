@@ -100,7 +100,7 @@ async function aiExtract(text, rc) {
   try {
     const res = await c.messages.create({
       model: MODEL,
-      max_tokens: 1024,
+      max_tokens: 4096,
       cache_control: { type: 'ephemeral' },
       system,
       messages: [{ role: 'user', content: text }],

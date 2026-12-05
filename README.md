@@ -29,6 +29,17 @@ Env vars: `PORT`, `AI_MODEL` (default `claude-haiku-5-5`), `COMPANY_NAME`, `COMP
 | `COMPANY_EMAIL` | Reply-to address on client emails. |
 | `KV_REST_API_URL`, `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`) | Keeps quotes in Upstash Redis. **Needed on Vercel**: serverless instances do not share files, so without it quotes and accept links get lost. |
 | `PUBLIC_URL` | Optional. Base address used in email links; defaults to the address the request came in on. |
+| `RESEND_WEBHOOK_SECRET` | Signing secret of the Resend webhook for `email.received`. Turns on quoting from inbound email. |
+| `INTAKE_SECRET` | Shared secret for `POST /api/intake/email` (any other forwarder: Zapier, Make, a Gmail script). |
+| `ANTHROPIC_API_KEY` | Turns on the AI lane, so vague or unusual requests are read by Claude instead of waiting for review. |
+
+### No manual entry: how inquiries come in
+
+1. **Enquiry form** at `/enquiry.html`: the client fills their own name, email and requirement. Link it from your website.
+2. **Email**: in Resend, open Emails → Receiving to get your `<id>.resend.app` address (or add an MX record for your own domain). Add a webhook for the `email.received` event pointing to `https://<your-app>/api/intake/resend` and set its signing secret as `RESEND_WEBHOOK_SECRET`. Every email the client sends to that address becomes a quote: sender name and email from the From header, company from the email domain, the requirement from the body (quoted replies and signatures removed).
+3. **Anything else** (WhatsApp tools, CRMs): `POST /api/intake/email` with header `x-intake-secret` and body `{from, name, subject, text}`.
+
+From there it is automatic: priced, emailed if it passes the auto-send rule, client accepts from the email, tax invoice emailed. Quotes that fail the rule (low confidence, above the limit) wait on the Review desk.
 
 ## How a request is answered (cheapest first)
 
@@ -78,6 +89,9 @@ Works on phones: the sidebar becomes a drawer and tables turn into cards.
 - `POST /api/quotes/:id/resend-invoice` → email the tax invoice again
 - `GET|POST /api/public/accept/:id?t=<token>` → client accept page (link in the quotation email)
 - `GET /api/public/doc/:id?t=<token>` → client view of the quotation or tax invoice
+- `POST /api/public/enquiry` `{name, email, company, text}` → enquiry form submission
+- `POST /api/intake/resend` → Resend `email.received` webhook (Svix-signed)
+- `POST /api/intake/email` `{from, name, subject, text|html}` + header `x-intake-secret` → generic email intake
 - `POST /api/quotes/:id/pay` `{amount, ref}` → record a payment (capped at the balance)
 - `POST /api/quotes/:id/discard`, `POST /api/quotes/:id/reopen`
 - `GET /api/quotes/:id/invoice` → printable quotation or tax invoice (CGST/SGST split)
