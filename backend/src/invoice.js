@@ -54,7 +54,7 @@ Payment terms: 40% advance, 40% on beta, 20% on go-live.${isTax ? ' GST split as
 // RESEND_API_KEY set -> real email through https://resend.com. Not set -> written to data/outbox (local dev).
 // EMAIL_FROM must use a domain verified in Resend; the default onboarding@resend.dev only delivers
 // to the email address of the Resend account owner, which is enough for a demo.
-const RESEND_KEY = process.env.RESEND_API_KEY || '';
+const RESEND_KEY = (process.env.RESEND_API_KEY || '').trim().replace(/^['"]|['"]$/g, '').replace(/^Bearer\s+/i, '');
 const FROM = process.env.EMAIL_FROM || `${COMPANY.name.replace(/[<>"]/g, '')} <onboarding@resend.dev>`;
 const REPLY_TO = process.env.COMPANY_EMAIL || '';
 
