@@ -225,10 +225,68 @@ const sendQuoteEmail = (q, links) => deliver({ to: q.client.email, subject: `You
 const sendInvoiceEmail = (q, links) => deliver({ to: q.client.email, subject: `Tax invoice ${q.invoiceNumber} · ${inr(q.pricing.total)} · ${COMPANY.name}`, html: invoiceEmail(q, links), tag: `${q.invoiceNumber}-${q.id}-invoice` });
 
 // Pages the client sees after clicking a link in the email
-const clientPage = (title, inner) => `<!DOCTYPE html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
-<style>body{margin:0;background:#f5f5f5;font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;color:#171717}main{max-width:560px;margin:40px auto;background:#fff;border:1px solid #e5e5e5;border-radius:12px;padding:28px}
-h1{font-size:22px;margin:0 0 4px}.muted{color:#525252}button,.b{display:inline-block;font:inherit;font-weight:600;padding:12px 22px;border-radius:8px;border:0;background:#1d4ed8;color:#fff;cursor:pointer;text-decoration:none}
-.b2{background:#fff;color:#171717;border:1px solid #d4d4d4}.big{font-size:26px;font-weight:700;margin:12px 0}</style></head><body><main>
-<div class=muted style="font-size:13px;margin-bottom:16px">${esc(COMPANY.name)}</div>${inner}</main></body></html>`;
+const clientPage = (title, inner) => `<!DOCTYPE html><html lang="en"><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f4f6;font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#171717}
+.top{background:#171717;color:#fff;padding:18px 24px;font-weight:700;font-size:17px}.top span{float:right;font-weight:400;font-size:13px;color:#d1d5db;margin-top:2px}
+main{max-width:620px;margin:28px auto;padding:0 16px}.card{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:28px;margin-bottom:16px}
+h1{font-size:24px;line-height:1.25;margin:0 0 6px}h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b7280;margin:0 0 12px}
+.muted{color:#6b7280}.facts{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid #e5e7eb;border-radius:10px;background:#f8fafc;margin:20px 0}
+.facts div{padding:12px 14px}.facts div+div{border-left:1px solid #e5e7eb}.facts small{display:block;color:#6b7280;font-size:12px}.facts b{font-size:16px}.facts .hi{color:#1d4ed8}
+.items{list-style:none;margin:0;padding:0}.items li{display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #e5e7eb;font-size:14px}.items li:last-child{border:0}
+.items .tot{font-weight:700;font-size:16px;border-top:1px solid #171717;padding-top:12px}.items .tot span:last-child{color:#1d4ed8}
+.steps{list-style:none;margin:0;padding:0;counter-reset:s}.steps li{position:relative;padding:0 0 16px 40px;font-size:14px}.steps li:before{counter-increment:s;content:counter(s);position:absolute;left:0;top:0;width:26px;height:26px;border-radius:13px;background:#eff6ff;color:#1d4ed8;font-weight:700;font-size:13px;text-align:center;line-height:26px}
+.steps li.done:before{content:"✓";background:#dcfce7;color:#15803d}.steps b{display:block}
+.ok{width:56px;height:56px;border-radius:28px;background:#dcfce7;color:#15803d;font-size:28px;line-height:56px;text-align:center;margin-bottom:16px}
+.b{display:inline-block;font:inherit;font-weight:700;padding:13px 24px;border-radius:8px;border:1px solid #1d4ed8;background:#1d4ed8;color:#fff;cursor:pointer;text-decoration:none;margin:4px 8px 4px 0}
+.b2{background:#fff;color:#171717;border-color:#d1d5db}.note{font-size:13px;color:#6b7280;margin:12px 0 0}
+blockquote{margin:0;border-left:3px solid #1d4ed8;background:#f8fafc;padding:10px 14px;font-style:italic;color:#374151;font-size:14px}
+@media(max-width:520px){.facts{grid-template-columns:1fr}.facts div+div{border-left:0;border-top:1px solid #e5e7eb}.card{padding:20px}}
+</style></head><body><div class=top>${esc(COMPANY.name)}<span>${esc(title)}</span></div><main>${inner}
+<p class=note style="text-align:center">${esc([COMPANY.name, ...companyLines()].join(' · '))}</p></main></body></html>`;
 
-module.exports = { render, sendQuoteEmail, sendInvoiceEmail, clientPage, esc, inr, emailMode: RESEND_KEY ? 'resend' : 'outbox' };
+const compactItems = (q, totalLabel) => {
+  const p = q.pricing;
+  const main = p.lines.filter((l) => !l.overhead);
+  const support = p.lines.filter((l) => l.overhead).reduce((a, l) => a + l.amount, 0) + p.contingency;
+  return `<ul class=items>${main.map((l) => `<li><span>${esc(l.description)} <span class=muted>× ${esc(l.qty)}</span></span><span>${inr(l.amount)}</span></li>`).join('')}
+${support ? `<li><span>Project management, testing &amp; quality</span><span>${inr(support)}</span></li>` : ''}
+${p.rush ? `<li><span>Priority delivery</span><span>${inr(p.rush)}</span></li>` : ''}${p.discount ? `<li><span>Returning client discount</span><span>−${inr(p.discount)}</span></li>` : ''}
+<li><span class=muted>GST @ ${p.gstPercent}%</span><span>${inr(p.gst)}</span></li>
+<li class=tot><span>${totalLabel}</span><span>${inr(p.total)}</span></li></ul>`;
+};
+
+// Before accepting: what they are agreeing to, and one clear button (POST, so mail scanners cannot accept)
+function confirmPage(q, view) {
+  const p = q.pricing, first = esc(q.client.name.split(' ')[0] || q.client.name);
+  const valid = fmtDate(new Date(q.createdAt).getTime() + 15 * 864e5);
+  return clientPage(`Quotation ${q.number}`, `<div class=card>
+<h1>Hi ${first}, please confirm your quotation</h1><p class=muted>${esc(headline(q))}</p>
+<div class=facts><div><small>Total incl. GST</small><b class=hi>${inr(p.total)}</b></div><div><small>Delivery</small><b>~${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}</b></div><div><small>Advance to start</small><b>${inr(Math.round(p.total * 0.4))}</b></div></div>
+<h2>What you are accepting</h2>${compactItems(q, 'Total payable')}
+<form method=post style="margin-top:20px"><button class=b type=submit>Accept quotation</button><a class="b b2" href="${esc(view)}">View full quotation</a></form>
+<p class=note>Accepting creates your GST tax invoice and emails it to ${esc(q.client.email)}. Payment terms: 40% advance, 40% on beta, 20% on go-live. Valid till ${valid}.</p></div>`);
+}
+
+// After accepting: confirmation, the invoice, what to pay now and what happens next
+function acceptedPage(q, view) {
+  const p = q.pricing, first = esc(q.client.name.split(' ')[0] || q.client.name), adv = Math.round(p.total * 0.4);
+  const mailed = q.invoiceDelivery && !q.invoiceDelivery.error;
+  const reply = COMPANY.email ? `<a class="b b2" href="mailto:${esc(COMPANY.email)}?subject=${encodeURIComponent(`Invoice ${q.invoiceNumber}`)}">Contact us</a>` : '';
+  return clientPage(`Invoice ${q.invoiceNumber}`, `<div class=card>
+<div class=ok>✓</div><h1>Thank you, ${first}! Your project is confirmed.</h1>
+<p class=muted>You accepted quotation ${esc(q.number)} for ${esc(headline(q).replace(/^./, (m) => m.toLowerCase()))}.</p>
+<div class=facts><div><small>Tax invoice</small><b>${esc(q.invoiceNumber)}</b></div><div><small>Invoice total</small><b>${inr(p.total)}</b></div><div><small>Advance due now</small><b class=hi>${inr(adv)}</b></div></div>
+<a class=b href="${esc(view)}">View or download invoice</a>${reply}
+</div>
+<div class=card><h2>What happens next</h2><ol class=steps>
+<li class=done><b>Quotation accepted</b><span class=muted>${fmtDate(q.acceptedAt)}</span></li>
+<li class=${mailed ? 'done' : ''}><b>${mailed ? 'Tax invoice emailed' : 'Tax invoice on its way'}</b><span class=muted>${mailed ? `Sent to ${esc(q.client.email)}. Not in your inbox? Check spam or promotions.` : `We will email it to ${esc(q.client.email)} shortly.`}</span></li>
+<li><b>Pay the 40% advance: ${inr(adv)}</b><span class=muted>Our team will share payment details with you on email today.</span></li>
+<li><b>Kick-off call</b><span class=muted>Within one working day of the advance, to plan screens, content and timelines.</span></li>
+<li><b>Delivery in about ${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}</b><span class=muted>40% when the beta is ready for your review, 20% on go-live.</span></li>
+</ol></div>
+<div class=card><h2>Invoice summary</h2>${compactItems(q, 'Invoice total')}</div>`);
+}
+
+module.exports = { render, sendQuoteEmail, sendInvoiceEmail, clientPage, confirmPage, acceptedPage, esc, inr, emailMode: RESEND_KEY ? 'resend' : 'outbox' };

@@ -1,4 +1,4 @@
-// Zero-dependency HTTP server (Node 18+). Optional: `npm i @anthropic-ai/sdk` + ANTHROPIC_API_KEY to enable the AI tier.
+// Zero-dependency HTTP server (Node 18+). AI reader: OPENROUTER_API_KEY (free models), or `npm i @anthropic-ai/sdk` + ANTHROPIC_API_KEY.
 const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -48,6 +48,8 @@ function decide(q, rc) {
   const empty = !q.pricing.lines.some((l) => !l.overhead);
   if (empty) return { status: 'needs_review', reason: 'No catalog items found in the message' };
   if (lowConf) return { status: 'needs_review', reason: `Confidence ${Math.round(q.extraction.confidence * 100)}% is below the ${Math.round(rc.autoSend.minConfidence * 100)}% auto-send bar` };
+  const missing = (q.extraction.unmatched || []).filter(Boolean);
+  if (missing.length) return { status: 'needs_review', reason: `Not in the rate card yet, price it by hand: ${missing.slice(0, 3).join(', ')}` };
   if (big) return { status: 'needs_review', reason: `Total is above the ₹${rc.autoSend.maxTotal.toLocaleString('en-IN')} auto-send limit` };
   if (!q.client.email) return { status: 'needs_review', reason: 'Client email is missing' };
   return { status: 'ready', reason: 'Confident match within limits' };
@@ -313,25 +315,13 @@ async function publicRoute(req, res, p, url, base) {
   const t = url.searchParams.get('t') || '';
   const ok = q && q.token && t.length === q.token.length && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(q.token));
   const { esc, inr, clientPage } = invoice;
-  if (!ok) { await html(res, 404, clientPage('Link not valid', '<h1>This link is not valid</h1><p class=muted>Please use the latest email we sent you, or reply to it and we will help.</p>')); return true; }
+  if (!ok) { await html(res, 404, clientPage('Link not valid', '<div class=card><h1>This link is not valid</h1><p class=muted>Please use the latest email we sent you, or reply to it and we will help.</p></div>')); return true; }
   if (m[1] === 'doc') { await html(res, 200, invoice.render(q)); return true; }
   const view = clientLinks(q, base).view;
   if (req.method === 'POST' && q.status === 'sent') await acceptQuote(q, 'client', base);
-  let body;
-  if (['accepted', 'paid'].includes(q.status)) {
-    const mailed = q.invoiceDelivery && !q.invoiceDelivery.error;
-    body = `<h1>Thank you, ${esc(q.client.name)}</h1><p class=muted>Quotation ${esc(q.number)} is accepted.</p>
-      <div class=big>Tax invoice ${esc(q.invoiceNumber)}</div><p>${inr(q.pricing.total)} including GST.${mailed ? ` A copy has been emailed to ${esc(q.client.email)}.` : ''}</p>
-      <p><a class=b href="${esc(view)}">View or download invoice</a></p>`;
-  } else if (q.status === 'sent') {
-    body = `<h1>Quotation ${esc(q.number)}</h1><p class=muted>For ${esc(q.client.name)}${q.client.company ? ', ' + esc(q.client.company) : ''}</p>
-      <div class=big>${inr(q.pricing.total)}</div><p class=muted>Including ${q.pricing.gstPercent}% GST · about ${q.pricing.timelineWeeks} week(s) · 40% advance, 40% on beta, 20% on go-live</p>
-      <form method=post><button type=submit>Accept quotation</button> &nbsp;<a class="b b2" href="${esc(view)}">View full quotation</a></form>
-      <p class=muted style="font-size:13px;margin-top:16px">Accepting creates your tax invoice and emails it to ${esc(q.client.email)}.</p>`;
-  } else {
-    body = `<h1>Quotation ${esc(q.number)}</h1><p class=muted>This quotation can no longer be accepted online. Please reply to our email and we will help.</p>`;
-  }
-  await html(res, 200, clientPage(`Quotation ${q.number}`, body));
+  if (['accepted', 'paid'].includes(q.status)) await html(res, 200, invoice.acceptedPage(q, view));
+  else if (q.status === 'sent') await html(res, 200, invoice.confirmPage(q, view));
+  else await html(res, 200, clientPage(`Quotation ${q.number}`, `<div class=card><h1>Quotation ${esc(q.number)}</h1><p class=muted>This quotation can no longer be accepted online. Please reply to our email and we will help.</p></div>`));
   return true;
 }
 

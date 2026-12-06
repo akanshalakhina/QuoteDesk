@@ -1,5 +1,6 @@
 // Requirement extraction: the ONLY place AI may be used.
-// Order (cheapest first):  L1 exact cache -> L2 similar cache -> L3 rules -> L4 AI (Claude Haiku)
+// Order: L1 exact cache -> L2 similar cache -> AI (OpenRouter or Claude) -> keyword rules as the fallback.
+// With no AI key set, rules answer and unclear briefs wait on the Review desk.
 // AI never computes a price. It only maps free text to catalog item ids + quantities.
 const crypto = require('crypto');
 const db = require('./db');
@@ -58,7 +59,80 @@ function rulesExtract(text, rc) {
   return { items, complexity, urgency, confidence: +Math.max(0, confidence).toFixed(2) };
 }
 
-// ---------- L4: Claude (only when rules are unsure) ----------
+// ---------- AI reader ----------
+// OPENROUTER_API_KEY -> OpenRouter (free models by default). ANTHROPIC_API_KEY -> Claude. OpenRouter wins if both are set.
+const OR_KEY = (process.env.OPENROUTER_API_KEY || '').trim();
+// Free models are rate limited and come and go, so OpenRouter falls through this list in order.
+const OR_MODELS = (process.env.OPENROUTER_MODELS || 'google/gemma-4-31b-it:free,nvidia/nemotron-3.5-super-vl:free,google/gemma-4-26b-a4b-it:free')
+  .split(',').map((m) => m.trim()).filter(Boolean);
+
+function systemPrompt(rc) {
+  return [
+    'You read a client enquiry for a software agency (English or Hinglish) and map it to a fixed service catalog.',
+    'Return only catalog ids that the client clearly needs, with a realistic quantity in the item\'s unit.',
+    'Never invent ids and never give prices. Anything that fits no id goes in "unmatched".',
+    'complexity: low (simple/basic/template), medium (normal), high (real-time, marketplace, enterprise scale).',
+    'urgency: rush only if the client asks for it fast (urgent, asap, jaldi, next week); otherwise normal.',
+    'confidence: 0 to 1, how sure you are the item list covers the request.',
+    'summary: one short English phrase naming what they want, e.g. "Food delivery app for Android and iOS with live tracking".',
+    'Catalog (id | name | unit):',
+    ...rc.catalog.map((x) => `${x.id} | ${x.name} | ${x.unit}`),
+  ].join('\n');
+}
+
+function clean(out, ids) {
+  const items = (Array.isArray(out.items) ? out.items : [])
+    .map((i) => ({ id: String(i.id || ''), qty: Math.max(1, Math.round(Number(i.qty) || 1)) }))
+    .filter((i) => ids.includes(i.id));
+  const seen = new Set();
+  return {
+    items: items.filter((i) => !seen.has(i.id) && seen.add(i.id)),
+    complexity: ['low', 'medium', 'high'].includes(out.complexity) ? out.complexity : 'medium',
+    urgency: out.urgency === 'rush' ? 'rush' : 'normal',
+    confidence: Math.min(1, Math.max(0, Number(out.confidence) || 0.7)),
+    summary: String(out.summary || '').slice(0, 140),
+    unmatched: Array.isArray(out.unmatched) ? out.unmatched.map(String).slice(0, 10) : [],
+  };
+}
+
+async function openRouterExtract(text, rc) {
+  const ids = rc.catalog.map((x) => x.id);
+  const shape = '{"items":[{"id":"<catalog id>","qty":<integer>}],"complexity":"low|medium|high","urgency":"normal|rush","confidence":<0-1>,"summary":"<short phrase>","unmatched":["<text>"]}';
+  try {
+    const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      signal: AbortSignal.timeout(25000),
+      headers: { Authorization: `Bearer ${OR_KEY}`, 'Content-Type': 'application/json', 'X-Title': 'Quote Desk' },
+      body: JSON.stringify({
+        models: OR_MODELS,
+        temperature: 0,
+        max_tokens: 1200,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt(rc) + `\n\nReply with JSON only, exactly this shape: ${shape}` },
+          { role: 'user', content: text },
+        ],
+      }),
+    });
+    const res = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(res.error?.message || `HTTP ${r.status}`);
+    const raw = res.choices?.[0]?.message?.content || '';
+    const json = raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1);
+    const out = clean(JSON.parse(json), ids);
+    const u = res.usage || {};
+    const store = db.load();
+    store.aiUsage.calls += 1;
+    store.aiUsage.inputTokens += u.prompt_tokens || 0;
+    store.aiUsage.outputTokens += u.completion_tokens || 0;
+    store.aiUsage.lastModel = res.model || OR_MODELS[0];
+    return out.items.length ? out : null;
+  } catch (e) {
+    console.error('OpenRouter extraction failed, falling back to rules:', e.message);
+    return null;
+  }
+}
+
+// ---------- Claude ----------
 let client = null;
 function getClient() {
   if (client !== null) return client;
@@ -73,17 +147,12 @@ const PRICE = { in: 0.10, out: 0.50, cacheRead: 0.01 };
 const MODEL = process.env.AI_MODEL || 'claude-haiku-5-5';
 
 async function aiExtract(text, rc) {
+  if (OR_KEY) return openRouterExtract(text, rc);
   const c = getClient();
   if (!c) return null;
   const ids = rc.catalog.map((x) => x.id);
   // System prompt is byte-identical on every call -> prompt cache hit after the first call.
-  const system = [
-    'You map a client requirement (English or Hinglish) to a fixed service catalog for a software agency.',
-    'Return only catalog ids that are clearly required, with a realistic quantity in the item\'s unit.',
-    'Never invent ids, never give prices. If something does not fit any id, mention it in "unmatched".',
-    'Catalog (id | name | unit):',
-    ...rc.catalog.map((x) => `${x.id} | ${x.name} | ${x.unit}`),
-  ].join('\n');
+  const system = systemPrompt(rc);
   const schema = {
     type: 'object', additionalProperties: false,
     required: ['items', 'complexity', 'urgency', 'confidence', 'summary', 'unmatched'],
@@ -116,7 +185,7 @@ async function aiExtract(text, rc) {
     store.aiUsage.outputTokens += u.output_tokens || 0;
     store.aiUsage.cacheReadTokens += u.cache_read_input_tokens || 0;
     store.aiUsage.usd += ((u.input_tokens || 0) * PRICE.in + (u.output_tokens || 0) * PRICE.out + (u.cache_read_input_tokens || 0) * PRICE.cacheRead) / 1e6;
-    return { ...out, items: out.items.filter((i) => ids.includes(i.id) && i.qty > 0) };
+    return clean(out, ids);
   } catch (e) {
     console.error('AI extraction failed, falling back to rules:', e.message);
     return null;
@@ -151,21 +220,23 @@ async function extract(text) {
     return { ...best.extraction, items, urgency: rules.urgency, source: 'cache-similar', similarity: +bestScore.toFixed(2) };
   }
 
-  // L3 rules good enough
+  // AI reads every new brief when a key is set
+  if (aiOn()) {
+    const ai = await aiExtract(text, rc);
+    if (ai) {
+      const result = { ...ai, source: 'ai' };
+      remember(h, vec, result);
+      return result;
+    }
+  }
+
+  // Rules: the fallback when there is no AI key or the AI call failed
   if (rules.confidence >= RULES_THRESHOLD) {
     const result = { ...rules, summary: '', unmatched: [], source: 'rules' };
     remember(h, vec, result);
     return result;
   }
-
-  // L4 AI
-  const ai = await aiExtract(text, rc);
-  if (ai) {
-    const result = { ...ai, source: 'ai' };
-    remember(h, vec, result);
-    return result;
-  }
-  // No AI key / AI failed: rules result, flagged for human review
+  // Unclear and no AI answer: flagged for human review
   return { ...rules, summary: '', unmatched: [], source: 'rules-lowconf' };
 }
 
@@ -189,4 +260,7 @@ function forget(text) {
   store.cache = store.cache.filter((e) => e.hash !== h || e.golden);
 }
 
-module.exports = { extract, learn, forget, rulesExtract, aiAvailable: () => !!getClient(), MODEL };
+const aiOn = () => !!OR_KEY || !!getClient();
+const modelName = () => (OR_KEY ? `OpenRouter: ${OR_MODELS[0]}` : MODEL);
+
+module.exports = { extract, learn, forget, rulesExtract, aiAvailable: aiOn, MODEL: modelName(), modelName };

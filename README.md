@@ -31,7 +31,8 @@ Env vars: `PORT`, `AI_MODEL` (default `claude-haiku-5-5`), `COMPANY_NAME`, `COMP
 | `PUBLIC_URL` | Optional. Base address used in email links; defaults to the address the request came in on. |
 | `RESEND_WEBHOOK_SECRET` | Signing secret of the Resend webhook for `email.received`. Turns on quoting from inbound email. |
 | `INTAKE_SECRET` | Shared secret for `POST /api/intake/email` (any other forwarder: Zapier, Make, a Gmail script). |
-| `ANTHROPIC_API_KEY` | Turns on the AI lane, so vague or unusual requests are read by Claude instead of waiting for review. |
+| `OPENROUTER_API_KEY` | Turns on the AI reader through OpenRouter. Every new enquiry is read by AI (free models: `google/gemma-4-31b-it:free`, then two fallbacks; change with `OPENROUTER_MODELS`, comma separated). Keyword rules take over if the AI call fails. |
+| `ANTHROPIC_API_KEY` | Same, through Claude, when no OpenRouter key is set. |
 
 ### No manual entry: how inquiries come in
 
