@@ -18,7 +18,7 @@ set ANTHROPIC_API_KEY=...   # PowerShell: $env:ANTHROPIC_API_KEY="..."
 npm start
 ```
 
-Env vars: `PORT`, `AI_MODEL` (default `claude-haiku-5-5`), `COMPANY_NAME`, `COMPANY_GSTIN`, `COMPANY_EMAIL`.
+Env vars: `PORT`, `AI_MODEL` (default `claude-haiku-5-5`), `COMPANY_NAME`, `COMPANY_GSTIN`, `COMPANY_EMAIL`, `COMPANY_PHONE`, `COMPANY_ADDRESS` (shown on quotes, invoices and emails; empty ones are left out).
 
 ### Email (Resend) and storage
 

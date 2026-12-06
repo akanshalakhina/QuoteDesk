@@ -7,11 +7,15 @@ const { DATA_DIR } = require('./db');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
 
+const env = (k) => (process.env[k] || '').trim();
 const COMPANY = {
-  name: process.env.COMPANY_NAME || 'Your Company Pvt. Ltd.',
-  gstin: process.env.COMPANY_GSTIN || 'GSTIN: to be configured',
-  email: process.env.COMPANY_EMAIL || 'billing@yourcompany.example',
+  name: env('COMPANY_NAME') || 'Quote Desk',
+  gstin: env('COMPANY_GSTIN'),
+  email: env('COMPANY_EMAIL'),
+  phone: env('COMPANY_PHONE'),
+  address: env('COMPANY_ADDRESS'),
 };
+const companyLines = () => [COMPANY.address, COMPANY.gstin && `GSTIN ${COMPANY.gstin}`, COMPANY.email, COMPANY.phone].filter(Boolean);
 
 function render(q) {
   const p = q.pricing;
@@ -38,7 +42,7 @@ h1{font-size:28px;font-weight:500;margin:0}table{width:100%;border-collapse:coll
 th{font-weight:500;color:#525252;font-size:13px}.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}.top{display:flex;justify-content:space-between;gap:24px;flex-wrap:wrap}.muted{color:#525252}
 .tot td{font-weight:600;font-size:16px;border-top:2px solid #171717}button{font:inherit;padding:8px 16px;border-radius:8px;border:1px solid #d4d4d4;background:#fff;cursor:pointer}@media print{button{display:none}}</style></head><body>
 <div class=top><div><h1>${isTax ? 'Tax invoice' : 'Quotation'}</h1><div class=muted>${meta}</div></div>
-<div><b>${esc(COMPANY.name)}</b><br><span class=muted>${esc(COMPANY.gstin)}<br>${esc(COMPANY.email)}</span></div></div>
+<div><b>${esc(COMPANY.name)}</b><br><span class=muted>${companyLines().map(esc).join('<br>')}</span></div></div>
 <p><b>Bill to:</b> ${esc(q.client.name)}${q.client.company ? ', ' + esc(q.client.company) : ''}<br><span class=muted>${esc(q.client.email)}</span></p>
 ${q.extraction.summary ? `<p class=muted>${esc(q.extraction.summary)}</p>` : ''}
 <table><thead><tr><th>Item</th><th class=n>Qty</th><th class=n>Hours</th><th class=n>Amount</th></tr></thead><tbody>${rows}${extra}
@@ -76,50 +80,149 @@ async function deliver({ to, subject, html, tag }) {
   return { channel: 'email (Resend)', to, at: new Date().toISOString(), id: out.id };
 }
 
-const btn = (href, label, primary) => `<a href="${esc(href)}" style="display:inline-block;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px;${primary ? 'background:#1d4ed8;color:#ffffff' : 'background:#ffffff;color:#171717;border:1px solid #d4d4d4'}">${esc(label)}</a>`;
+// ---- Email templates: table layout + inline styles so they render the same in Gmail, Outlook and phones ----
+const BLUE = '#1d4ed8', INK = '#171717', MUTE = '#6b7280', LINE = '#e5e7eb', SOFT = '#f8fafc';
 
-function itemsTable(q) {
-  const p = q.pricing;
-  const td = 'padding:8px 0;border-bottom:1px solid #e5e5e5;font-size:14px';
-  const rows = p.lines.map((l) => `<tr><td style="${td}">${esc(l.description)}${l.overhead ? '' : ` <span style="color:#737373">× ${esc(l.qty)} ${esc(l.unit)}</span>`}</td><td style="${td};text-align:right;white-space:nowrap">${inr(l.amount)}</td></tr>`).join('');
-  const extra = [['Contingency buffer', p.contingency], p.rush ? ['Rush delivery', p.rush] : null, p.discount ? ['Returning client discount', -p.discount] : null]
-    .filter(Boolean).map(([k, v]) => `<tr><td style="${td}">${k}</td><td style="${td};text-align:right">${v < 0 ? '−' + inr(-v) : inr(v)}</td></tr>`).join('');
-  return `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;margin:16px 0">${rows}${extra}
-<tr><td style="${td}">Subtotal</td><td style="${td};text-align:right">${inr(p.subtotal)}</td></tr>
-<tr><td style="${td}">GST @ ${p.gstPercent}%</td><td style="${td};text-align:right">${inr(p.gst)}</td></tr>
-<tr><td style="padding:12px 0;font-weight:700;font-size:16px">${q.invoiceNumber ? 'Invoice total' : 'Total payable'}</td><td style="padding:12px 0;font-weight:700;font-size:16px;text-align:right;white-space:nowrap">${inr(p.total)}</td></tr></table>`;
+// Client-facing wording for each rate-card item
+const ABOUT = {
+  web_pages: 'Custom design and build for every page, mobile friendly',
+  auth: 'Sign up, login, password reset and user roles',
+  admin_dashboard: 'Back office to manage users, content and data',
+  payments: 'Secure online payments (Razorpay, Stripe or similar)',
+  ecommerce: 'Product listings, cart, checkout and order tracking',
+  mobile_app: 'App built and published to the store',
+  crm: 'Capture, track and follow up on enquiries and leads',
+  ai_chatbot: 'AI assistant that answers from your business information',
+  integration: 'Connection to an outside service through its API',
+  reports: 'Dashboards and downloadable reports',
+  notifications: 'Automatic email, SMS or WhatsApp alerts',
+  multilang: 'Content in more than one language',
+  deployment: 'Server, domain, SSL certificate and go-live',
+  maintenance: 'Bug fixes, updates and support every month',
+};
+const SHORT = {
+  web_pages: (n) => `${n}-page website`, auth: () => 'user login', admin_dashboard: () => 'an admin dashboard',
+  payments: () => 'online payments', ecommerce: () => 'an online store', mobile_app: (n) => `a mobile app (${n} platform${n > 1 ? 's' : ''})`,
+  crm: () => 'lead management', ai_chatbot: () => 'an AI chatbot', integration: () => 'API integrations', reports: () => 'reports',
+  notifications: () => 'notifications', multilang: () => 'multi-language support', deployment: () => 'hosting setup',
+  maintenance: (n) => `${n} month${n > 1 ? 's' : ''} of support`,
+};
+
+// One line that says what this quote is for, built from what the client asked
+function headline(q) {
+  if (q.extraction.summary) return q.extraction.summary;
+  const parts = q.pricing.lines.filter((l) => !l.overhead).map((l) => (SHORT[l.id] ? SHORT[l.id](l.qty) : l.description.toLowerCase()));
+  if (!parts.length) return 'your project';
+  const [first, ...rest] = parts;
+  const txt = rest.length ? `${first} with ${rest.length > 1 ? rest.slice(0, -1).join(', ') + ' and ' + rest[rest.length - 1] : rest[0]}` : first;
+  return txt.charAt(0).toUpperCase() + txt.slice(1);
 }
 
-const wrap = (inner) => `<!DOCTYPE html><html><body style="margin:0;background:#f5f5f5;font-family:Arial,Helvetica,sans-serif;color:#171717">
-<table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:24px 12px">
-<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#ffffff;border-radius:12px;border:1px solid #e5e5e5"><tr><td style="padding:28px">
-<div style="font-size:13px;color:#737373;margin-bottom:20px">${esc(COMPANY.name)}</div>${inner}
-<p style="font-size:12px;color:#737373;margin:28px 0 0">${esc(COMPANY.name)} · ${esc(COMPANY.gstin)} · ${esc(COMPANY.email)}</p>
+const fmtDate = (d) => new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+const btn = (href, label, primary) => `<a href="${esc(href)}" style="display:inline-block;padding:13px 24px;border-radius:8px;text-decoration:none;font-weight:700;font-size:15px;${primary ? `background:${BLUE};color:#ffffff;border:1px solid ${BLUE}` : `background:#ffffff;color:${INK};border:1px solid #d1d5db`}">${esc(label)}</a>`;
+const label = (t) => `<div style="font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:${MUTE};margin:0 0 8px">${t}</div>`;
+const section = (title, inner) => `<tr><td style="padding:24px 32px 0">${label(title)}${inner}</td></tr>`;
+
+// Three facts side by side (stack on narrow phones because each cell keeps its own width)
+const facts = (cells) => `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;background:${SOFT};border:1px solid ${LINE};border-radius:10px"><tr>${cells.map(([k, v], i) =>
+  `<td valign="top" style="padding:14px 16px;${i ? `border-left:1px solid ${LINE};` : ''}width:${Math.floor(100 / cells.length)}%"><div style="font-size:12px;color:${MUTE};margin-bottom:4px">${k}</div><div style="font-size:15px;font-weight:700;color:${INK}">${v}</div></td>`).join('')}</tr></table>`;
+
+function scopeTable(q, { tax } = {}) {
+  const p = q.pricing;
+  const td = `padding:12px 0;border-bottom:1px solid ${LINE};font-size:14px;vertical-align:top`;
+  const num = `${td};text-align:right;white-space:nowrap`;
+  const main = p.lines.filter((l) => !l.overhead);
+  // Project management, QA and the risk buffer are one line for the client: they belong to every project
+  const support = p.lines.filter((l) => l.overhead).reduce((a, l) => a + l.amount, 0) + p.contingency;
+  const rows = main.map((l) => `<tr><td style="${td}"><div style="font-weight:600;color:${INK}">${esc(l.description)}</div>${ABOUT[l.id] ? `<div style="font-size:13px;color:${MUTE};margin-top:2px">${esc(ABOUT[l.id])}</div>` : ''}</td>
+<td style="${num};color:${MUTE};padding-left:12px">${esc(l.qty)} ${esc(l.unit)}${l.qty > 1 ? 's' : ''}</td><td style="${num};padding-left:12px">${inr(l.amount)}</td></tr>`).join('');
+  const supportRow = support ? `<tr><td style="${td}"><div style="font-weight:600;color:${INK}">Project management, testing &amp; quality</div><div style="font-size:13px;color:${MUTE};margin-top:2px">Planning, weekly updates, QA on every feature and a buffer for small changes</div></td><td style="${num};color:${MUTE};padding-left:12px">Included</td><td style="${num};padding-left:12px">${inr(support)}</td></tr>` : '';
+  const adj = [p.rush ? ['Priority delivery', p.rush] : null, p.discount ? ['Returning client discount', -p.discount] : null].filter(Boolean)
+    .map(([k, v]) => `<tr><td colspan="2" style="${td}">${k}</td><td style="${num}">${v < 0 ? '−' + inr(-v) : inr(v)}</td></tr>`).join('');
+  const half = Math.round(p.gst / 2);
+  const gst = tax
+    ? `<tr><td colspan="2" style="padding:6px 0;font-size:14px;color:${MUTE}">CGST @ ${p.gstPercent / 2}%</td><td style="padding:6px 0;font-size:14px;text-align:right">${inr(half)}</td></tr><tr><td colspan="2" style="padding:6px 0;font-size:14px;color:${MUTE}">SGST @ ${p.gstPercent / 2}%</td><td style="padding:6px 0;font-size:14px;text-align:right">${inr(p.gst - half)}</td></tr>`
+    : `<tr><td colspan="2" style="padding:6px 0;font-size:14px;color:${MUTE}">GST @ ${p.gstPercent}%</td><td style="padding:6px 0;font-size:14px;text-align:right">${inr(p.gst)}</td></tr>`;
+  return `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse">
+<tr><td style="padding:0 0 8px;font-size:12px;color:${MUTE};border-bottom:1px solid ${INK}">Item</td><td style="padding:0 0 8px 12px;font-size:12px;color:${MUTE};text-align:right;border-bottom:1px solid ${INK}">Qty</td><td style="padding:0 0 8px 12px;font-size:12px;color:${MUTE};text-align:right;border-bottom:1px solid ${INK}">Amount</td></tr>
+${rows}${supportRow}${adj}
+<tr><td colspan="2" style="padding:14px 0 6px;font-size:14px;color:${MUTE}">Subtotal</td><td style="padding:14px 0 6px;font-size:14px;text-align:right">${inr(p.subtotal)}</td></tr>
+${gst}
+<tr><td colspan="3" style="padding:10px 0 0"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#eff6ff;border-radius:8px"><tr>
+<td style="padding:14px 16px;font-size:15px;font-weight:700;color:${INK}">${tax ? 'Invoice total' : 'Total payable'} <span style="font-weight:400;color:${MUTE};font-size:13px">incl. GST</span></td>
+<td style="padding:14px 16px;font-size:20px;font-weight:700;color:${BLUE};text-align:right;white-space:nowrap">${inr(p.total)}</td></tr></table></td></tr></table>`;
+}
+
+function paySchedule(q, { highlightFirst } = {}) {
+  const t = q.pricing.total, a = Math.round(t * 0.4), b = Math.round(t * 0.4), c = t - a - b;
+  const row = (k, when, v, hi) => `<tr><td style="padding:10px 0;border-bottom:1px solid ${LINE};font-size:14px"><b style="color:${hi ? BLUE : INK}">${k}</b> <span style="color:${MUTE}">· ${when}</span></td><td style="padding:10px 0;border-bottom:1px solid ${LINE};font-size:14px;text-align:right;white-space:nowrap;font-weight:${hi ? 700 : 400};color:${hi ? BLUE : INK}">${inr(v)}</td></tr>`;
+  return `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse">
+${row('40% advance', highlightFirst ? 'due now, to start work' : 'to start work', a, highlightFirst)}${row('40%', 'when the beta is ready for your review', b)}${row('20%', 'on go-live', c)}</table>`;
+}
+
+const steps = (items) => `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">${items.map((t, i) =>
+  `<tr><td valign="top" style="padding:0 12px 10px 0;width:26px"><div style="width:24px;height:24px;line-height:24px;border-radius:12px;background:#eff6ff;color:${BLUE};font-size:12px;font-weight:700;text-align:center">${i + 1}</div></td><td style="padding:2px 0 10px;font-size:14px;color:${INK};line-height:1.5">${t}</td></tr>`).join('')}</table>`;
+
+function wrap({ kind, number, preheader, body }) {
+  const contact = companyLines();
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"></head>
+<body style="margin:0;padding:0;background:#f3f4f6;font-family:Arial,Helvetica,sans-serif;color:${INK}">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0">${esc(preheader)}</div>
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f3f4f6"><tr><td align="center" style="padding:28px 12px">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:620px;background:#ffffff;border-radius:14px;border:1px solid ${LINE};overflow:hidden">
+<tr><td style="background:${INK};padding:22px 32px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>
+<td style="font-size:18px;font-weight:700;color:#ffffff">${esc(COMPANY.name)}</td>
+<td style="text-align:right;font-size:12px;color:#d1d5db;letter-spacing:.06em;text-transform:uppercase">${kind}<div style="font-size:14px;color:#ffffff;letter-spacing:0;text-transform:none;font-weight:700;margin-top:2px">${esc(number)}</div></td>
+</tr></table></td></tr>
+${body}
+<tr><td style="padding:28px 32px;border-top:1px solid ${LINE};margin-top:28px;background:${SOFT}">
+<div style="font-size:13px;font-weight:700;color:${INK}">${esc(COMPANY.name)}</div>
+${contact.length ? `<div style="font-size:12px;color:${MUTE};line-height:1.6;margin-top:4px">${contact.map(esc).join(' · ')}</div>` : ''}
+<div style="font-size:12px;color:${MUTE};margin-top:8px">Questions? Just reply to this email.</div>
 </td></tr></table></td></tr></table></body></html>`;
+}
 
 function quoteEmail(q, links) {
-  const p = q.pricing;
-  const valid = new Date(new Date(q.createdAt).getTime() + 15 * 864e5).toLocaleDateString('en-IN');
-  return wrap(`<h1 style="font-size:22px;margin:0 0 4px">Your quotation ${esc(q.number)}</h1>
-<p style="font-size:14px;color:#525252;margin:0">Valid till ${valid}</p>
-<p style="font-size:14px;line-height:1.6">Hi ${esc(q.client.name)},<br>Thank you for your enquiry. Here is our quotation, worked out from the requirement you shared.</p>
-${itemsTable(q)}
-<p style="font-size:14px;color:#525252;line-height:1.6">About ${p.totalHours} hours of work, delivered in about ${p.timelineWeeks} week(s). Payment terms: 40% advance, 40% on beta, 20% on go-live.</p>
-<p style="margin:24px 0 8px">${btn(links.accept, 'Accept quotation', true)}&nbsp;&nbsp;${btn(links.view, 'View full quotation')}</p>
-<p style="font-size:13px;color:#737373;line-height:1.6">When you accept, your tax invoice is created and emailed to you straight away. Questions? Just reply to this email.</p>`);
+  const p = q.pricing, c = q.client;
+  const valid = fmtDate(new Date(q.createdAt).getTime() + 15 * 864e5);
+  const ask = String(q.text || '').trim();
+  const body = `
+<tr><td style="padding:28px 32px 0">
+<p style="font-size:15px;margin:0 0 6px">Hi ${esc(c.name.split(' ')[0] || c.name)},</p>
+<p style="font-size:15px;line-height:1.6;margin:0;color:#374151">Thank you for reaching out. Based on your requirement, here is our quotation for <b style="color:${INK}">${esc(headline(q))}</b>.</p>
+</td></tr>
+<tr><td style="padding:20px 32px 0">${facts([['Total incl. GST', inr(p.total)], ['Delivery', `~${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}`], ['Valid till', valid]])}</td></tr>
+${section('Prepared for', `<div style="font-size:14px;line-height:1.6"><b>${esc(c.name)}</b>${c.company ? `<br>${esc(c.company)}` : ''}<br><span style="color:${MUTE}">${esc(c.email)}</span></div>`)}
+${ask ? section('Your requirement', `<div style="border-left:3px solid ${BLUE};background:${SOFT};padding:12px 16px;font-size:14px;line-height:1.6;color:#374151;font-style:italic">“${esc(ask.length > 600 ? ask.slice(0, 600) + '…' : ask)}”</div>`) : ''}
+${section('Scope and price', scopeTable(q))}
+${section('Payment schedule', paySchedule(q))}
+${section('What happens next', steps(['Check the scope and price above.', 'Press <b>Accept quotation</b> below.', 'Your GST tax invoice is emailed to you straight away and we schedule the kick-off call.']))}
+<tr><td style="padding:24px 32px 32px">${btn(links.accept, 'Accept quotation', true)}&nbsp;&nbsp;${btn(links.view, 'View full quotation')}
+<div style="font-size:12px;color:${MUTE};margin-top:14px;line-height:1.5">Need a change in scope? Reply to this email and we will send a revised quotation. Prices are valid till ${valid}.</div></td></tr>`;
+  return wrap({ kind: 'Quotation', number: q.number, preheader: `${headline(q)}: ${inr(p.total)} incl. GST, delivery in about ${p.timelineWeeks} week(s).`, body });
 }
 
 function invoiceEmail(q, links) {
-  return wrap(`<h1 style="font-size:22px;margin:0 0 4px">Tax invoice ${esc(q.invoiceNumber)}</h1>
-<p style="font-size:14px;color:#525252;margin:0">Against quotation ${esc(q.number)} · ${new Date(q.acceptedAt).toLocaleDateString('en-IN')}</p>
-<p style="font-size:14px;line-height:1.6">Hi ${esc(q.client.name)},<br>Thank you for accepting our quotation. Your tax invoice is below.</p>
-${itemsTable(q)}
-<p style="font-size:14px;color:#525252;line-height:1.6">Payment terms: 40% advance (${inr(Math.round(q.pricing.total * 0.4))}) to start, 40% on beta, 20% on go-live.</p>
-<p style="margin:24px 0 8px">${btn(links.view, 'View or download invoice', true)}</p>`);
+  const p = q.pricing, c = q.client, adv = Math.round(p.total * 0.4);
+  const body = `
+<tr><td style="padding:28px 32px 0">
+<p style="font-size:15px;margin:0 0 6px">Hi ${esc(c.name.split(' ')[0] || c.name)},</p>
+<p style="font-size:15px;line-height:1.6;margin:0;color:#374151">Thank you for accepting quotation ${esc(q.number)} for <b style="color:${INK}">${esc(headline(q))}</b>. Your tax invoice is below. We will start as soon as the advance is received.</p>
+</td></tr>
+<tr><td style="padding:20px 32px 0">${facts([['Invoice date', fmtDate(q.acceptedAt)], ['Invoice total', inr(p.total)], ['Due now', inr(adv)]])}</td></tr>
+<tr><td style="padding:24px 32px 0"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>
+<td valign="top" style="width:50%;padding-right:12px">${label('Billed to')}<div style="font-size:14px;line-height:1.6"><b>${esc(c.name)}</b>${c.company ? `<br>${esc(c.company)}` : ''}<br><span style="color:${MUTE}">${esc(c.email)}</span></div></td>
+<td valign="top" style="width:50%">${label('Billed by')}<div style="font-size:14px;line-height:1.6"><b>${esc(COMPANY.name)}</b>${companyLines().length ? `<br><span style="color:${MUTE}">${companyLines().map(esc).join('<br>')}</span>` : ''}</div></td>
+</tr></table></td></tr>
+${section('Invoice details', scopeTable(q, { tax: true }))}
+${section('Payment schedule', paySchedule(q, { highlightFirst: true }))}
+<tr><td style="padding:24px 32px 32px">${btn(links.view, 'View or download invoice', true)}
+<div style="font-size:12px;color:${MUTE};margin-top:14px;line-height:1.5">GST is split as CGST and SGST for an intra-state supply; inter-state clients are billed IGST. Keep this email for your records.</div></td></tr>`;
+  return wrap({ kind: 'Tax invoice', number: q.invoiceNumber, preheader: `Tax invoice ${q.invoiceNumber}: ${inr(p.total)}. Advance due now ${inr(adv)}.`, body });
 }
 
-const sendQuoteEmail = (q, links) => deliver({ to: q.client.email, subject: `Quotation ${q.number} from ${COMPANY.name} · ${inr(q.pricing.total)}`, html: quoteEmail(q, links), tag: `${q.number}-${q.id}-quote-${q.sendCount || 1}` });
-const sendInvoiceEmail = (q, links) => deliver({ to: q.client.email, subject: `Tax invoice ${q.invoiceNumber} from ${COMPANY.name} · ${inr(q.pricing.total)}`, html: invoiceEmail(q, links), tag: `${q.invoiceNumber}-${q.id}-invoice` });
+const sendQuoteEmail = (q, links) => deliver({ to: q.client.email, subject: `Your quotation for ${headline(q).replace(/^./, (m) => m.toLowerCase())} · ${q.number}`, html: quoteEmail(q, links), tag: `${q.number}-${q.id}-quote-${q.sendCount || 1}` });
+const sendInvoiceEmail = (q, links) => deliver({ to: q.client.email, subject: `Tax invoice ${q.invoiceNumber} · ${inr(q.pricing.total)} · ${COMPANY.name}`, html: invoiceEmail(q, links), tag: `${q.invoiceNumber}-${q.id}-invoice` });
 
 // Pages the client sees after clicking a link in the email
 const clientPage = (title, inner) => `<!DOCTYPE html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
