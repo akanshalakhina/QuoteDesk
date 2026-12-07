@@ -40,6 +40,10 @@ function normalize(d) {
   d.counters.invoice ??= 0;
   d.cache ||= [];
   d.aiUsage ||= empty().aiUsage;
+  d.settings ||= {};
+  d.sessions ||= [];
+  d.audit ||= [];
+  d.suppressed ||= [];
   for (const q of d.quotes) if (q.status === 'auto_approved') q.status = 'ready'; // older data
   return d;
 }

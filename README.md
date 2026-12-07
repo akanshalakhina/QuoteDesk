@@ -33,6 +33,23 @@ Env vars: `PORT`, `AI_MODEL` (default `claude-haiku-5-5`), `COMPANY_NAME`, `COMP
 | `INTAKE_SECRET` | Shared secret for `POST /api/intake/email` (any other forwarder: Zapier, Make, a Gmail script). |
 | `OPENROUTER_API_KEY` | Turns on the AI reader through OpenRouter. Every new enquiry is read by AI (free models: `google/gemma-4-31b-it:free`, then two fallbacks; change with `OPENROUTER_MODELS`, comma separated). Keyword rules take over if the AI call fails. |
 | `ANTHROPIC_API_KEY` | Same, through Claude, when no OpenRouter key is set. |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | **Required.** The admin sign-in. Used once: on the first sign-in the password is stored as a hash and 2FA is set up with an authenticator app (Microsoft or Google Authenticator). Change the password later from Admin → Security. |
+| `ADMIN_RESET_2FA` | Set to `1` only if the admin lost the phone: the next sign-in shows a new 2FA QR. Remove it afterwards. |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Optional. Payment QRs are made by Razorpay instead of a plain UPI QR. |
+| `RAZORPAY_WEBHOOK_SECRET` | With the Razorpay webhook (`qr_code.credited`, `payment.captured` → `/api/payments/razorpay`), payments are confirmed automatically by transaction. |
+| `UPI_ID`, `UPI_PAYEE_NAME` | Optional starting values. The admin sets the UPI ID in Admin → Payments; that value wins. |
+
+### Security
+
+- **Sign-in**: every dashboard page and `/api/*` route (except client links, webhooks and the public enquiry form) needs the admin session: password, then a 6-digit authenticator code. Session cookie is HttpOnly, SameSite=Strict, 12 hours. Five wrong attempts lock sign-in for 15 minutes.
+- **Sensitive actions** need a fresh authenticator code: changing the UPI ID or business details, changing the password, deleting a quote. All of them land in the security log (Admin → Security).
+- **Input cleaning** (`backend/src/security.js`): every JSON body is stripped of control and hidden characters and prototype keys; names and references lose HTML and leading formula characters (`= + - @`); free text loses markup. CSV exports escape formulas. Storage is JSON in Redis, so there is no SQL to inject into.
+- **Email check before sending** (`backend/src/emailcheck.js`): format, common typos (`gmial.com`), throwaway inboxes, the domain must accept mail (MX record), and addresses that bounced or complained are never mailed again (Resend `email.bounced` / `email.complained` on the same webhook).
+- **Headers**: CSP (server pages use a per-response nonce), `X-Frame-Options: DENY`, `nosniff`, HSTS.
+
+### Payments
+
+Tax invoice → schedule 40% advance / 40% beta / 20% go-live. The invoice email, the accepted page and the invoice have a **Pay** button: the client opens a page that makes a UPI QR for the exact amount due, valid for 10 minutes (Admin → Payments), then enters the 12-digit UPI transaction ID (UTR). The team checks it in the bank app and presses **Found it, record**. With Razorpay keys the QR comes from Razorpay and its webhook records the payment by itself. A transaction ID can be recorded on one invoice only. The team can also record UPI, bank transfer, cash, cheque or card payments by hand, with date and transaction ID. **History** lists every quotation, invoice and payment with date and time, and exports CSV.
 
 ### No manual entry: how inquiries come in
 
@@ -93,7 +110,14 @@ Works on phones: the sidebar becomes a drawer and tables turn into cards.
 - `POST /api/public/enquiry` `{name, email, company, text}` → enquiry form submission
 - `POST /api/intake/resend` → Resend `email.received` webhook (Svix-signed)
 - `POST /api/intake/email` `{from, name, subject, text|html}` + header `x-intake-secret` → generic email intake
-- `POST /api/quotes/:id/pay` `{amount, ref}` → record a payment (capped at the balance)
+- `POST /api/quotes/:id/pay` `{amount, mode, ref, date}` → record a payment by hand (capped at the balance, transaction ID unique)
+- `POST /api/quotes/:id/qr` → payment QR for the next amount due; `POST /api/quotes/:id/verify-claim` `{requestId, approve}`
+- `POST /api/quotes/:id/delete` `{code}` → permanent delete (authenticator code)
+- `GET|POST /api/public/pay/:id?t=<token>` (+ `/qr`, `/status`, `/claim`) → client payment page
+- `POST /api/payments/razorpay` → Razorpay webhook (signed)
+- `POST /api/auth/login`, `/api/auth/verify`, `/api/auth/logout`, `GET /api/auth/me`
+- `GET /api/admin/settings`, `PUT /api/admin/payment`, `PUT /api/admin/company`, `POST /api/admin/password`, `POST /api/admin/logout-all`
+- `GET /api/history`, `GET /api/history.csv`
 - `POST /api/quotes/:id/discard`, `POST /api/quotes/:id/reopen`
 - `GET /api/quotes/:id/invoice` → printable quotation or tax invoice (CGST/SGST split)
 - `GET|PUT /api/ratecard` → validated rates, overheads, auto-send rule and catalog
@@ -102,4 +126,4 @@ Works on phones: the sidebar becomes a drawer and tables turn into cards.
 
 ## Prototype limits
 
-JSON file or Redis storage, no login, no PDF attachment (clients get a link to a printable page). Production plan (Postgres, SES/Resend, WhatsApp Cloud API, Razorpay payment links, BullMQ SLA reminders) is in the architecture doc. Rates in the rate card are sample values.
+JSON file or Redis storage, one admin account, no PDF attachment (clients get a link to a printable page). Production plan (Postgres, SES/Resend, WhatsApp Cloud API, Razorpay payment links, BullMQ SLA reminders) is in the architecture doc. Rates in the rate card are sample values.

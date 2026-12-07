@@ -378,3 +378,31 @@ dialog[open]{animation:dlg .2s var(--ease)}
   .toolbar .seg button{flex:none;white-space:nowrap}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* ---------- sign in ---------- */
+.login{min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg)}
+.login-card{width:100%;max-width:400px;background:var(--card);border:1px solid var(--line2);border-radius:12px;padding:28px}
+.login-card h1{font-size:20px;font-weight:600;margin:0 0 6px}
+.login-card p{margin:0 0 16px;font-size:13px;line-height:20px}
+.login-card .ferr{margin-top:12px}
+.login-qr{display:grid;place-items:center;margin:0 0 12px}
+.login-qr svg{width:200px;height:200px;border:1px solid var(--line2);border-radius:8px;padding:6px;background:#fff}
+.side-user{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 8px 0;border-top:1px solid var(--line);font-size:12px}
+.side-user .muted{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ---------- payments ---------- */
+.sched{list-style:none;margin:12px 0 0;padding:0}
+.sched li{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
+.sched li:last-child{border:0}
+.sched small{display:block;color:var(--mute);font-size:12px;font-family:var(--sans)}
+.sched li>span:last-child{text-align:right}
+.sched li.paid small{color:var(--pos)}
+.sched li.due small{color:var(--accent-text);font-weight:500}
+.verify{display:grid;gap:8px;margin-top:12px;padding:12px;border-radius:8px;background:var(--warn-soft);font-size:13px}
+.verify b{display:block;font-weight:500}
+.verify-b{display:flex;gap:8px;flex-wrap:wrap}
+.qrpop{display:grid;place-items:center;margin:4px 0 12px}
+.qrpop svg,.qrpop img{width:220px;height:220px;border:1px solid var(--line2);border-radius:8px;padding:6px;background:#fff}
+.tag.warnt{background:var(--warn-soft);color:var(--warn)}
+.tag.payment{background:var(--pos-soft);color:var(--pos)}
+.tag.invoice{background:var(--accent-soft);color:var(--accent-text)}

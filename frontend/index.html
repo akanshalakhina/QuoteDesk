@@ -9,7 +9,7 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="shell">
+<div class="shell" id="shell" hidden>
   <aside class="side" id="side">
     <div class="brand">
       <svg class="mark" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 10V4.5A5.5 5.5 0 0 1 15.5 10Z" fill="currentColor"/></svg>
@@ -21,9 +21,12 @@
       <a href="#overview" data-nav="overview"></a>
       <a href="#review" data-nav="review"></a>
       <a href="#quotes" data-nav="quotes"></a>
+      <a href="#history" data-nav="history"></a>
       <a href="#settings" data-nav="settings"></a>
+      <a href="#admin" data-nav="admin"></a>
     </nav>
     <a href="/enquiry.html" target="_blank" rel="noopener" style="display:block;margin:12px 12px 0;font-size:13px;color:var(--accent-text)">Client enquiry form ↗</a>
+    <div class="side-user"><span class="muted" data-who></span><button class="ghostbtn sm" data-signout type="button"></button></div>
   </aside>
   <div class="scrim" id="scrim" hidden></div>
 
@@ -38,6 +41,7 @@
   </div>
 </div>
 
+<div id="login"></div>
 <dialog id="dlg"></dialog>
 <div class="toasts" id="toasts" aria-live="polite"></div>
 

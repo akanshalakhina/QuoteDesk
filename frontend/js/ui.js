@@ -9,17 +9,21 @@ export const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
 
 // ---------- API ----------
 let offlineCb = () => {};
+let authCb = () => {};
 export const onOffline = (cb) => { offlineCb = cb; };
+export const onSignedOut = (cb) => { authCb = cb; };
 export async function api(url, opts = {}) {
   let r;
   try {
-    r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    // The custom header tells the server this came from the app (other sites cannot send it)
+    r = await fetch(url, { headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'quotedesk' }, credentials: 'same-origin', ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
   } catch {
     offlineCb(true);
     throw new Error('Cannot reach the server');
   }
   offlineCb(false);
   const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && !url.startsWith('/api/auth/') && !opts.keepSession) authCb();
   if (!r.ok) throw Object.assign(new Error(data.error || 'Something went wrong'), { status: r.status });
   return data;
 }
@@ -38,6 +42,8 @@ export function ago(iso) {
 }
 
 // ---------- labels ----------
+export const MODES = ['UPI', 'Bank transfer', 'Cash', 'Cheque', 'Card'];
+export const fmtDateTime = (iso) => `${fmtDate(iso)}, ${fmtTime(iso)}`;
 export const STATUS = { needs_review: 'Needs review', ready: 'Ready to send', sent: 'Sent', accepted: 'Accepted', paid: 'Paid', discarded: 'Discarded' };
 export const LANE = { catalog: 'Catalog', 'cache-exact': 'Exact cache', 'cache-similar': 'Similar past quote', rules: 'Keyword rules', 'rules-lowconf': 'Keyword rules, unsure', ai: 'AI' };
 export const KIND = { standard: 'Standard', dynamic: 'Dynamic' };
@@ -68,6 +74,11 @@ export const I = {
   rupee: svg('<path d="M6 3h12"/><path d="M6 8h12"/><path d="m6 13 8.5 8"/><path d="M6 13h3"/><path d="M9 13c6.667 0 6.667-10 0-10"/>'),
   undo: svg('<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>'),
   send: svg('<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>'),
+  clock: svg('<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>'),
+  shield: svg('<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>'),
+  qr: svg('<rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/>'),
+  logout: svg('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>'),
+  download: svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>'),
   stamp: svg('<path d="M5 22h14"/><path d="M19.27 13.73A2.5 2.5 0 0 0 17.5 13h-11A2.5 2.5 0 0 0 4 15.5V17a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-1.5c0-.66-.26-1.3-.73-1.77Z"/><path d="M14 13V8.5C14 7 15 7 15 5a3 3 0 0 0-6 0c0 2 1 2 1 3.5V13"/>'),
 };
 

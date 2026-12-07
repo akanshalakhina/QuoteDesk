@@ -1,22 +1,27 @@
-import { api, esc, I, $, $$, onOffline, stageOf, isDraft, toast } from './ui.js';
+import { api, esc, I, $, $$, onOffline, onSignedOut, stageOf, isDraft, toast } from './ui.js';
 import { overview } from './views/overview.js';
 import { newQuote } from './views/newquote.js';
 import { review } from './views/review.js';
 import { quotes } from './views/quotes.js';
 import { detail } from './views/detail.js';
 import { settings } from './views/settings.js';
+import { history } from './views/history.js';
+import { admin } from './views/admin.js';
+import { login } from './views/login.js';
 
 const view = $('#view');
 let rateCard = null;
 let current = null; // view handle with optional tick()
 
 // ---------- static chrome ----------
-const NAV = { overview: [I.overview, 'Overview'], review: [I.inbox, 'Review desk'], quotes: [I.file, 'Quotes'], settings: [I.sliders, 'Rate card'] };
+const NAV = { overview: [I.overview, 'Overview'], review: [I.inbox, 'Review desk'], quotes: [I.file, 'Quotes'], history: [I.clock, 'History'], settings: [I.sliders, 'Rate card'], admin: [I.shield, 'Admin'] };
 $$('.nav a').forEach((a) => { const [ic, label] = NAV[a.dataset.nav]; a.innerHTML = `${ic}<span>${label}</span>${a.dataset.nav === 'review' ? '<span class="count" data-count></span>' : ''}`; });
 $('.newbtn').innerHTML = `${I.plus}New quote`;
 $('#openNav').innerHTML = I.menu;
 $('#closeNav').innerHTML = I.x;
 $('#mNew').innerHTML = I.plus;
+$('[data-signout]').innerHTML = `${I.logout}Sign out`;
+$('[data-signout]').addEventListener('click', async () => { await api('/api/auth/logout', { method: 'POST' }).catch(() => {}); locked(); });
 
 const side = $('#side'), scrim = $('#scrim');
 const setNav = (open) => { side.classList.toggle('open', open); scrim.hidden = !open; };
@@ -75,13 +80,16 @@ async function route(soft = false) {
   try {
     if (!rateCard) rateCard = await api('/api/ratecard');
     const ctx = { sub, id: sub, rateCard, refreshNav, setRateCard: (rc) => { rateCard = rc; } };
+    if (locked.on) return;
     if (name === 'new') newQuote(view, ctx);
     else if (name === 'review') await review(view, ctx);
     else if (name === 'quotes') await quotes(view, ctx);
     else if (name === 'quote' && sub) current = await detail(view, ctx);
     else if (name === 'settings') await settings(view, ctx);
+    else if (name === 'history') await history(view, ctx);
+    else if (name === 'admin') await admin(view, ctx);
     else await overview(view, ctx);
-    document.title = `${{ new: 'New quote', review: 'Review desk', quotes: 'Quotes', quote: 'Quote', settings: 'Rate card' }[name] || 'Overview'} · Quote Desk`;
+    document.title = `${{ new: 'New quote', review: 'Review desk', quotes: 'Quotes', quote: 'Quote', history: 'History', settings: 'Rate card', admin: 'Admin' }[name] || 'Overview'} · Quote Desk`;
   } catch (e) {
     view.innerHTML = `<div class="card"><div class="empty"><b>Could not load this page</b><span>${esc(e.message)}</span><button class="btn" data-retry style="margin-top:8px">Try again</button></div></div>`;
     $('[data-retry]', view)?.addEventListener('click', route);
@@ -90,11 +98,28 @@ async function route(soft = false) {
   else { view.focus({ preventScroll: true }); window.scrollTo(0, 0); }
   refreshNav();
 }
-window.addEventListener('hashchange', route);
-route();
+window.addEventListener('hashchange', () => { if (!locked.on) route(); });
+
+// ---------- sign in ----------
+function locked() {
+  if (locked.on) return;
+  locked.on = true;
+  $('#shell').hidden = true;
+  $('#dlg').open && $('#dlg').close();
+  login($('#login'), unlocked);
+}
+function unlocked() {
+  locked.on = false;
+  $('#shell').hidden = false;
+  api('/api/auth/me').then((me) => { $('[data-who]').textContent = me.email || ''; }).catch(() => {});
+  route();
+}
+onSignedOut(locked);
+locked();
 
 // keep clocks honest without re-rendering forms
 setInterval(() => {
+  if (locked.on) return;
   current?.tick?.();
   const name = (location.hash || '#overview').slice(1).split('-')[0];
   if (['overview', 'review', 'quotes', ''].includes(name) && !document.querySelector('input:focus') && !$('#dlg').open) route(true);

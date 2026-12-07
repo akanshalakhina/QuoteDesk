@@ -1,0 +1,178 @@
+// Payments against a tax invoice: the 40/40/20 schedule, a fresh UPI QR per payment that expires after
+// 10 minutes, the client's UPI transaction ID (UTR) for matching, manual entries, and Razorpay when keys are set.
+//
+// Matching rule: every payment is stored on exactly one invoice, with its UTR / Razorpay payment id, and a
+// UTR can be used only once across all invoices. That is what keeps one client's payment from landing on another.
+const crypto = require('crypto');
+const QR = require('qrcode');
+const db = require('./db');
+
+const bad = (msg, code = 400) => Object.assign(new Error(msg), { code });
+const now = () => new Date().toISOString();
+const inr = (n) => '₹' + Math.round(n).toLocaleString('en-IN');
+
+const RZP_ID = (process.env.RAZORPAY_KEY_ID || '').trim();
+const RZP_SECRET = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+const RZP_WEBHOOK = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+const gateway = () => (RZP_ID && RZP_SECRET ? 'razorpay' : 'upi');
+
+const MODES = ['UPI', 'Bank transfer', 'Cash', 'Cheque', 'Card', 'Razorpay'];
+
+// Payment settings live in storage, so the admin can change them from the Admin panel without a developer
+function settings() {
+  const p = db.load().settings?.payment || {};
+  return { upiId: p.upiId || (process.env.UPI_ID || '').trim(), payeeName: p.payeeName || (process.env.UPI_PAYEE_NAME || '').trim(), qrMinutes: p.qrMinutes || 10 };
+}
+const UPI_ID = /^[a-z0-9._-]{2,64}@[a-z][a-z0-9.-]{1,40}$/i;
+
+// 40% advance, 40% at beta, 20% at go-live; what is paid fills them in order
+function schedule(q) {
+  const t = q.pricing.total, a = Math.round(t * 0.4), b = Math.round(t * 0.4);
+  const parts = [['advance', 'Advance', 40, 'To start work', a], ['beta', 'Beta', 40, 'When the beta is ready for review', b], ['golive', 'Go-live', 20, 'On go-live', t - a - b]];
+  let left = q.paidAmount || 0, foundDue = false;
+  return parts.map(([key, label, pct, when, amount]) => {
+    const paid = Math.min(amount, Math.max(0, left));
+    left -= paid;
+    let status = 'paid';
+    if (paid < amount) { status = foundDue ? 'upcoming' : 'due'; foundDue = true; }
+    return { key, label, pct, when, amount, paid, due: amount - paid, status };
+  });
+}
+const nextDue = (q) => schedule(q).find((m) => m.due > 0) || null;
+const balanceOf = (q) => q.pricing.total - (q.paidAmount || 0);
+
+// Mark old open QR requests as expired
+function refresh(q) {
+  let changed = false;
+  for (const r of q.payRequests || []) if (r.status === 'open' && Date.now() > Date.parse(r.expiresAt)) { r.status = 'expired'; changed = true; }
+  return changed;
+}
+
+const normUtr = (s) => String(s || '').replace(/\s/g, '').toUpperCase();
+// A UTR / transaction id can belong to one payment on one invoice only
+function utrTaken(ref, except) {
+  const r = normUtr(ref);
+  if (!r) return null;
+  for (const q of db.load().quotes) {
+    if ((q.payments || []).some((p) => normUtr(p.ref) === r)) return q;
+    if ((q.payRequests || []).some((x) => x.id !== except && x.status === 'claimed' && normUtr(x.utr) === r)) return q;
+  }
+  return null;
+}
+
+function recordPayment(q, { amount, mode = 'UPI', ref = '', date, by = 'team', requestId = null, gatewayId = null }) {
+  amount = Math.round(Number(amount));
+  if (!Number.isFinite(amount) || amount <= 0) throw bad('Enter the amount received');
+  const balance = balanceOf(q);
+  if (amount > balance) throw bad(`That is more than the balance due of ${inr(balance)}`);
+  if (!MODES.includes(mode)) throw bad('Choose how the money was paid');
+  if (ref) { const other = utrTaken(ref, requestId); if (other) throw bad(`Transaction ID ${normUtr(ref)} is already recorded on ${other.invoiceNumber || other.number}`); }
+  const at = date && !Number.isNaN(Date.parse(date)) && Date.parse(date) <= Date.now() + 864e5 ? new Date(date).toISOString() : now();
+  const before = nextDue(q);
+  q.paidAmount = (q.paidAmount || 0) + amount;
+  const pay = { id: crypto.randomBytes(5).toString('hex'), at, recordedAt: now(), amount, mode, ref: normUtr(ref).slice(0, 40), by, requestId, gatewayId, milestone: before?.label || '' };
+  q.payments = [...(q.payments || []), pay];
+  (q.events ||= []).push({ at: now(), type: 'paid', text: `Payment of ${inr(amount)} received by ${mode}${pay.ref ? ` (Txn ${pay.ref})` : ''}${by === 'razorpay' ? ', confirmed by Razorpay' : by === 'client' ? ', reported by client and verified' : ''}` });
+  if (q.paidAmount >= q.pricing.total) { q.status = 'paid'; q.paidAt = now(); q.events.push({ at: now(), type: 'paid', text: 'Fully paid' }); }
+  for (const r of q.payRequests || []) if (r.status === 'open' && !requestId) r.status = 'cancelled'; // money came another way
+  return pay;
+}
+
+// A fresh QR for the next amount due. Only one is live at a time and it expires after qrMinutes.
+async function createRequest(q, by) {
+  if (!q.invoiceNumber) throw bad('The tax invoice is not raised yet');
+  const due = nextDue(q);
+  if (!due) throw bad('This invoice is fully paid');
+  refresh(q);
+  const today = (q.payRequests || []).filter((r) => Date.now() - Date.parse(r.createdAt) < 864e5).length;
+  if (today >= 30) throw bad('Too many payment codes today. Please contact us.', 429);
+  for (const r of q.payRequests || []) if (r.status === 'open') r.status = 'cancelled';
+  const set = settings();
+  const id = crypto.randomBytes(6).toString('hex');
+  const ref = `${q.invoiceNumber.replace(/\W/g, '')}${id.slice(0, 4).toUpperCase()}`;
+  const minutes = set.qrMinutes;
+  const req = { id, ref, amount: due.due, milestone: due.label, createdAt: now(), expiresAt: new Date(Date.now() + minutes * 60000).toISOString(), status: 'open', by, gateway: gateway() };
+  const note = `${q.invoiceNumber} ${due.label}`;
+
+  if (gateway() === 'razorpay') {
+    // Razorpay single-use UPI QR: closes itself at close_by, and the qr_code.credited webhook confirms payment
+    const r = await fetch('https://api.razorpay.com/v1/payments/qr_codes', {
+      method: 'POST',
+      headers: { Authorization: 'Basic ' + Buffer.from(`${RZP_ID}:${RZP_SECRET}`).toString('base64'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'upi_qr', name: note.slice(0, 40), usage: 'single_use', fixed_amount: true, payment_amount: req.amount * 100,
+        description: `${note} for ${q.client.name}`.slice(0, 120), close_by: Math.floor(Date.parse(req.expiresAt) / 1000),
+        notes: { quote_id: q.id, request_id: id, invoice: q.invoiceNumber } }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) throw bad(`Razorpay could not create the QR: ${out.error?.description || r.status}`, 502);
+    req.gatewayId = out.id;
+    req.image = out.image_url;
+  } else {
+    if (!set.upiId) throw bad('UPI ID is not set yet. The admin can add it in Admin → Payments.');
+    req.upi = `upi://pay?pa=${encodeURIComponent(set.upiId)}&pn=${encodeURIComponent(set.payeeName || 'Payee')}&am=${req.amount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(`${note} ${ref}`.slice(0, 50))}`;
+  }
+  q.payRequests = [...(q.payRequests || []), req].slice(-40);
+  (q.events ||= []).push({ at: now(), type: 'info', text: `Payment QR for ${inr(req.amount)} (${due.label}) created${by === 'client' ? ' by the client' : ''}, valid ${minutes} min` });
+  return req;
+}
+
+// What the client page / dashboard needs to draw a request
+async function view(q, r) {
+  if (!r) return null;
+  const qr = r.upi ? await QR.toString(r.upi, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }) : null;
+  return { id: r.id, ref: r.ref, amount: r.amount, milestone: r.milestone, status: r.status, expiresAt: r.expiresAt, upi: r.upi || null, image: r.image || null, qr, gateway: r.gateway, utr: r.utr || null, upiId: r.upi ? settings().upiId : null };
+}
+
+// Client says "I have paid" and gives the UTR. The team verifies it against the bank / UPI app.
+function claim(q, body) {
+  const r = (q.payRequests || []).find((x) => x.id === String(body.requestId || ''));
+  if (!r) throw bad('Payment request not found');
+  if (!['open', 'expired'].includes(r.status)) throw bad(r.status === 'paid' ? 'This payment is already confirmed' : 'This payment code is no longer active');
+  const utr = normUtr(body.utr);
+  if (!/^\d{12}$/.test(utr)) throw bad('Enter the 12-digit UPI transaction ID (UTR / UPI Ref No.) from your payment app');
+  const other = utrTaken(utr, r.id);
+  if (other) throw bad('This transaction ID is already recorded. Please contact us if this is a mistake.');
+  r.status = 'claimed'; r.utr = utr; r.claimedAt = now();
+  (q.events ||= []).push({ at: now(), type: 'info', text: `Client reported a payment of ${inr(r.amount)}, UPI Txn ${utr}. Verify it in your bank or UPI app.` });
+  return r;
+}
+
+function verifyClaim(q, body) {
+  const r = (q.payRequests || []).find((x) => x.id === String(body.requestId || ''));
+  if (!r || r.status !== 'claimed') throw bad('Nothing to verify for this payment');
+  if (body.approve) {
+    const amount = Math.min(r.amount, balanceOf(q));
+    recordPayment(q, { amount, mode: 'UPI', ref: r.utr, by: 'client', requestId: r.id });
+    r.status = 'paid'; r.paidAt = now();
+  } else {
+    r.status = 'rejected'; r.rejectedAt = now();
+    (q.events ||= []).push({ at: now(), type: 'held', text: `Reported payment with Txn ${r.utr} was not found and was rejected` });
+  }
+  return r;
+}
+
+// Razorpay webhook: qr_code.credited (and payment.captured with our notes) confirm the payment automatically
+function razorpayWebhook(raw, headers) {
+  if (!RZP_WEBHOOK) throw bad('RAZORPAY_WEBHOOK_SECRET is not set', 401);
+  const sig = String(headers['x-razorpay-signature'] || '');
+  const want = crypto.createHmac('sha256', RZP_WEBHOOK).update(raw).digest('hex');
+  if (sig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) throw bad('Signature does not match', 401);
+  const evt = JSON.parse(raw);
+  const pay = evt.payload?.payment?.entity;
+  const qrc = evt.payload?.qr_code?.entity;
+  if (!pay || !['qr_code.credited', 'payment.captured'].includes(evt.event)) return { ignored: evt.event };
+  const notes = qrc?.notes || pay.notes || {};
+  const q = db.load().quotes.find((x) => x.id === notes.quote_id || (x.payRequests || []).some((r) => r.gatewayId && r.gatewayId === qrc?.id));
+  if (!q) return { ignored: 'no matching invoice' };
+  if ((q.payments || []).some((p) => p.gatewayId === pay.id)) return { duplicate: true };
+  const r = (q.payRequests || []).find((x) => x.id === notes.request_id || (qrc && x.gatewayId === qrc.id));
+  const amount = Math.min(Math.round(pay.amount / 100), balanceOf(q));
+  if (amount <= 0) return { ignored: 'already fully paid' };
+  recordPayment(q, { amount, mode: 'Razorpay', ref: pay.acquirer_data?.rrn || pay.id, by: 'razorpay', requestId: r?.id || null, gatewayId: pay.id });
+  if (r) { r.status = 'paid'; r.paidAt = now(); }
+  db.save();
+  return { ok: true, invoice: q.invoiceNumber, amount };
+}
+
+module.exports = { settings, schedule, nextDue, balanceOf, refresh, recordPayment, createRequest, view, claim, verifyClaim, razorpayWebhook, gateway, MODES, UPI_ID, normUtr };

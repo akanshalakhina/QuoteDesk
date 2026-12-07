@@ -8,16 +8,16 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
 
 const env = (k) => (process.env[k] || '').trim();
-const COMPANY = {
-  name: env('COMPANY_NAME') || 'Quote Desk',
-  gstin: env('COMPANY_GSTIN'),
-  email: env('COMPANY_EMAIL'),
-  phone: env('COMPANY_PHONE'),
-  address: env('COMPANY_ADDRESS'),
-};
+// Business details: what the admin saved in Admin -> Business details, else the COMPANY_* env vars
+const ENV_COMPANY = { name: env('COMPANY_NAME') || 'Quote Desk', gstin: env('COMPANY_GSTIN'), email: env('COMPANY_EMAIL'), phone: env('COMPANY_PHONE'), address: env('COMPANY_ADDRESS') };
+const COMPANY = { ...ENV_COMPANY };
+function applySettings(saved = {}) {
+  for (const k of Object.keys(ENV_COMPANY)) COMPANY[k] = (saved[k] || '').trim() || ENV_COMPANY[k];
+}
+const company = () => ({ ...COMPANY });
 const companyLines = () => [COMPANY.address, COMPANY.gstin && `GSTIN ${COMPANY.gstin}`, COMPANY.email, COMPANY.phone].filter(Boolean);
 
-function render(q) {
+function render(q, links = {}) {
   const p = q.pricing;
   const rows = p.lines.map((l) => `<tr><td>${esc(l.description)}</td><td class=n>${l.overhead ? '' : esc(l.qty + ' ' + l.unit)}</td><td class=n>${l.hours}</td><td class=n>${inr(l.amount)}</td></tr>`).join('');
   const extra = [
@@ -50,8 +50,10 @@ ${q.extraction.summary ? `<p class=muted>${esc(q.extraction.summary)}</p>` : ''}
 ${gstRows}
 <tr class=tot><td colspan=3>${isTax ? 'Invoice total' : 'Total payable'}</td><td class=n>${inr(p.total)}</td></tr>${payRows}</tbody></table>
 <p class=muted>Estimated effort ${p.totalHours} hours · delivery in about ${p.timelineWeeks} week(s) · complexity: ${esc(p.complexity)}.<br>
-Payment terms: 40% advance, 40% on beta, 20% on go-live.${isTax ? ' GST split assumes an intra-state supply; inter-state clients are billed IGST.' : ' This quotation becomes a tax invoice on acceptance. A payment link is added once the payment gateway is connected.'}</p>
-<button onclick="print()">Print or save as PDF</button></body></html>`;
+Payment terms: 40% advance, 40% on beta, 20% on go-live.${isTax ? ' GST split assumes an intra-state supply; inter-state clients are billed IGST.' : ' This quotation becomes a tax invoice on acceptance.'}</p>
+${(q.payments || []).length ? `<table><thead><tr><th>Payment received</th><th>Mode</th><th>Transaction ID</th><th class=n>Amount</th></tr></thead><tbody>${q.payments.map((x) => `<tr><td>${new Date(x.at).toLocaleDateString('en-IN')}</td><td>${esc(x.mode || '')}</td><td>${esc(x.ref || '—')}</td><td class=n>${inr(x.amount)}</td></tr>`).join('')}</tbody></table>` : ''}
+<p>${isTax && links.pay && p.total - paid > 0 ? `<a href="${esc(links.pay)}" style="display:inline-block;padding:8px 16px;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;margin-right:8px">Pay online by UPI</a>` : ''}<button id=print>Print or save as PDF</button></p>
+<script>document.getElementById('print').onclick = () => print();</script></body></html>`;
 }
 
 // ---------- Email (Resend) ----------
@@ -59,8 +61,8 @@ Payment terms: 40% advance, 40% on beta, 20% on go-live.${isTax ? ' GST split as
 // EMAIL_FROM must use a domain verified in Resend; the default onboarding@resend.dev only delivers
 // to the email address of the Resend account owner, which is enough for a demo.
 const RESEND_KEY = (process.env.RESEND_API_KEY || '').trim().replace(/^['"]|['"]$/g, '').replace(/^Bearer\s+/i, '');
-const FROM = process.env.EMAIL_FROM || `${COMPANY.name.replace(/[<>"]/g, '')} <onboarding@resend.dev>`;
-const REPLY_TO = process.env.COMPANY_EMAIL || '';
+const FROM = () => (process.env.EMAIL_FROM || '').trim() || `${COMPANY.name.replace(/[<>"]/g, '')} <onboarding@resend.dev>`;
+const REPLY_TO = () => COMPANY.email || '';
 
 async function deliver({ to, subject, html, tag }) {
   if (!RESEND_KEY) {
@@ -73,7 +75,7 @@ async function deliver({ to, subject, html, tag }) {
   const r = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: { Authorization: `Bearer ${RESEND_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': tag },
-    body: JSON.stringify({ from: FROM, to: [to], subject, html, ...(REPLY_TO ? { reply_to: REPLY_TO } : {}) }),
+    body: JSON.stringify({ from: FROM(), to: [to], subject, html, ...(REPLY_TO() ? { reply_to: REPLY_TO() } : {}) }),
   });
   const out = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(`Email could not be sent: ${out.message || out.name || r.status}`), { code: 502 });
@@ -216,7 +218,8 @@ function invoiceEmail(q, links) {
 </tr></table></td></tr>
 ${section('Invoice details', scopeTable(q, { tax: true }))}
 ${section('Payment schedule', paySchedule(q, { highlightFirst: true }))}
-<tr><td style="padding:24px 32px 32px">${btn(links.view, 'View or download invoice', true)}
+<tr><td style="padding:24px 32px 32px">${links.pay ? `${btn(links.pay, `Pay ${inr(adv)} advance by UPI`, true)}&nbsp;&nbsp;${btn(links.view, 'View or download invoice')}
+<div style="font-size:12px;color:${MUTE};margin-top:14px;line-height:1.5">The pay button opens a UPI QR made just for this invoice. Each QR works for 10 minutes; you can make a new one any time.</div>` : btn(links.view, 'View or download invoice', true)}
 <div style="font-size:12px;color:${MUTE};margin-top:14px;line-height:1.5">GST is split as CGST and SGST for an intra-state supply; inter-state clients are billed IGST. Keep this email for your records.</div></td></tr>`;
   return wrap({ kind: 'Tax invoice', number: q.invoiceNumber, preheader: `Tax invoice ${q.invoiceNumber}: ${inr(p.total)}. Advance due now ${inr(adv)}.`, body });
 }
@@ -269,7 +272,7 @@ function confirmPage(q, view) {
 }
 
 // After accepting: confirmation, the invoice, what to pay now and what happens next
-function acceptedPage(q, view) {
+function acceptedPage(q, view, pay) {
   const p = q.pricing, first = esc(q.client.name.split(' ')[0] || q.client.name), adv = Math.round(p.total * 0.4);
   const mailed = q.invoiceDelivery && !q.invoiceDelivery.error;
   const reply = COMPANY.email ? `<a class="b b2" href="mailto:${esc(COMPANY.email)}?subject=${encodeURIComponent(`Invoice ${q.invoiceNumber}`)}">Contact us</a>` : '';
@@ -277,16 +280,95 @@ function acceptedPage(q, view) {
 <div class=ok>✓</div><h1>Thank you, ${first}! Your project is confirmed.</h1>
 <p class=muted>You accepted quotation ${esc(q.number)} for ${esc(headline(q).replace(/^./, (m) => m.toLowerCase()))}.</p>
 <div class=facts><div><small>Tax invoice</small><b>${esc(q.invoiceNumber)}</b></div><div><small>Invoice total</small><b>${inr(p.total)}</b></div><div><small>Advance due now</small><b class=hi>${inr(adv)}</b></div></div>
-<a class=b href="${esc(view)}">View or download invoice</a>${reply}
+${pay && p.total - (q.paidAmount || 0) > 0 ? `<a class=b href="${esc(pay)}">Pay advance by UPI</a><a class="b b2" href="${esc(view)}">View or download invoice</a>` : `<a class=b href="${esc(view)}">View or download invoice</a>`}${reply}
 </div>
 <div class=card><h2>What happens next</h2><ol class=steps>
 <li class=done><b>Quotation accepted</b><span class=muted>${fmtDate(q.acceptedAt)}</span></li>
 <li class=${mailed ? 'done' : ''}><b>${mailed ? 'Tax invoice emailed' : 'Tax invoice on its way'}</b><span class=muted>${mailed ? `Sent to ${esc(q.client.email)}. Not in your inbox? Check spam or promotions.` : `We will email it to ${esc(q.client.email)} shortly.`}</span></li>
-<li><b>Pay the 40% advance: ${inr(adv)}</b><span class=muted>Our team will share payment details with you on email today.</span></li>
+<li class=${(q.paidAmount || 0) >= adv ? 'done' : ''}><b>${(q.paidAmount || 0) >= adv ? `Advance received: ${inr(adv)}` : `Pay the 40% advance: ${inr(adv)}`}</b><span class=muted>${(q.paidAmount || 0) >= adv ? 'Thank you. We have received your advance.' : 'Scan the UPI QR on the payment page with any UPI app (GPay, PhonePe, Paytm, BHIM).'}</span></li>
 <li><b>Kick-off call</b><span class=muted>Within one working day of the advance, to plan screens, content and timelines.</span></li>
 <li><b>Delivery in about ${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}</b><span class=muted>40% when the beta is ready for your review, 20% on go-live.</span></li>
 </ol></div>
 <div class=card><h2>Invoice summary</h2>${compactItems(q, 'Invoice total')}</div>`);
 }
 
-module.exports = { render, sendQuoteEmail, sendInvoiceEmail, clientPage, confirmPage, acceptedPage, esc, inr, emailMode: RESEND_KEY ? 'resend' : 'outbox' };
+// Payment page: schedule, a fresh UPI QR on request (expires in N minutes), then the UTR form.
+// It checks the status every few seconds, so a Razorpay or team confirmation shows up without a reload.
+const js = (v) => JSON.stringify(v).replace(/</g, String.fromCharCode(92) + 'u003c');
+function payPage(q, sched, base) {
+  const first = esc(q.client.name.split(' ')[0] || q.client.name);
+  const balance = q.pricing.total - (q.paidAmount || 0);
+  const rows = sched.map((m) => `<li><span><b>${esc(m.label)} · ${m.pct}%</b><br><span class=muted>${esc(m.when)}</span></span><span style="text-align:right">${inr(m.amount)}<br><span class="tag ${m.status}">${m.status === 'paid' ? 'Paid' : m.status === 'due' ? (m.paid ? `${inr(m.due)} due now` : 'Due now') : 'Later'}</span></span></li>`).join('');
+  const due = sched.find((m) => m.status === 'due');
+  return clientPage(`Pay invoice ${q.invoiceNumber}`, `<style>
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:10px;background:#f3f4f6;color:#6b7280}.tag.paid{background:#dcfce7;color:#15803d}.tag.due{background:#eff6ff;color:#1d4ed8}
+.qrbox{text-align:center;padding:8px 0}.qrbox svg,.qrbox img{width:240px;height:240px;border:1px solid #e5e7eb;border-radius:12px;padding:8px;background:#fff}
+.qrbox.dead svg,.qrbox.dead img{opacity:.15;filter:blur(2px)}.timer{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}.timer.low{color:#dc2626}
+input{font:inherit;width:100%;padding:12px;border:1px solid #d1d5db;border-radius:8px;margin:8px 0}.err{color:#dc2626;font-size:14px;min-height:20px}.hide{display:none}
+</style>
+<div class=card><h1>${balance > 0 ? `Hi ${first}, pay for invoice ${esc(q.invoiceNumber)}` : 'This invoice is fully paid'}</h1>
+<p class=muted>${esc(headline(q))}</p>
+<div class=facts><div><small>Invoice total</small><b>${inr(q.pricing.total)}</b></div><div><small>Received</small><b>${inr(q.paidAmount || 0)}</b></div><div><small>${due ? `${esc(due.label)} due now` : 'Balance'}</small><b class=hi>${inr(due ? due.due : balance)}</b></div></div>
+<h2>Payment schedule</h2><ul class=items>${rows}</ul></div>
+${due ? `<div class=card id=paycard><h2>Pay ${inr(due.due)} by UPI</h2>
+<div id=start><p class=muted>We make a QR code just for this payment. It works for a few minutes, so open your UPI app (GPay, PhonePe, Paytm, BHIM) first.</p><button class=b id=make>Show payment QR</button></div>
+<div id=live class=hide><div class=qrbox id=qr></div>
+<p style="text-align:center;margin:4px 0"><span class=timer id=timer>10:00</span><br><span class=muted id=timerlbl>QR expires in</span></p>
+<p style="text-align:center" class=muted>Pay to <b id=upiid></b> · Ref <span id=ref></span></p>
+<p style="text-align:center"><a class="b b2" id=applink href="#">Open in UPI app</a><button class="b b2 hide" id=again>Make a new QR</button></p>
+<hr style="border:0;border-top:1px solid #e5e7eb;margin:20px 0">
+<form id=claim><b>Paid? Tell us the transaction ID</b><p class=muted style="margin:4px 0 0">Find the 12-digit UPI Ref No. / UTR in your payment app, under this payment.</p>
+<input id=utr inputmode=numeric autocomplete=off maxlength=14 placeholder="e.g. 412345678901"><div class=err id=err></div><button class=b type=submit>Submit transaction ID</button></form></div>
+<div id=done class=hide><div class=ok>✓</div><h1 id=donetitle>Thank you!</h1><p class=muted id=donetext></p></div></div>` : ''}
+<script>
+const base = ${js(`${base}/api/public/pay/${q.id}`)}, t = ${js(q.token)};
+const $ = (id) => document.getElementById(id);
+let req = null, tick = null, poll = null;
+const show = (id, on) => $(id) && $(id).classList.toggle('hide', !on);
+async function call(path, body) {
+  const r = await fetch(base + path + '?t=' + t + (req && !body ? '&r=' + req.id : ''), body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || 'Something went wrong');
+  return d;
+}
+function draw(d) {
+  req = d;
+  show('start', false); show('live', true); show('again', false); show('applink', !!d.upi);
+  $('qr').innerHTML = d.qr || (d.image ? '<img alt="UPI QR code" src="' + d.image.replace(/"/g, '') + '">' : '');
+  $('qr').classList.remove('dead');
+  $('upiid').textContent = d.upiId || 'our account (Razorpay)';
+  $('ref').textContent = d.ref;
+  if (d.upi) $('applink').href = d.upi;
+  clearInterval(tick);
+  tick = setInterval(() => {
+    const left = Math.max(0, Date.parse(d.expiresAt) - Date.now());
+    $('timer').textContent = String(Math.floor(left / 60000)).padStart(2, '0') + ':' + String(Math.floor(left / 1000) % 60).padStart(2, '0');
+    $('timer').classList.toggle('low', left < 60000);
+    if (!left) { clearInterval(tick); $('qr').classList.add('dead'); $('timerlbl').textContent = 'This QR has expired'; show('again', true); show('applink', false); }
+  }, 500);
+  clearInterval(poll);
+  poll = setInterval(async () => {
+    try {
+      const s = await call('/status');
+      if (s.request && s.request.status === 'paid') finish('Payment received', 'We have received ' + s.paidText + '. A receipt is on your invoice page.');
+    } catch {}
+  }, 5000);
+}
+function finish(title, text) {
+  clearInterval(tick); clearInterval(poll);
+  show('live', false); show('start', false); show('done', true);
+  $('donetitle').textContent = title; $('donetext').textContent = text;
+}
+async function make() {
+  try { draw(await call('/qr', {})); } catch (e) { alert(e.message); }
+}
+if ($('make')) { $('make').onclick = make; $('again').onclick = make; }
+if ($('claim')) $('claim').onsubmit = async (e) => {
+  e.preventDefault(); $('err').textContent = '';
+  try { await call('/claim', { requestId: req.id, utr: $('utr').value }); finish('Thank you, we got your transaction ID', 'Our team will match it with our bank and confirm on email. You do not need to pay again.'); }
+  catch (ex) { $('err').textContent = ex.message; }
+};
+</script>`);
+}
+
+module.exports = { render, sendQuoteEmail, sendInvoiceEmail, clientPage, confirmPage, acceptedPage, payPage, applySettings, company, esc, inr, emailMode: RESEND_KEY ? 'resend' : 'outbox' };

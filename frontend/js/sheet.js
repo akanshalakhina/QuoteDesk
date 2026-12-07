@@ -2,7 +2,7 @@
 import { esc, inr, fmtDate, I, isDraft, fmtMin } from './ui.js';
 
 function stepper(l, editable) {
-  if (!editable) return `<div class="qtycell"><span class="mono">${esc(l.qty)}</span><span class="u">${esc(l.unit)}</span></div>`;
+  if (!editable || l.custom) return `<div class="qtycell"><span class="mono">${esc(l.qty)}</span><span class="u">${esc(l.unit)}</span></div>`;
   return `<div class="qtycell"><span class="stepper">
     <button type="button" data-dec="${esc(l.id)}" aria-label="Fewer ${esc(l.unit)}s">${I.minus}</button>
     <input type="number" min="0" value="${esc(l.qty)}" data-qty="${esc(l.id)}" aria-label="Quantity for ${esc(l.description)}">
@@ -12,7 +12,7 @@ function stepper(l, editable) {
 
 export function lineRows(p, { editable = false } = {}) {
   const items = p.lines.filter((l) => !l.overhead).map((l) => `
-    <tr><td class="item">${esc(l.description)}</td><td>${stepper(l, editable)}</td><td class="n">${l.hours}</td><td class="n">${inr(l.amount)}</td>
+    <tr><td class="item">${esc(l.description)}${l.custom ? ' <span class="tag">custom price</span>' : ''}</td><td>${stepper(l, editable)}</td><td class="n">${l.hours}</td><td class="n">${inr(l.amount)}</td>
     ${editable ? `<td><button type="button" class="rm" data-rm="${esc(l.id)}" aria-label="Remove ${esc(l.description)}">${I.x}</button></td>` : ''}</tr>`).join('');
   const pad = editable ? '<td></td>' : '';
   const ov = p.lines.filter((l) => l.overhead).map((l) => `<tr class="ov"><td>${esc(l.description)}</td><td></td><td class="n">${l.hours}</td><td class="n">${inr(l.amount)}</td>${pad}</tr>`).join('');
@@ -49,6 +49,7 @@ export function sheet(q, rateCard, { animate = false } = {}) {
       <label class="f"><span class="lbl">Complexity</span><select class="in" data-field="complexity">${[['low', 'Low ×1.0'], ['medium', 'Medium ×1.25'], ['high', 'High ×1.5']].map(([v, t]) => `<option value="${v}" ${v === p.complexity ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
       <label class="f"><span class="lbl">Delivery</span><select class="in" data-field="urgency"><option value="normal" ${p.urgency === 'normal' ? 'selected' : ''}>Normal</option><option value="rush" ${p.urgency === 'rush' ? 'selected' : ''}>Rush, +${rateCard.overheads.rushPercent}%</option></select></label>
       ${addOpts ? `<label class="f wide"><span class="lbl">Add item</span><select class="in" data-field="add"><option value="">Choose a catalog item</option>${addOpts}</select></label>` : ''}
+      <button type="button" class="btn" data-custom style="align-self:end">${I.plus}Custom item</button>
     </div>` : ''}
     ${lineRows(p, { editable })}
     ${totalBlock(p)}

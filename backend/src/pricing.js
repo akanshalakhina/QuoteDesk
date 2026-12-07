@@ -1,7 +1,7 @@
 // Deterministic pricing engine. Same input -> same price, every time. No AI here.
 const round = (n) => Math.round(n);
 
-function price({ items, complexity = 'medium', urgency = 'normal', returning = false }, rc) {
+function price({ items, custom = [], complexity = 'medium', urgency = 'normal', returning = false }, rc) {
   const mult = rc.complexityMultiplier[complexity] || 1;
   const r = rc.rates;
   const o = rc.overheads;
@@ -21,6 +21,12 @@ function price({ items, complexity = 'medium', urgency = 'normal', returning = f
     }
     allHours += hours;
     lines.push({ id: c.id, description: c.name, qty, unit: c.unit, hours: +hours.toFixed(1), rate: round(amount / (hours || 1)), amount: round(amount) });
+  }
+
+  // Custom lines typed in by the team for work that is not in the rate card (fixed price, no complexity factor)
+  for (const c of custom || []) {
+    const amount = round(Math.max(0, Number(c.amount) || 0));
+    if (amount > 0 && c.description) lines.push({ id: c.id, description: c.description, qty: 1, unit: 'lot', hours: 0, rate: amount, amount, custom: true });
   }
 
   const add = (description, hours, rate) => {

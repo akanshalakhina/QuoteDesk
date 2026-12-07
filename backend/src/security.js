@@ -1,0 +1,239 @@
+// Security helpers: input sanitization, admin login with 2FA (authenticator app), sessions and an audit log.
+// No SQL database is used (data is JSON in Redis), so SQL injection cannot reach storage, but every input is
+// still cleaned here so scripts, control characters, spreadsheet formulas and oversized values never get stored.
+const crypto = require('crypto');
+const db = require('./db');
+
+const bad = (msg, code = 400) => Object.assign(new Error(msg), { code });
+
+// ---------- Sanitization ----------
+const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F​‪-‮⁦-⁩]/g;
+const TAGS = /<\/?[a-z!][^>]*>/gi;
+const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+// Applied to every JSON body: strips control/bidi characters, caps sizes, drops prototype-pollution keys
+function sanitize(v, depth = 0) {
+  if (depth > 6) return undefined;
+  if (typeof v === 'string') return v.normalize('NFC').replace(CONTROL, '').slice(0, 10000);
+  if (Array.isArray(v)) return v.slice(0, 200).map((x) => sanitize(x, depth + 1));
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const [k, x] of Object.entries(v).slice(0, 100)) if (!BLOCKED_KEYS.has(k)) out[k] = sanitize(x, depth + 1);
+    return out;
+  }
+  return typeof v === 'number' || typeof v === 'boolean' || v == null ? v : undefined;
+}
+
+// One-line fields (names, company, references): no tags, no angle brackets, no leading formula characters
+function cleanLine(s, max = 120) {
+  return String(s ?? '').replace(CONTROL, '').replace(TAGS, '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim()
+    .replace(/^[=+\-@|%]+/, '').trim().slice(0, max);
+}
+
+// Free text (client requirement): keeps line breaks, removes markup
+function cleanText(s, max = 6000) {
+  return String(s ?? '').replace(CONTROL, '').replace(/<(script|style|iframe)[\s\S]*?<\/\1>/gi, '').replace(TAGS, '')
+    .replace(/\r\n?/g, '\n').replace(/\n{4,}/g, '\n\n\n').trim().slice(0, max);
+}
+
+// CSV cell that Excel and Sheets will never run as a formula
+function csvCell(v) {
+  let s = String(v ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+// ---------- TOTP (RFC 6238): works with Microsoft Authenticator, Google Authenticator, Authy ----------
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function base32(buf) {
+  let bits = 0, val = 0, out = '';
+  for (const b of buf) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits) out += B32[(val << (5 - bits)) & 31];
+  return out;
+}
+function unbase32(s) {
+  let bits = 0, val = 0; const out = [];
+  for (const ch of s.replace(/=+$/, '').toUpperCase()) {
+    const i = B32.indexOf(ch); if (i < 0) continue;
+    val = (val << 5) | i; bits += 5;
+    if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+function hotp(secret, counter) {
+  const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(counter));
+  const h = crypto.createHmac('sha1', unbase32(secret)).update(msg).digest();
+  const o = h[h.length - 1] & 15;
+  return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, '0');
+}
+const newSecret = () => base32(crypto.randomBytes(20));
+// Accepts the current 30-second code or one step either side (phone clock drift). Returns the step used.
+function checkTotp(secret, code, lastStep = -1) {
+  const c = String(code || '').replace(/\s/g, '');
+  if (!/^\d{6}$/.test(c)) return null;
+  const now = Math.floor(Date.now() / 30000);
+  for (const step of [now, now - 1, now + 1]) {
+    if (step <= lastStep) continue; // a code can be used only once
+    if (crypto.timingSafeEqual(Buffer.from(hotp(secret, step)), Buffer.from(c))) return step;
+  }
+  return null;
+}
+
+// ---------- Passwords ----------
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16);
+  const h = crypto.scryptSync(String(pw), salt, 64, { N: 16384, r: 8, p: 1 });
+  return `scrypt$${salt.toString('base64')}$${h.toString('base64')}`;
+}
+function checkPassword(pw, stored) {
+  const [, s, h] = String(stored || '').split('$');
+  if (!s || !h) return false;
+  const want = Buffer.from(h, 'base64');
+  const got = crypto.scryptSync(String(pw), Buffer.from(s, 'base64'), want.length, { N: 16384, r: 8, p: 1 });
+  return crypto.timingSafeEqual(got, want);
+}
+const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+const sameText = (a, b) => { const x = Buffer.from(sha(a)), y = Buffer.from(sha(b)); return crypto.timingSafeEqual(x, y); };
+
+// ---------- Audit log ----------
+function audit(type, text, req) {
+  const s = db.load();
+  s.audit = [{ at: new Date().toISOString(), type, text, ip: req ? clientIp(req) : '' }, ...(s.audit || [])].slice(0, 300);
+  db.save();
+}
+const clientIp = (req) => String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim().slice(0, 64);
+
+// ---------- Login: password, then a 6-digit code from the authenticator app ----------
+const SESSION_HOURS = 12;
+const MAX_FAILS = 5, LOCK_MIN = 15;
+const COOKIE = 'qd_session';
+
+// The first admin comes from ADMIN_EMAIL / ADMIN_PASSWORD (set in Vercel). After the first login the password
+// is kept only as a hash in storage and can be changed from the Admin panel.
+function adminRecord() {
+  const s = db.load();
+  if (s.admin) return s.admin;
+  const email = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  const pw = process.env.ADMIN_PASSWORD || '';
+  if (!email || !pw) return null;
+  return { email, bootstrap: true };
+}
+const configured = () => !!adminRecord();
+
+function lockedOut(s) {
+  const l = s.loginFails;
+  return l && l.count >= MAX_FAILS && Date.now() - l.at < LOCK_MIN * 60000;
+}
+function fail(s, req, why) {
+  const l = s.loginFails && Date.now() - s.loginFails.at < LOCK_MIN * 60000 ? s.loginFails : { count: 0 };
+  s.loginFails = { count: l.count + 1, at: Date.now() };
+  audit('login_failed', why, req);
+  return bad(s.loginFails.count >= MAX_FAILS ? `Too many wrong attempts. Try again in ${LOCK_MIN} minutes.` : 'Email, password or code is not correct', 401);
+}
+
+// Step 1: email + password. Returns a short-lived ticket for step 2.
+async function loginPassword(body, req) {
+  const s = db.load();
+  if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
+  const a = adminRecord();
+  if (!a) throw bad('Admin login is not set up yet. Add ADMIN_EMAIL and ADMIN_PASSWORD in Vercel and redeploy.', 401);
+  const email = String(body.email || '').trim().toLowerCase();
+  const pw = String(body.password || '');
+  const ok = sameText(email, a.email) && (a.bootstrap ? sameText(pw, process.env.ADMIN_PASSWORD || '') : checkPassword(pw, a.passHash));
+  if (!ok) throw fail(s, req, `Wrong email or password for ${email.slice(0, 60)}`);
+  const reset = /^(1|true|yes)$/i.test(process.env.ADMIN_RESET_2FA || '');
+  const enroll = !a.totpSecret || reset;
+  const ticket = crypto.randomBytes(24).toString('hex');
+  s.loginTicket = { hash: sha(ticket), until: Date.now() + 5 * 60000, enroll, secret: enroll ? newSecret() : null };
+  db.save();
+  if (!enroll) return { step: 'code', ticket };
+  const label = encodeURIComponent(`Quote Desk:${a.email}`);
+  const otpauth = `otpauth://totp/${label}?secret=${s.loginTicket.secret}&issuer=${encodeURIComponent('Quote Desk')}&algorithm=SHA1&digits=6&period=30`;
+  const QR = require('qrcode');
+  return { step: 'enroll', ticket, secret: s.loginTicket.secret, qr: await QR.toString(otpauth, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }) };
+}
+
+// Step 2: the 6-digit code. On success creates the session cookie.
+function loginCode(body, req, res) {
+  const s = db.load();
+  if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
+  const t = s.loginTicket;
+  const given = Buffer.from(sha(String(body.ticket || '')));
+  if (!t || Date.now() > t.until || !crypto.timingSafeEqual(given, Buffer.from(t.hash))) throw bad('Login timed out. Enter your password again.', 401);
+  let a = adminRecord();
+  const secret = t.enroll ? t.secret : a.totpSecret;
+  const step = checkTotp(secret, body.code, t.enroll ? -1 : a.lastStep ?? -1);
+  if (step == null) throw fail(s, req, 'Wrong authenticator code');
+  if (a.bootstrap) { a = { email: a.email, passHash: hashPassword(process.env.ADMIN_PASSWORD), createdAt: new Date().toISOString() }; audit('admin_created', `Admin account created for ${a.email}`, req); }
+  if (t.enroll) { a.totpSecret = secret; a.totpSince = new Date().toISOString(); audit('2fa_enrolled', 'Two-factor authentication turned on', req); }
+  a.lastStep = step;
+  s.admin = a;
+  s.loginTicket = null;
+  s.loginFails = null;
+  const token = crypto.randomBytes(32).toString('hex');
+  s.sessions = [...(s.sessions || []).filter((x) => x.until > Date.now()), { hash: sha(token), until: Date.now() + SESSION_HOURS * 3600000, at: new Date().toISOString(), ip: clientIp(req) }].slice(-20);
+  audit('login', 'Signed in', req);
+  db.save();
+  setCookie(req, res, token, SESSION_HOURS * 3600);
+  return { ok: true, email: a.email };
+}
+
+function setCookie(req, res, value, maxAge) {
+  const secure = String(req.headers['x-forwarded-proto'] || '').startsWith('https') ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
+}
+const cookieOf = (req) => (String(req.headers.cookie || '').match(new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`)) || [])[1];
+
+// Returns the admin email when the request carries a live session, else null
+function sessionOf(req) {
+  const token = cookieOf(req);
+  if (!token) return null;
+  const s = db.load();
+  const h = sha(token);
+  const hit = (s.sessions || []).find((x) => x.hash === h && x.until > Date.now());
+  return hit && s.admin ? s.admin.email : null;
+}
+
+function logout(req, res, all = false) {
+  const s = db.load();
+  const h = sha(cookieOf(req) || '');
+  s.sessions = all ? [] : (s.sessions || []).filter((x) => x.hash !== h);
+  audit('logout', all ? 'Signed out on every device' : 'Signed out', req);
+  db.save();
+  setCookie(req, res, '', 0);
+}
+
+// Sensitive changes (UPI ID, business details, password, permanent delete) need a fresh authenticator code
+function requireCode(code, req, what) {
+  const s = db.load();
+  const a = s.admin;
+  // 400, not 401: a wrong code here must not sign the admin out of the app
+  if (!a?.totpSecret) throw bad('Two-factor authentication is not set up');
+  if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`);
+  // Inside a signed-in session the code just used to sign in may be reused, so the admin need not wait 30 seconds
+  const step = checkTotp(a.totpSecret, code, (a.lastStep ?? 0) - 1);
+  if (step == null) { const e = fail(s, req, `Wrong code while trying to ${what}`); db.save(); e.message = 'That authenticator code is not correct'; e.code = 400; throw e; }
+  a.lastStep = step;
+  db.save();
+}
+
+function changePassword(body, req) {
+  const a = db.load().admin;
+  if (!checkPassword(body.current, a.passHash)) throw bad('Current password is not correct');
+  const pw = String(body.next || '');
+  if (pw.length < 10 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) throw bad('Use at least 10 characters with letters and numbers');
+  requireCode(body.code, req, 'change the password');
+  a.passHash = hashPassword(pw);
+  a.passChangedAt = new Date().toISOString();
+  audit('password', 'Password changed', req);
+  db.save();
+}
+
+// Browser forms on other sites cannot add this header, so with SameSite=Strict cookies this blocks CSRF
+const fromApp = (req) => req.method === 'GET' || req.headers['x-requested-with'] === 'quotedesk';
+
+module.exports = {
+  sanitize, cleanLine, cleanText, csvCell, bad,
+  configured, loginPassword, loginCode, sessionOf, logout, requireCode, changePassword, audit, fromApp, clientIp,
+  _totp: { hotp, checkTotp, base32, unbase32 },
+};

@@ -8,6 +8,9 @@ const { extract, learn, forget, aiAvailable, MODEL } = require('./src/extractor'
 const { price } = require('./src/pricing');
 const invoice = require('./src/invoice');
 const intake = require('./src/intake');
+const sec = require('./src/security');
+const pay = require('./src/payments');
+const { checkEmail, suppress } = require('./src/emailcheck');
 
 const PORT = process.env.PORT || 4000;
 const FRONTEND = path.join(__dirname, '..', 'frontend');
@@ -16,18 +19,27 @@ const ALERT_MIN = 40;    // ping the owner
 const ESCALATE_MIN = 55; // escalate to team lead
 
 // Every response first writes pending changes to storage (Redis on Vercel)
-const json = async (res, code, body) => { await db.flush(); res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
-const html = async (res, code, body) => { await db.flush(); res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(body); };
+const SECURE = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()' };
+const json = async (res, code, body) => { await db.flush(); res.writeHead(code, { ...SECURE, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); };
+// Server-made pages: only our own inline scripts run (each gets this response's nonce); all client data is escaped
+const html = async (res, code, body) => {
+  await db.flush();
+  const nonce = crypto.randomBytes(12).toString('base64');
+  res.writeHead(code, { ...SECURE, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+    'Content-Security-Policy': `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` });
+  res.end(body.replace(/<script>/g, `<script nonce="${nonce}">`));
+};
 // Public address of this app, used in the links inside client emails
 const baseUrl = (req) => (process.env.PUBLIC_URL || `${(req.headers['x-forwarded-proto'] || 'http').split(',')[0]}://${req.headers['x-forwarded-host'] || req.headers.host}`).replace(/\/$/, '');
 const tokenOf = (q) => (q.token ||= crypto.randomBytes(16).toString('hex'));
 const clientLinks = (q, base) => ({
   accept: `${base}/api/public/accept/${q.id}?t=${tokenOf(q)}`,
   view: `${base}/api/public/doc/${q.id}?t=${tokenOf(q)}`,
+  pay: `${base}/api/public/pay/${q.id}?t=${tokenOf(q)}`,
 });
 const readBody = (req) => new Promise((ok, bad) => {
   let s = ''; req.on('data', (c) => { s += c; if (s.length > 1e6) req.destroy(); });
-  req.on('end', () => { try { ok(s ? JSON.parse(s) : {}); } catch (e) { bad(Object.assign(new Error('Invalid JSON body'), { code: 400 })); } });
+  req.on('end', () => { try { ok(sec.sanitize(s ? JSON.parse(s) : {}) || {}); } catch (e) { bad(Object.assign(new Error('Invalid JSON body'), { code: 400 })); } });
 });
 const bad = (msg) => Object.assign(new Error(msg), { code: 400 });
 const readRaw = (req) => new Promise((ok) => { let s = ''; req.on('data', (c) => { s += c; if (s.length > 2e6) req.destroy(); }); req.on('end', () => ok(s)); });
@@ -36,7 +48,7 @@ const OWN_FROM = (String(process.env.EMAIL_FROM || '').match(/<([^>]+)>/)?.[1] |
 const findQuote = (id) => db.load().quotes.find((q) => q.id === id);
 const now = () => new Date().toISOString();
 const log = (q, type, text) => { (q.events ||= []).push({ at: now(), type, text }); };
-const reprice = (q) => { q.pricing = price({ items: q.extraction.items, complexity: q.extraction.complexity, urgency: q.extraction.urgency, returning: q.client.returning }, db.getRateCard()); };
+const reprice = (q) => { q.pricing = price({ items: q.extraction.items, custom: q.extraction.custom || [], complexity: q.extraction.complexity, urgency: q.extraction.urgency, returning: q.client.returning }, db.getRateCard()); };
 const LANE = { 'cache-exact': 'exact cache', 'cache-similar': 'similar past quote', rules: 'keyword rules', 'rules-lowconf': 'keyword rules (low confidence)', ai: 'AI', catalog: 'catalog selection' };
 
 // Standard = registered catalog picks or a repeat of a past quote. Dynamic = scope read from a free-text message.
@@ -56,6 +68,8 @@ function decide(q, rc) {
 }
 
 async function sendQuote(q, by, base) {
+  const chk = await checkEmail(q.client.email);
+  if (!chk.ok) throw bad(chk.reason);
   q.sendCount = (q.sendCount || 0) + 1;
   q.delivery = await invoice.sendQuoteEmail(q, clientLinks(q, base));
   q.status = 'sent';
@@ -74,13 +88,15 @@ function validItems(items, rc) {
 async function createQuote(body, base) {
   const t0 = Date.now();
   const rc = db.getRateCard();
-  const name = String(body.name || '').trim();
-  const email = String(body.email || '').trim();
+  const name = sec.cleanLine(body.name, 80);
+  const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
   if (!name) throw bad('Client name is required');
-  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw bad('That email address does not look right');
+  const mailCheck = email ? await checkEmail(email) : null;
+  // The client typed it on our public form: tell them now, so they can fix a typo before we try to send
+  if (mailCheck && !mailCheck.ok && (body.strictEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) throw bad(mailCheck.reason);
 
   let extraction;
-  let text = String(body.text || '').trim();
+  let text = sec.cleanText(body.text);
   if (body.mode === 'catalog') {
     const items = validItems(body.items, rc);
     if (!items.length) throw bad('Pick at least one catalog item');
@@ -95,8 +111,8 @@ async function createQuote(body, base) {
     id: Math.random().toString(36).slice(2, 10),
     number: db.nextQuoteNumber(),
     createdAt: now(),
-    client: { name, email, company: String(body.company || '').trim(), returning: !!body.returning },
-    source: body.source || 'form',
+    client: { name, email, company: sec.cleanLine(body.company, 120), returning: !!body.returning },
+    source: ['form', 'call', 'email', 'whatsapp', 'manual'].includes(body.source) ? body.source : 'form',
     mode: body.mode === 'catalog' ? 'catalog' : 'message',
     kind: kindOf(extraction.source),
     text,
@@ -107,7 +123,7 @@ async function createQuote(body, base) {
   reprice(q);
   log(q, 'received', `Inquiry received from ${q.client.name} via ${({ form: 'website form', call: 'call notes', email: 'email', whatsapp: 'WhatsApp', manual: 'manual entry' })[q.source] || q.source}`);
   log(q, 'priced', `Scope read by ${LANE[extraction.source] || extraction.source}, priced at ₹${q.pricing.total.toLocaleString('en-IN')}`);
-  const d = decide(q, rc);
+  const d = mailCheck && !mailCheck.ok ? { status: 'needs_review', reason: `Email check failed: ${mailCheck.reason}` } : decide(q, rc);
   q.status = d.status; q.reason = d.reason;
   if (d.status === 'ready' && body.autoSend !== false) {
     try {
@@ -134,7 +150,13 @@ function slaOf(q) {
   const stage = mins >= SLA_MIN ? 'overdue' : mins >= ESCALATE_MIN ? 'escalated' : mins >= ALERT_MIN ? 'alert' : 'on_track';
   return { stage, minutes: +mins.toFixed(1), left: +(SLA_MIN - mins).toFixed(1) };
 }
-const withSla = (q) => ({ ...q, kind: q.kind || kindOf(q.extraction.source), sla: slaOf(q) });
+const withSla = (q) => {
+  pay.refresh(q);
+  const out = { ...q, kind: q.kind || kindOf(q.extraction.source), sla: slaOf(q) };
+  delete out.token; // the client link token stays on the server
+  if (q.invoiceNumber) { out.schedule = pay.schedule(q); out.balance = pay.balanceOf(q); out.toVerify = (q.payRequests || []).filter((r) => r.status === 'claimed'); }
+  return out;
+};
 
 function stats() {
   const s = db.load();
@@ -154,7 +176,8 @@ function stats() {
     withinSla: sent.filter((q) => q.minutesToSend <= SLA_MIN).length,
     byStatus: Object.fromEntries(['needs_review', 'ready', 'sent', 'accepted', 'paid', 'discarded'].map((k) => [k, qs.filter((q) => q.status === k).length])),
     byKind: { standard: qs.filter((q) => (q.kind || kindOf(q.extraction.source)) === 'standard').length, dynamic: qs.filter((q) => (q.kind || kindOf(q.extraction.source)) === 'dynamic').length },
-    value: { quoted: sum(qs.filter((q) => q.status !== 'discarded')), accepted: sum(accepted), paid: qs.filter((q) => q.paidAt).reduce((a, q) => a + (q.paidAmount || 0), 0) },
+    value: { quoted: sum(qs.filter((q) => q.status !== 'discarded')), accepted: sum(accepted), paid: qs.reduce((a, q) => a + (q.paidAmount || 0), 0), pending: accepted.reduce((a, q) => a + Math.max(0, q.pricing.total - (q.paidAmount || 0)), 0) },
+    payments: { pendingInvoices: accepted.filter((q) => q.pricing.total > (q.paidAmount || 0)).length, toVerify: qs.reduce((a, q) => a + (q.payRequests || []).filter((r) => r.status === 'claimed').length, 0), gateway: pay.gateway(), upiSet: !!pay.settings().upiId },
     sources: { catalog: by('catalog'), cacheExact: by('cache-exact'), cacheSimilar: by('cache-similar'), rules: by('rules') + by('rules-lowconf'), ai: by('ai') },
     aiUsage: s.aiUsage,
     cacheEntries: s.cache.length,
@@ -229,18 +252,33 @@ async function quoteAction(q, action, req, base) {
   } else if (action === 'resend-invoice') {
     if (!q.invoiceNumber) throw bad('This quote has no tax invoice yet');
     await emailInvoice(q, base);
-  } else if (action === 'pay') {
+  } else if (action === 'pay') { // manual entry: UPI, bank transfer, cash, cheque, card
     if (!['accepted', 'sent'].includes(q.status)) throw bad('Record payment on a sent or accepted quote');
     const b = await readBody(req);
     const amount = Math.round(Number(b.amount));
     if (!Number.isFinite(amount) || amount <= 0) throw bad('Enter the amount received');
-    const balance = q.pricing.total - (q.paidAmount || 0);
-    if (amount > balance) throw bad(`That is more than the balance due of ₹${balance.toLocaleString('en-IN')}`);
+    if (amount > pay.balanceOf(q)) throw bad(`That is more than the balance due of ₹${pay.balanceOf(q).toLocaleString('en-IN')}`);
+    const ref = sec.cleanLine(b.ref, 40);
+    if (ref && pay.normUtr(ref) && db.load().quotes.some((x) => (x.payments || []).some((y) => y.ref === pay.normUtr(ref)))) throw bad(`Transaction ID ${pay.normUtr(ref)} is already recorded`);
     if (q.status === 'sent') await acceptQuote(q, 'payment', base);
-    q.paidAmount = (q.paidAmount || 0) + amount;
-    q.payments = [...(q.payments || []), { at: now(), amount, ref: String(b.ref || '').slice(0, 60) }];
-    log(q, 'paid', `Payment of ₹${amount.toLocaleString('en-IN')} recorded${b.ref ? ` (${String(b.ref).slice(0, 60)})` : ''}`);
-    if (q.paidAmount >= q.pricing.total) { q.status = 'paid'; q.paidAt = now(); log(q, 'paid', 'Fully paid'); }
+    pay.recordPayment(q, { amount, mode: b.mode || 'UPI', ref, date: b.date, by: 'team' });
+  } else if (action === 'qr') { // dashboard: show the client a payment QR (on a call, or in the office)
+    if (!q.invoiceNumber) throw bad('Raise the tax invoice first');
+    const r = await pay.createRequest(q, 'team');
+    db.save();
+    return { qr: await pay.view(q, r) };
+  } else if (action === 'verify-claim') {
+    const b = await readBody(req);
+    pay.verifyClaim(q, b);
+  } else if (action === 'delete') { // permanent: needs a fresh authenticator code
+    const b = await readBody(req);
+    sec.requireCode(b.code, req, `delete ${q.number}`);
+    const s = db.load();
+    s.quotes = s.quotes.filter((x) => x.id !== q.id);
+    forget(q.text);
+    sec.audit('delete', `Deleted ${q.number}${q.invoiceNumber ? ` / ${q.invoiceNumber}` : ''} for ${q.client.name} permanently`, req);
+    db.save();
+    return { deleted: true };
   } else if (action === 'discard') {
     if (!['needs_review', 'ready'].includes(q.status)) throw bad('Only drafts can be discarded');
     q.status = 'discarded';
@@ -266,7 +304,8 @@ async function intakeRoute(req, res, p, url, base) {
     const b = await readBody(req);
     if (b.website) { await json(res, 200, { ok: true }); return true; } // honeypot field, filled only by bots
     if (!String(b.email || '').trim()) throw bad('Please add your email so we can send the quotation');
-    const q = await createQuote({ name: b.name, email: b.email, company: b.company, source: 'form', text: b.text }, base);
+    rateLimit(req);
+    const q = await createQuote({ name: b.name, email: b.email, company: b.company, source: 'form', text: b.text, strictEmail: true }, base);
     await json(res, 201, { ok: true, number: q.number, status: q.status === 'sent' ? 'sent' : 'review', email: q.client.email });
     return true;
   }
@@ -275,6 +314,15 @@ async function intakeRoute(req, res, p, url, base) {
     const raw = await readRaw(req);
     intake.verifySvix(raw, req.headers);
     const evt = JSON.parse(raw);
+    if (evt.type === 'email.bounced' || evt.type === 'email.complained') { // never send to this address again
+      const why = evt.type === 'email.bounced' ? 'bounce' : 'complaint';
+      for (const to of [].concat(evt.data?.to || [])) {
+        suppress(to, why);
+        for (const q of db.load().quotes.filter((x) => x.client.email === String(to).toLowerCase())) log(q, 'held', `Email to ${to} ${why === 'bounce' ? 'bounced' : 'was marked as spam'}. Fix the address before sending again.`);
+      }
+      db.save();
+      await json(res, 200, { ok: true }); return true;
+    }
     if (evt.type !== 'email.received') { await json(res, 200, { ignored: evt.type }); return true; }
     const d = evt.data || {};
     const store = db.load();
@@ -289,6 +337,11 @@ async function intakeRoute(req, res, p, url, base) {
     return true;
   }
   // Generic forwarder: POST {from, subject, text|html} with header x-intake-secret
+  // Razorpay payment webhook: confirms QR payments automatically by transaction
+  if (p === '/api/payments/razorpay' && req.method === 'POST') {
+    await json(res, 200, pay.razorpayWebhook(await readRaw(req), req.headers));
+    return true;
+  }
   if (p === '/api/intake/email' && req.method === 'POST') {
     intake.checkSecret(req.headers, url);
     const b = await readBody(req);
@@ -309,20 +362,132 @@ async function quoteFromEmail(mail, base) {
 // ---------- Client-facing pages (links in the emails) ----------
 // GET shows the quote with an Accept button; only the POST accepts, so mail scanners that open links cannot accept by mistake.
 async function publicRoute(req, res, p, url, base) {
-  const m = p.match(/^\/api\/public\/(accept|doc)\/(\w+)$/);
+  const m = p.match(/^\/api\/public\/(accept|doc|pay)\/(\w+)(?:\/(qr|status|claim))?$/);
   if (!m) return false;
   const q = findQuote(m[2]);
   const t = url.searchParams.get('t') || '';
   const ok = q && q.token && t.length === q.token.length && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(q.token));
   const { esc, inr, clientPage } = invoice;
   if (!ok) { await html(res, 404, clientPage('Link not valid', '<div class=card><h1>This link is not valid</h1><p class=muted>Please use the latest email we sent you, or reply to it and we will help.</p></div>')); return true; }
-  if (m[1] === 'doc') { await html(res, 200, invoice.render(q)); return true; }
+  if (m[1] === 'doc') { await html(res, 200, invoice.render(q, clientLinks(q, base))); return true; }
+  if (m[1] === 'pay') return payRoute(req, res, q, m[3], url, base);
   const view = clientLinks(q, base).view;
   if (req.method === 'POST' && q.status === 'sent') await acceptQuote(q, 'client', base);
-  if (['accepted', 'paid'].includes(q.status)) await html(res, 200, invoice.acceptedPage(q, view));
+  if (['accepted', 'paid'].includes(q.status)) await html(res, 200, invoice.acceptedPage(q, view, clientLinks(q, base).pay));
   else if (q.status === 'sent') await html(res, 200, invoice.confirmPage(q, view));
   else await html(res, 200, clientPage(`Quotation ${q.number}`, `<div class=card><h1>Quotation ${esc(q.number)}</h1><p class=muted>This quotation can no longer be accepted online. Please reply to our email and we will help.</p></div>`));
   return true;
+}
+
+// Client payment page and its small API (token-protected like the other client links)
+async function payRoute(req, res, q, sub, url, base) {
+  const { clientPage, esc } = invoice;
+  if (!q.invoiceNumber) { await html(res, 200, clientPage('Payment', `<div class=card><h1>Nothing to pay yet</h1><p class=muted>Payment opens once quotation ${esc(q.number)} is accepted.</p></div>`)); return true; }
+  if (pay.refresh(q)) db.save();
+  if (!sub && req.method === 'GET') { await html(res, 200, invoice.payPage(q, pay.schedule(q), base)); return true; }
+  if (sub === 'qr' && req.method === 'POST') {
+    const r = await pay.createRequest(q, 'client');
+    db.save();
+    await json(res, 200, await pay.view(q, r));
+    return true;
+  }
+  if (sub === 'status' && req.method === 'GET') {
+    const r = (q.payRequests || []).find((x) => x.id === url.searchParams.get('r'));
+    await json(res, 200, { request: r ? { status: r.status, expiresAt: r.expiresAt } : null, paidText: invoice.inr(q.paidAmount || 0), balance: pay.balanceOf(q) });
+    return true;
+  }
+  if (sub === 'claim' && req.method === 'POST') {
+    pay.claim(q, await readBody(req));
+    db.save();
+    await json(res, 200, { ok: true });
+    return true;
+  }
+  await json(res, 404, { error: 'Not found' });
+  return true;
+}
+
+// ---------- Admin: login with 2FA, settings, history ----------
+const COMPANY_FIELDS = { name: 80, gstin: 15, email: 120, phone: 20, address: 200 };
+function adminView() {
+  const s = db.load();
+  const a = s.admin || {};
+  return {
+    company: invoice.company(),
+    payment: pay.settings(),
+    security: { email: a.email, twoFactorSince: a.totpSince || null, passwordChangedAt: a.passChangedAt || a.createdAt || null, activeSessions: (s.sessions || []).filter((x) => x.until > Date.now()).length },
+    integrations: {
+      email: invoice.emailMode === 'resend' ? `Resend, sending from ${process.env.EMAIL_FROM ? 'your domain' : 'onboarding@resend.dev (test mode, only to the Resend account owner)'}` : 'Not connected (RESEND_API_KEY missing)',
+      inbound: process.env.RESEND_WEBHOOK_SECRET ? 'On' : 'Off (RESEND_WEBHOOK_SECRET missing)',
+      ai: aiAvailable() ? MODEL : 'Off (keyword rules only)',
+      storage: db.storage === 'redis' ? 'Upstash Redis' : 'Local files',
+      payments: pay.gateway() === 'razorpay' ? `Razorpay${process.env.RAZORPAY_WEBHOOK_SECRET ? ', auto-confirm on' : ', webhook secret missing'}` : 'UPI QR with manual verification (Razorpay keys not set)',
+    },
+    audit: (s.audit || []).slice(0, 50),
+  };
+}
+
+async function adminRoute(req, res, p) {
+  if (p === '/api/admin/settings' && req.method === 'GET') { await json(res, 200, adminView()); return true; }
+  if (p === '/api/admin/company' && req.method === 'PUT') {
+    const b = await readBody(req);
+    sec.requireCode(b.code, req, 'change business details');
+    const c = {};
+    for (const [k, max] of Object.entries(COMPANY_FIELDS)) c[k] = sec.cleanLine(b[k], max);
+    if (!c.name) throw bad('Business name is required');
+    if (c.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(c.email)) throw bad('Business email does not look right');
+    if (c.gstin && !/^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$/i.test(c.gstin)) throw bad('GSTIN should be 15 characters, like 27ABCDE1234F1Z5');
+    c.gstin = c.gstin.toUpperCase();
+    db.load().settings.company = c;
+    invoice.applySettings(c);
+    sec.audit('settings', 'Business details changed', req);
+    db.save();
+    await json(res, 200, adminView()); return true;
+  }
+  if (p === '/api/admin/payment' && req.method === 'PUT') {
+    const b = await readBody(req);
+    const upiId = String(b.upiId || '').trim().toLowerCase();
+    if (upiId && !pay.UPI_ID.test(upiId)) throw bad('UPI ID should look like yourname@okhdfcbank');
+    const qrMinutes = Math.round(Number(b.qrMinutes) || 10);
+    if (qrMinutes < 2 || qrMinutes > 60) throw bad('QR validity should be between 2 and 60 minutes');
+    sec.requireCode(b.code, req, 'change the UPI ID');
+    const before = pay.settings().upiId;
+    db.load().settings.payment = { upiId, payeeName: sec.cleanLine(b.payeeName, 60), qrMinutes };
+    sec.audit('upi', before !== upiId ? `UPI ID changed from ${before || 'none'} to ${upiId || 'none'}` : 'Payment settings changed', req);
+    db.save();
+    await json(res, 200, adminView()); return true;
+  }
+  if (p === '/api/admin/password' && req.method === 'POST') { sec.changePassword(await readBody(req), req); await json(res, 200, { ok: true }); return true; }
+  if (p === '/api/admin/logout-all' && req.method === 'POST') { sec.logout(req, res, true); await json(res, 200, { ok: true }); return true; }
+  return false;
+}
+
+// Sales history: every quote sent, invoice raised and payment received, newest first
+function history() {
+  const rows = [];
+  for (const q of db.load().quotes) {
+    const base = { quoteId: q.id, number: q.number, invoice: q.invoiceNumber || '', client: q.client.name, company: q.client.company || '' };
+    rows.push({ ...base, at: q.createdAt, type: 'enquiry', text: `Enquiry via ${q.source}`, amount: q.pricing.total });
+    if (q.sentAt) rows.push({ ...base, at: q.sentAt, type: 'quote', text: q.sentBy === 'auto' ? 'Quotation sent automatically' : 'Quotation sent after review', amount: q.pricing.total });
+    if (q.acceptedAt) rows.push({ ...base, at: q.acceptedAt, type: 'invoice', text: `Tax invoice ${q.invoiceNumber} raised${q.acceptedBy === 'client' ? ', client accepted online' : ''}`, amount: q.pricing.total });
+    for (const x of q.payments || []) rows.push({ ...base, at: x.at, type: 'payment', text: `Payment by ${x.mode || 'UPI'}${x.milestone ? ` · ${x.milestone}` : ''}`, amount: x.amount, ref: x.ref || '' });
+    if (q.status === 'discarded') rows.push({ ...base, at: (q.events || []).filter((e) => e.type === 'discarded').pop()?.at || q.createdAt, type: 'discarded', text: 'Draft discarded', amount: q.pricing.total });
+  }
+  rows.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  return rows;
+}
+function historyCsv() {
+  const head = ['Date', 'Time', 'Type', 'Quote', 'Invoice', 'Client', 'Company', 'Details', 'Transaction ID', 'Amount (INR)'];
+  const lines = history().map((r) => { const d = new Date(r.at); return [d.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }), d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }), r.type, r.number, r.invoice, r.client, r.company, r.text, r.ref || '', r.amount]; });
+  return [head, ...lines].map((l) => l.map(sec.csvCell).join(',')).join('\r\n');
+}
+
+// Public enquiry form: a few per visitor per hour, so bots cannot burn the AI quota
+const hits = new Map();
+function rateLimit(req, max = 5) {
+  const ip = sec.clientIp(req), t = Date.now();
+  const list = (hits.get(ip) || []).filter((x) => t - x < 3600000);
+  if (list.length >= max) throw Object.assign(new Error('Too many enquiries from this connection. Please try again in an hour or email us.'), { code: 429 });
+  list.push(t); hits.set(ip, list);
 }
 
 async function handler(req, res) {
@@ -330,9 +495,25 @@ async function handler(req, res) {
   const p = url.pathname;
   const base = baseUrl(req);
   try {
-    if (p.startsWith('/api/')) await db.init();
+    if (p.startsWith('/api/')) { await db.init(); invoice.applySettings(db.load().settings.company); }
     if (await publicRoute(req, res, p, url, base)) return;
     if (await intakeRoute(req, res, p, url, base)) return;
+    // Login (public) -- everything after this needs a signed-in admin
+    if (p === '/api/auth/me') { const who = sec.sessionOf(req); return json(res, who ? 200 : 401, { email: who, configured: sec.configured() }); }
+    if (p === '/api/auth/login' && req.method === 'POST') return json(res, 200, await sec.loginPassword(await readBody(req), req));
+    if (p === '/api/auth/verify' && req.method === 'POST') return json(res, 200, sec.loginCode(await readBody(req), req, res));
+    if (p === '/api/auth/logout' && req.method === 'POST') { sec.logout(req, res); return json(res, 200, { ok: true }); }
+    if (p.startsWith('/api/')) {
+      if (!sec.sessionOf(req)) return json(res, 401, { error: 'Please sign in' });
+      if (!sec.fromApp(req)) return json(res, 403, { error: 'Request blocked' });
+    }
+    if (await adminRoute(req, res, p)) return;
+    if (p === '/api/history' && req.method === 'GET') return json(res, 200, history());
+    if (p === '/api/history.csv' && req.method === 'GET') {
+      await db.flush();
+      res.writeHead(200, { ...SECURE, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="sales-history-${new Date().toISOString().slice(0, 10)}.csv"`, 'Cache-Control': 'no-store' });
+      return res.end('\uFEFF' + historyCsv());
+    }
     if (p === '/api/inquiries' && req.method === 'POST') return json(res, 201, withSla(await createQuote(await readBody(req), base)));
     if (p === '/api/quotes' && req.method === 'GET') return json(res, 200, db.load().quotes.map(withSla));
     if (p === '/api/stats') return json(res, 200, stats());
@@ -353,12 +534,16 @@ async function handler(req, res) {
         const b = await readBody(req);
         const rc = db.getRateCard();
         if (b.items) q.extraction.items = validItems(b.items, rc);
+        if (Array.isArray(b.custom)) {
+          q.extraction.custom = b.custom.slice(0, 20).map((c, i) => ({ id: String(c.id || '').match(/^custom_\w{1,20}$/) ? c.id : `custom_${Date.now().toString(36)}${i}`, description: sec.cleanLine(c.description, 120), amount: Math.round(Number(c.amount)) }))
+            .filter((c) => c.description && Number.isFinite(c.amount) && c.amount > 0 && c.amount <= 1e8);
+        }
         if (['low', 'medium', 'high'].includes(b.complexity)) q.extraction.complexity = b.complexity;
         if (['normal', 'rush'].includes(b.urgency)) q.extraction.urgency = b.urgency;
         if (b.client) {
-          const e = String(b.client.email ?? q.client.email).trim();
-          if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) throw bad('That email address does not look right');
-          q.client = { ...q.client, ...b.client, email: e };
+          const e = String(b.client.email ?? q.client.email).trim().toLowerCase();
+          if (e) { const chk = await checkEmail(e); if (!chk.ok) throw bad(chk.reason); }
+          q.client = { ...q.client, name: sec.cleanLine(b.client.name ?? q.client.name, 80) || q.client.name, company: sec.cleanLine(b.client.company ?? q.client.company, 120), returning: b.client.returning ?? q.client.returning, email: e };
         }
         reprice(q);
         q.edited = true;
@@ -368,16 +553,21 @@ async function handler(req, res) {
         db.save(); return json(res, 200, withSla(q));
       }
       if (action === 'invoice') return html(res, 200, invoice.render(q));
-      if (req.method === 'POST' && await quoteAction(q, action, req, base)) return json(res, 200, withSla(q));
+      if (req.method === 'POST') {
+        const r = await quoteAction(q, action, req, base);
+        if (r && typeof r === 'object') return json(res, 200, r);
+        if (r) return json(res, 200, withSla(q));
+      }
     }
     if (p.startsWith('/api/')) return json(res, 404, { error: 'Not found' });
     // static frontend
     const file = path.join(FRONTEND, p === '/' ? 'index.html' : path.normalize(p).replace(/^([\\/])+/, ''));
     if (!file.startsWith(FRONTEND) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); return res.end('Not found'); }
-    res.writeHead(200, { 'Content-Type': (MIME[path.extname(file)] || 'text/plain') + '; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.writeHead(200, { ...SECURE, 'Content-Type': (MIME[path.extname(file)] || 'text/plain') + '; charset=utf-8', 'Cache-Control': 'no-cache' });
     fs.createReadStream(file).pipe(res);
   } catch (e) {
-    json(res, [400, 401, 502].includes(e.code) ? e.code : 500, { error: e.message }).catch(() => {});
+    if (![400, 401, 403, 429, 502].includes(e.code)) console.error(e);
+    json(res, [400, 401, 403, 429, 502].includes(e.code) ? e.code : 500, { error: [400, 401, 403, 429, 502].includes(e.code) ? e.message : 'Something went wrong on the server' }).catch(() => {});
   }
 }
 

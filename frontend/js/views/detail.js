@@ -1,4 +1,4 @@
-import { api, esc, inr, I, clock, status, fmtDate, fmtTime, toast, openDialog, isDraft, LANE, KIND, SOURCE, STAGE, stageOf, setErr, $, $$ } from '../ui.js';
+import { api, esc, inr, I, clock, status, fmtDate, fmtTime, fmtDateTime, toast, openDialog, isDraft, LANE, KIND, SOURCE, STAGE, MODES, stageOf, setErr, $, $$ } from '../ui.js';
 import { sheet } from '../sheet.js';
 
 export async function detail(view, { id, rateCard, refreshNav }) {
@@ -49,18 +49,23 @@ export async function detail(view, { id, rateCard, refreshNav }) {
         </div>`;
     } else if (q.status === 'accepted') {
       body = `<div class="notice info">Tax invoice <span class="mono">${esc(q.invoiceNumber)}</span> raised on ${esc(fmtDate(q.acceptedAt))}${q.acceptedBy === 'client' ? ', accepted by the client from the email' : ''}</div>${invoiceMail()}
-        <div class="actions"><button class="primary block lg" data-act="pay">${I.rupee}Record payment</button><button class="btn block" data-act="resend-invoice">${I.send}Email invoice again</button></div>`;
+        <div class="actions"><button class="primary block lg" data-act="pay">${I.rupee}Record payment</button><button class="btn block" data-act="qr">${I.qr}Show payment QR</button><button class="btn block" data-act="resend-invoice">${I.send}Email invoice again</button></div>`;
     } else if (q.status === 'paid') {
       body = `<div class="notice ok">Fully paid. Nothing left to do on this one.</div>${invoiceMail()}`;
     } else if (q.status === 'discarded') {
       body = `<p class="muted" style="margin:8px 0 0;font-size:13px">This draft was discarded and will not be sent.</p><div class="actions"><button class="btn block" data-act="reopen">${I.undo}Reopen draft</button></div>`;
     }
+    const verify = (q.toVerify || []).map((r) => `<div class="verify">
+        <div><b>Client says they paid ${inr(r.amount)}</b><span class="muted">UPI Txn <span class="mono">${esc(r.utr)}</span> · ${esc(fmtDateTime(r.claimedAt))}. Check this ID in your bank or UPI app.</span></div>
+        <div class="verify-b"><button class="primary sm" data-verify="${esc(r.id)}" data-ok="1">${I.check}Found it, record</button><button class="btn sm" data-verify="${esc(r.id)}">Not found</button></div></div>`).join('');
     const pay = (q.status === 'accepted' || q.status === 'paid' || q.paidAmount) ? `
       <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line)">
         <div style="display:flex;justify-content:space-between;font-size:13px"><span class="ink2">Received</span><span class="mono">${inr(q.paidAmount || 0)} of ${inr(q.pricing.total)}</span></div>
         <div class="bar"><i style="width:${Math.min(100, ((q.paidAmount || 0) / q.pricing.total) * 100)}%"></i></div>
-        ${balance > 0 ? `<span class="muted" style="font-size:12px">Balance due ${inr(balance)}</span>` : ''}
-        ${(q.payments || []).length ? `<dl class="kv">${q.payments.map((p) => `<dt>${esc(fmtDate(p.at))}${p.ref ? ` · ${esc(p.ref)}` : ''}</dt><dd class="mono">${inr(p.amount)}</dd>`).join('')}</dl>` : ''}
+        ${balance > 0 ? `<span class="muted" style="font-size:12px">Pending ${inr(balance)}</span>` : ''}
+        ${verify}
+        ${(q.schedule || []).length ? `<ol class="sched">${q.schedule.map((m) => `<li class="${m.status}"><span><b>${esc(m.label)} · ${m.pct}%</b><small>${esc(m.when)}</small></span><span class="mono">${inr(m.amount)}<small>${m.status === 'paid' ? 'Paid' : m.status === 'due' ? (m.paid ? `${inr(m.due)} pending` : 'Due now') : 'Later'}</small></span></li>`).join('')}</ol>` : ''}
+        ${(q.payments || []).length ? `<h3 style="margin:16px 0 4px;font-size:13px">Payments received</h3><dl class="kv">${q.payments.map((p) => `<dt>${esc(fmtDate(p.at))} · ${esc(p.mode || 'UPI')}${p.ref ? ` · <span class="mono">${esc(p.ref)}</span>` : ''}</dt><dd class="mono">${inr(p.amount)}</dd>`).join('')}</dl>` : ''}
       </div>` : '';
     return `<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><h2>Status</h2>${status(q.status)}</div>${body}${pay}
       <dl class="kv" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line)">
@@ -86,7 +91,7 @@ export async function detail(view, { id, rateCard, refreshNav }) {
     return `<section class="card"><h2>Documents</h2><div class="links">
       <a href="/api/quotes/${esc(q.id)}/invoice" target="_blank" rel="noopener">${I.file}${q.invoiceNumber ? 'Tax invoice' : 'Quotation'}, print or save as PDF<span class="ext">${I.ext}</span></a>
       ${q.delivery ? `<span class="muted" style="font-size:12px;padding:0 8px">Last sent to ${esc(q.delivery.to)} via ${esc(q.delivery.channel)}</span>` : ''}
-    </div></section>`;
+    </div><button class="ghostbtn sm" data-act="delete" style="margin-top:12px;color:var(--neg)">${I.trash}Delete permanently</button></section>`;
   }
 
   function messageCard() {
@@ -115,9 +120,28 @@ export async function detail(view, { id, rateCard, refreshNav }) {
   function bind() {
     const sh = $('[data-sheet]', view);
     const items = () => q.extraction.items.map((i) => ({ ...i }));
+    const custom = () => (q.extraction.custom || []).map((c) => ({ ...c }));
     sh.addEventListener('click', (e) => {
       const rm = e.target.closest('[data-rm]');
+      if (rm && rm.dataset.rm.startsWith('custom_')) return save({ custom: custom().filter((c) => c.id !== rm.dataset.rm) });
       if (rm) return save({ items: items().filter((i) => i.id !== rm.dataset.rm) });
+      if (e.target.closest('[data-custom]')) {
+        return openDialog({
+          title: 'Add a custom item',
+          confirm: 'Add to quote',
+          body: `<p>For work that is not in the rate card. You set the price by hand; overheads, buffer and GST are added on top.</p>
+            <label class="f"><span class="lbl">Description</span><input class="in" name="description" maxlength="120" placeholder="Custom Tally integration" required></label>
+            <label class="f"><span class="lbl">Price</span><div class="affix"><input class="in" name="amount" inputmode="numeric" required><span>₹</span></div><span class="help">Before GST</span></label>`,
+          onSubmit: async (fd) => {
+            const description = String(fd.get('description')).trim();
+            const amount = Number(String(fd.get('amount')).replace(/[,₹\s]/g, ''));
+            if (!description) throw new Error('Describe the item');
+            if (!(amount > 0)) throw new Error('Enter a price');
+            await save({ custom: [...custom(), { description, amount }] });
+            toast('Custom item added');
+          },
+        });
+      }
       const inc = e.target.closest('[data-inc]'), dec = e.target.closest('[data-dec]');
       if (inc || dec) {
         const id = (inc || dec).dataset[inc ? 'inc' : 'dec'];
@@ -151,20 +175,63 @@ export async function detail(view, { id, rateCard, refreshNav }) {
         act('resend-invoice', null, (r) => (r.invoiceDelivery?.error ? r.invoiceDelivery.error : `Invoice emailed to ${r.client.email}`)).catch((e) => { toast(e.message, 'err'); b.disabled = false; });
       } else if (a === 'pay') {
         const balance = q.pricing.total - (q.paidAmount || 0);
-        const suggest = q.paidAmount ? balance : Math.min(balance, Math.round(q.pricing.total * 0.4));
+        const next = (q.schedule || []).find((m) => m.status === 'due');
+        const suggest = next ? next.due : q.paidAmount ? balance : Math.min(balance, Math.round(q.pricing.total * 0.4));
         openDialog({
-          title: q.paidAmount ? 'Record a payment' : 'Record the advance',
-          body: `<p>Balance due ${inr(balance)}.${q.status === 'sent' ? ' Recording the advance also raises the tax invoice.' : ''}</p>
-            <label class="f"><span class="lbl">Amount received</span><div class="affix"><input class="in" name="amount" inputmode="numeric" value="${suggest}" required><span>₹</span></div><span class="help">${q.paidAmount ? 'Prefilled with the remaining balance' : 'Prefilled with the 40% advance'}</span></label>
-            <label class="f"><span class="lbl">Reference <span class="opt">optional</span></span><input class="in" name="ref" placeholder="UTR or cheque number" autocomplete="off"></label>`,
+          title: 'Record a payment',
+          body: `<p>Pending ${inr(balance)}.${q.status === 'sent' ? ' Recording the advance also raises the tax invoice.' : ''}</p>
+            <div class="row2"><label class="f"><span class="lbl">Amount received</span><div class="affix"><input class="in" name="amount" inputmode="numeric" value="${suggest}" required><span>₹</span></div><span class="help">${next ? `Prefilled with the ${esc(next.label.toLowerCase())} amount due` : 'Prefilled with the balance'}</span></label>
+            <label class="f"><span class="lbl">Paid by</span><select class="in" name="mode">${MODES.map((m) => `<option>${m}</option>`).join('')}</select></label></div>
+            <div class="row2"><label class="f"><span class="lbl">Transaction ID <span class="opt">UTR, cheque no.</span></span><input class="in mono" name="ref" maxlength="40" placeholder="412345678901" autocomplete="off"><span class="help">Each ID can be used on one invoice only</span></label>
+            <label class="f"><span class="lbl">Date received</span><input class="in" type="date" name="date" value="${new Date().toISOString().slice(0, 10)}" max="${new Date().toISOString().slice(0, 10)}"></label></div>`,
           confirm: 'Record payment',
           onSubmit: (fd) => {
             const amount = Number(String(fd.get('amount')).replace(/[,₹\s]/g, ''));
             if (!amount || amount <= 0) throw new Error('Enter the amount received');
-            return act('pay', { amount, ref: fd.get('ref') }, (r) => (r.status === 'paid' ? 'Fully paid' : `${inr(amount)} recorded`));
+            return act('pay', { amount, ref: fd.get('ref'), mode: fd.get('mode'), date: fd.get('date') }, (r) => (r.status === 'paid' ? 'Fully paid' : `${inr(amount)} recorded`));
+          },
+        });
+      } else if (a === 'qr') {
+        b.disabled = true;
+        api(`/api/quotes/${q.id}/qr`, { method: 'POST' }).then(({ qr }) => {
+          b.disabled = false;
+          openDialog({
+            title: `Pay ${inr(qr.amount)} · ${qr.milestone}`,
+            confirm: 'Done', cancel: 'Close',
+            body: `<div class="qrpop">${qr.qr || (qr.image ? `<img alt="UPI QR code" src="${esc(qr.image)}">` : '')}</div>
+              <p style="text-align:center;margin:0">Pay to <b>${esc(qr.upiId || 'Razorpay')}</b> · ref <span class="mono">${esc(qr.ref)}</span><br>
+              <span class="muted" data-left>Valid till ${esc(fmtTime(qr.expiresAt))}</span></p>
+              <p class="muted" style="font-size:12px">Show this to the client to scan. When the money arrives, record it with the UPI transaction ID.</p>`,
+            onSubmit: () => { location.reload(); },
+          });
+          const t = setInterval(() => {
+            const el = $('#dlg [data-left]');
+            if (!el || !$('#dlg').open) return clearInterval(t);
+            const left = Math.max(0, Date.parse(qr.expiresAt) - Date.now());
+            el.textContent = left ? `Expires in ${Math.floor(left / 60000)}:${String(Math.floor(left / 1000) % 60).padStart(2, '0')}` : 'Expired. Close and make a new one.';
+            if (!left) { $('#dlg .qrpop').style.opacity = '.15'; clearInterval(t); }
+          }, 500);
+        }).catch((e) => { toast(e.message, 'err'); b.disabled = false; });
+      } else if (a === 'delete') {
+        openDialog({
+          title: `Delete ${q.number} permanently?`, danger: true, confirm: 'Delete forever',
+          body: `<p>The quote${q.invoiceNumber ? `, tax invoice ${esc(q.invoiceNumber)}` : ''} and its payment records for ${esc(q.client.name)} are removed for good. This cannot be undone.</p>
+            <label class="f"><span class="lbl">Authenticator code</span><input class="in mono" name="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>`,
+          onSubmit: async (fd) => {
+            await api(`/api/quotes/${q.id}/delete`, { method: 'POST', body: { code: String(fd.get('code')).trim() } });
+            toast(`${q.number} deleted`); refreshNav(); location.hash = 'quotes';
           },
         });
       }
+    }));
+
+    $$('[data-verify]', view).forEach((b) => b.addEventListener('click', () => {
+      const ok = !!b.dataset.ok;
+      openDialog({
+        title: ok ? 'Record this payment?' : 'Reject this payment?', danger: !ok, confirm: ok ? 'Record payment' : 'Reject',
+        body: ok ? '<p>Only do this after you have seen this transaction ID in your bank or UPI app with the same amount.</p>' : '<p>The client will need to share the correct transaction ID or pay again.</p>',
+        onSubmit: () => act('verify-claim', { requestId: b.dataset.verify, approve: ok }, ok ? 'Payment recorded' : 'Marked as not found'),
+      });
     }));
 
     $('[data-editclient]', view)?.addEventListener('click', () => { editingClient = true; render(); $('[data-clientform] input', view).focus(); });
