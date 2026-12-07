@@ -1,18 +1,8 @@
-import { api, esc, inr, usd, pct, I, clock, ago, fmtMin, isDraft, STAGE, stageOf } from '../ui.js';
-
-const LANES = [
-  ['catalog', 'Catalog pick', 'Standard items chosen by the team', '#e4e4e7'],
-  ['cacheExact', 'Exact cache', 'Same brief seen before', '#c4c4c8'],
-  ['cacheSimilar', 'Similar past quote', '82% or closer match', '#a1a1a6'],
-  ['rules', 'Keyword rules', 'English and Hinglish keywords', '#71717a'],
-  ['ai', 'AI', 'Only when the free lanes are unsure', 'var(--accent)'],
-];
+import { api, esc, inr, pct, I, clock, ago, fmtMin, isDraft, STAGE, stageOf } from '../ui.js';
 
 export async function overview(view) {
   const [s, quotes] = await Promise.all([api('/api/stats'), api('/api/quotes')]);
   const open = quotes.filter(isDraft).sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-  const laneTotal = LANES.reduce((a, [k]) => a + (s.sources[k] || 0), 0);
-  const free = laneTotal - (s.sources.ai || 0);
   const events = quotes.flatMap((q) => (q.events || []).map((e) => ({ ...e, q }))).sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, 8);
   const today = new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long' });
   const sumOf = (st) => inr(quotes.filter((q) => st.includes(q.status)).reduce((a, q) => a + q.pricing.total, 0));
@@ -28,14 +18,6 @@ export async function overview(view) {
       <div class="stat"><span class="k">Accepted value</span><span class="v">${inr(s.value.accepted)}</span><span class="d">${inr(s.value.paid)} received so far</span></div>
     </section>
 
-    <div class="grid cols-ov">
-      <section class="card">
-        <div class="sec-head"><div><h2>How quotes were answered</h2><p class="muted" style="margin:2px 0 0;font-size:13px">${laneTotal ? `${pct(free, laneTotal)}% needed no AI at all` : 'No quotes yet'}</p></div></div>
-        <div class="stack" role="img" aria-label="Share of quotes by lane">${laneTotal ? LANES.map(([k, , , c]) => (s.sources[k] ? `<i style="width:${(s.sources[k] / laneTotal) * 100}%;background:${c}"></i>` : '')).join('') : ''}</div>
-        <div class="legend">${LANES.map(([k, name, sub, c]) => `<div class="r"><span class="sw" style="background:${c}"></span><span class="t">${name}<small>${sub}</small></span><span class="n">${s.sources[k] || 0}</span><span class="p">${pct(s.sources[k] || 0, laneTotal)}%</span></div>`).join('')}</div>
-        <div class="cost"><span><b>${usd(s.aiUsage.usd)}</b>AI spend to date</span><span><b>${s.aiUsage.calls}</b>AI calls</span><span><b>${s.cacheEntries}</b>briefs remembered</span><span>${s.aiEnabled ? `AI lane on, ${esc(s.model)}` : 'AI lane off, rules and cache only'}</span></div>
-      </section>
-
       <section class="card">
         <div class="sec-head"><h2>Needs attention</h2><a href="#review">Open review desk</a></div>
         ${open.length ? `<div class="rows">${open.slice(0, 6).map((q) => `
@@ -44,7 +26,6 @@ export async function overview(view) {
             <span class="qa">${inr(q.pricing.total)}</span></a>`).join('')}</div>`
         : `<div class="empty">${I.check}<b>Nothing waiting</b><span>Every quote has gone out to its client.</span></div>`}
       </section>
-    </div>
 
     <section style="margin-top:24px">
       <div class="sec-head"><h2>From quote to payment</h2><a href="#quotes">All quotes</a></div>

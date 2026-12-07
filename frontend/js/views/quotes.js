@@ -1,4 +1,4 @@
-import { api, esc, inr, I, clock, status, fmtDate, KIND, $, $$ } from '../ui.js';
+import { api, esc, inr, I, clock, status, fmtDate, KIND, SOURCE, $, $$ } from '../ui.js';
 
 const FILTERS = [
   ['all', 'All', () => true],
@@ -26,10 +26,11 @@ export async function quotes(view, { sub }) {
     const t = query.trim().toLowerCase();
     const rows = all.filter(active[2]).filter((q) => !t || [q.number, q.invoiceNumber, q.client.name, q.client.company, q.client.email].join(' ').toLowerCase().includes(t));
     $('[data-table]', view).innerHTML = rows.length ? `<div class="scroll"><table class="list" aria-label="Quotes">
-      <thead><tr><th>Number</th><th>Client</th><th>Type</th><th>Status</th><th>Time to send</th><th>Created</th><th class="n">Total</th></tr></thead>
+      <thead><tr><th>Number</th><th>Client</th><th>Came in</th><th>Type</th><th>Status</th><th>Time to send</th><th>Created</th><th class="n">Total</th></tr></thead>
       <tbody>${rows.map((q) => `<tr tabindex="0" data-href="#quote-${esc(q.id)}">
         <td class="c-num"><span class="mono">${esc(q.number)}</span>${q.invoiceNumber ? `<br><span class="muted mono" style="font-size:12px">${esc(q.invoiceNumber)}</span>` : ''}</td>
         <td class="c-client">${esc(q.client.name)}${q.client.company ? `<span class="muted"> · ${esc(q.client.company)}</span>` : ''}</td>
+        <td class="c-hide muted">${esc(SOURCE[q.source] || q.source || '')}</td>
         <td class="c-hide"><span class="tag">${KIND[q.kind] || ''}</span></td>
         <td class="c-st">${status(q.status)}</td>
         <td class="c-time">${clock(q)}</td>

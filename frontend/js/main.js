@@ -49,14 +49,13 @@ onOffline((isOff) => {
 // ---------- sidebar counts ----------
 async function refreshNav() {
   try {
-    const [s, qs] = await Promise.all([api('/api/stats'), api('/api/quotes')]);
+    const qs = await api('/api/quotes');
     const open = qs.filter(isDraft);
     const risk = open.some((q) => stageOf(q) !== 'on_track');
     const c = $('[data-count]');
     c.textContent = open.length || '';
     c.classList.toggle('risk', risk);
     c.title = risk ? 'Some drafts are past the 40 minute alert' : '';
-    $('#sideFoot').innerHTML = `<span><i class="dot${s.aiEnabled ? ' on' : ''}"></i>${s.aiEnabled ? 'AI lane on' : 'AI lane off, rules and cache only'}</span><span>Target ${s.slaMinutes} min per quote</span><span><i class="dot${s.email === 'resend' ? ' on' : ''}"></i>${s.email === 'resend' ? 'Email on, via Resend' : 'Email off, saved to outbox'}</span>`;
   } catch { /* offline banner covers it */ }
 }
 
