@@ -1,8 +1,30 @@
+# Dependencies
 node_modules/
+
+# Secrets
 .env
-# runtime data (client quotes, sent mail, learned cache)
+.env.*
+!.env.example
+
+# Runtime data (client quotes, sent mail, learned cache)
 backend/data/*
 !backend/data/ratecard.json
+
+# Generated documents and exports
+*.pdf
+pdf/
+
+# Logs
+*.log
 npm-debug.log*
+
+# Local tooling and deploy state
+.vercel/
+.claude/
+.agents/
+.vscode/
+.idea/
+
+# OS files
 .DS_Store
 Thumbs.db

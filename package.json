@@ -1,5 +1,5 @@
 {
-  "name": "dynamic-invoice-automation",
+  "name": "quotedesk",
   "version": "1.0.0",
   "description": "Quote/invoice in under 60 minutes for service businesses with dynamic pricing. Cache -> rules -> AI pipeline to keep AI cost minimal.",
   "main": "backend/server.js",

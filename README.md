@@ -1,4 +1,4 @@
-# Dynamic Pricing Invoice Automation (prototype)
+# QuoteDesk: dynamic pricing quotes and invoices
 
 Client inquiry (form / email / WhatsApp / call notes) → priced quotation sent in **under 60 minutes**, with AI used only when free methods can't understand the request.
 
