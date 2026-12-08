@@ -71,7 +71,7 @@ From there it is automatic: priced, emailed if it passes the auto-send rule, cli
 **AI never computes the price.** `backend/src/pricing.js` prices everything from `backend/data/ratecard.json`:
 hours × role rate × complexity multiplier + PM 10% + QA 15% + contingency 10% (+20% rush, −5% returning) + GST 18%.
 
-**Auto-send** if items found, confidence ≥ 0.75, total ≤ ₹5,00,000 and email present; otherwise it waits in review with a "send before" deadline. Every sent quote (auto or approved after edits) is written back to the cache, so AI calls fall over time.
+**Auto-send** if items found, confidence ≥ 0.75, total ≤ ₹2,00,000 and email present; otherwise it waits in review with a "send before" deadline. Every sent quote (auto or approved after edits) is written back to the cache, so AI calls fall over time.
 
 ## Lifecycle
 

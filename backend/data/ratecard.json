@@ -10,7 +10,7 @@
     "returningClientDiscountPercent": 5
   },
   "complexityMultiplier": { "low": 1.0, "medium": 1.25, "high": 1.5 },
-  "autoSend": { "minConfidence": 0.75, "maxTotal": 500000 },
+  "autoSend": { "minConfidence": 0.75, "maxTotal": 200000 },
   "team": { "people": 3, "hoursPerDay": 6 },
   "catalog": [
     { "id": "web_pages", "name": "Website pages (design + build)", "unit": "page", "defaultQty": 5,
