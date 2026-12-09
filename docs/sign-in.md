@@ -17,6 +17,10 @@ Open **Admin** in the sidebar. Guests verify their team identity in that tab and
 
 Guest and personal Rate card views show the saved hourly billing rates, service names, units, base prices and GST. Guest Overview summarizes these prices rather than showing placeholder financial balances. Internal pricing rules, quote activity, receipts, client details and payment history are not included in the published catalogue. Use the sidebar's **Team workspace sign-in** for the full business Overview; the Google provider and workspace membership must be configured. Local automated test records are disposable and are not proof that particular records exist on a production database.
 
+## Dynamic templates
+
+Open **Rate card → Dynamic templates**. Project starters and a template per current catalogue service are available to preview. Choose services, quantities, complexity and delivery; the preview uses the same pricing engine as an actual quote, including overheads and GST. Nothing is sent or saved by previewing. An elevated admin can save a named team template or transfer the selected scope to **New quote** without copying a previous client's details. Saved team templates live alongside the rate card, not in public catalogue responses. Changing rates reprices future previews. If a saved template references a removed service, it remains stored but unavailable rather than silently underpricing it.
+
 ## Permissions
 
 - Normal Google sign-in: submit an enquiry, follow its quote/invoice and open its Accept or Pay link. Historical or external records are not automatically assigned by email. Normal users cannot view team data or unlock Admin. No `TEAM_EMAIL` or `TEAM_PASSWORD` needed.

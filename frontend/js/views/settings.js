@@ -9,7 +9,7 @@ export async function publicPricing(view, { sub = '', overview = false } = {}) {
     const serviceRows = data.services.map(s => `<tr><td>${esc(s.name)}</td><td>${esc(s.unit)}</td><td class="n mono">${inr(s.basePrice)}</td></tr>`).join('');
     const cards = data.hourly.map(r => `<div class="stat"><span class="k">${esc(r.label)}</span><span class="v">${inr(r.amount)}</span><span class="d">per hour</span></div>`).join('');
     const tabs = `<nav class="tabs" aria-label="Rate card sections"><a href="#settings" class="${catalog ? '' : 'on'}">Hourly rates</a>
-      <a href="#settings-catalog" class="${catalog ? 'on' : ''}">Service catalog <span class="muted mono">${data.services.length}</span></a></nav>`;
+      <a href="#settings-catalog" class="${catalog ? 'on' : ''}">Service catalog <span class="muted mono">${data.services.length}</span></a><a href="#settings-templates">Dynamic templates</a></nav>`;
     const catalogTable = `<section class="card tablecard"><div class="scroll"><table class="list" aria-label="Service prices">
       <thead><tr><th>Service</th><th>Unit</th><th class="n">Base price per unit</th></tr></thead>
       <tbody>${serviceRows || '<tr><td colspan="3">No services are listed yet.</td></tr>'}</tbody></table></div></section>
@@ -33,7 +33,7 @@ export async function settings(view, { sub, setRateCard, canManage }) {
 
   const shell = (inner) => `
     <div class="head"><div><h1>Rate card</h1><p>The pricing engine reads only these numbers. AI never sets a price, so changing a rate here changes every new quote the same way.</p></div></div>
-    <nav class="tabs" aria-label="Rate card sections"><a href="#settings" class="${tab === 'rates' ? 'on' : ''}">Rates and rules</a><a href="#settings-catalog" class="${tab === 'catalog' ? 'on' : ''}">Service catalog <span class="muted mono" style="font-size:12px;margin-left:4px">${rc.catalog.length}</span></a></nav>
+    <nav class="tabs" aria-label="Rate card sections"><a href="#settings" class="${tab === 'rates' ? 'on' : ''}">Rates and rules</a><a href="#settings-catalog" class="${tab === 'catalog' ? 'on' : ''}">Service catalog <span class="muted mono" style="font-size:12px;margin-left:4px">${rc.catalog.length}</span></a><a href="#settings-templates">Dynamic templates</a></nav>
     ${inner}`;
 
   if (tab === 'rates') {

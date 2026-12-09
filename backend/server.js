@@ -6,6 +6,7 @@ const path = require('path');
 const db = require('./src/db');
 const { extract, learn, forget, aiAvailable, MODEL } = require('./src/extractor');
 const { price } = require('./src/pricing');
+const templates = require('./src/templates');
 const invoice = require('./src/invoice');
 const intake = require('./src/intake');
 const sec = require('./src/security');
@@ -546,6 +547,13 @@ async function handler(req, res) {
     const url = new URL(req.url, 'http://x');
     const p = url.pathname;
     const base = baseUrl();
+    if (p === '/api/public/templates' && req.method === 'GET') {
+      return await json(res, 200, templates.list(await db.readCatalogCard()));
+    }
+    if (p === '/api/public/templates/estimate' && req.method === 'POST') {
+      if (!sec.fromApp(req)) return await json(res, 403, { error: 'Request blocked' });
+      return await json(res, 200, templates.estimate(await readBody(req), await db.readCatalogCard()));
+    }
     if (p === '/api/public/ratecard' && req.method === 'GET') {
       const rc = await db.readCatalogCard();
       // Explicit customer-facing fields only. Never serialize the entire settings object.
@@ -623,9 +631,17 @@ async function handler(req, res) {
         sec.endBrowserSession(req, res);
         return await json(res, 200, { ok: true });
       }
-      const canRead = req.method === 'GET' && (['/api/stats', '/api/quotes', '/api/history', '/api/ratecard'].includes(p) ||
+      const canRead = req.method === 'GET' && (['/api/stats', '/api/quotes', '/api/history', '/api/ratecard', '/api/templates'].includes(p) ||
         /^\/api\/quotes\/\w+(?:\/invoice)?$/.test(p));
       if (!canRead && !sec.sessionOf(req)) return await json(res, 403, { error: 'Unlock the Admin tab to perform this action.' });
+    }
+    if (p === '/api/templates' && req.method === 'GET') return await json(res, 200, templates.list(db.getRateCard(), true));
+    if (p === '/api/admin/templates' && req.method === 'POST') {
+      const body = await readBody(req);
+      const rc = db.getRateCard();
+      const saved = templates.save(body, rc);
+      db.saveRateCard(rc);
+      return await json(res, 201, { id: saved.id, name: saved.name });
     }
     if (await adminRoute(req, res, p)) return;
     if (p === '/api/history' && req.method === 'GET') return await json(res, 200, history());

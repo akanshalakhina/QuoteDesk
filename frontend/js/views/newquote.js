@@ -11,6 +11,13 @@ const SAMPLES = [
 // Draft survives navigation within the session
 const draft = { mode: 'message', client: {}, text: '', picks: {}, complexity: 'medium', urgency: 'normal' };
 
+export function startFromTemplate(scope) {
+  // A new client must be chosen deliberately; never carry an old draft recipient into a template.
+  Object.assign(draft, { mode: 'catalog', client: {}, text: '',
+    picks: Object.fromEntries(scope.items.map(i => [i.id, i.qty])), complexity: scope.complexity, urgency: scope.urgency });
+  location.hash = 'new';
+}
+
 export function newQuote(view, { rateCard }) {
   const rc = rateCard;
   const fmtPct = (v) => `${Math.round(v * 100)}%`;

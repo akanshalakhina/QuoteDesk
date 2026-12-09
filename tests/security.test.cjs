@@ -161,6 +161,56 @@ test('admin approval grants Google users read-only access, and removing approval
   assert.equal((await httpCall('/api/admin/google-members', 'PUT', { members: [], code: totp() }, auth())).status, 200);
   assert.equal((await httpCall('/api/history', 'GET', undefined, memberHeaders)).status, 401);
 });
+test('dynamic templates cover the saved service catalogue and reprice without creating an enquiry', async () => {
+  const rc = db.getRateCard();
+  const list = await httpCall('/api/public/templates');
+  assert.equal(list.status, 200);
+  assert.equal(list.value.templates.filter(t => t.group === 'Service templates').length, rc.catalog.length);
+  assert.deepEqual(list.value.services.map(s => s.id), rc.catalog.map(c => c.id));
+  const template = list.value.templates.find(t => t.id === 'bundle_simple_website');
+  assert.deepEqual(template.items.map(i => i.id), ['web_pages', 'auth', 'deployment']);
+  const before = db.load().quotes.length;
+  const preview = body => httpCall('/api/public/templates/estimate', 'POST', body, appHeaders);
+  const first = await preview(template);
+  assert.equal(first.status, 200);
+  assert.equal(first.value.total, require('../backend/src/pricing').price(template, rc).total);
+  const increased = { ...template, complexity: 'high', urgency: 'rush', items: template.items.map(i => ({ ...i, qty: i.qty + 1 })) };
+  const second = await preview(increased);
+  assert.ok(second.value.total > first.value.total);
+  assert.equal(second.value.total, require('../backend/src/pricing').price(increased, rc).total);
+  assert.equal((await preview({ ...template, items: [{ id: 'missing-fixture', qty: 1 }] })).status, 400);
+  assert.equal((await preview({ ...template, items: [{ id: 'web_pages', qty: -1 }] })).status, 400);
+  assert.equal(db.load().quotes.length, before);
+});
+test('a named template persists with scope only, stays team-only, and follows changed rate-card prices', async () => {
+  const before = db.getRateCard();
+  const data = { name: 'Fixture maintenance plan', items: [{ id: 'maintenance', qty: 3 }], complexity: 'low', urgency: 'normal' };
+  try {
+    for (const headers of [appHeaders, primaryAuth()]) {
+      assert.notEqual((await httpCall('/api/admin/templates', 'POST', data, headers)).status, 201);
+    }
+    const saved = await httpCall('/api/admin/templates', 'POST', data, auth());
+    assert.equal(saved.status, 201);
+    const id = saved.value.id;
+    assert.equal((await httpCall('/api/admin/templates', 'POST', data, auth())).status, 400);
+    const internal = await httpCall('/api/templates', 'GET', undefined, primaryAuth());
+    assert.ok(internal.value.templates.some(t => t.id === id && t.name === data.name));
+    assert.ok(!(await httpCall('/api/public/templates')).value.templates.some(t => t.id === id));
+    const fromDisk = JSON.parse(fs.readFileSync(path.join(scratch, 'ratecard.json'), 'utf8'));
+    assert.deepEqual(fromDisk.templates.find(t => t.id === id).items, data.items);
+    assert.ok(!Object.hasOwn(fromDisk.templates.find(t => t.id === id), 'total'));
+    const preview = () => httpCall('/api/public/templates/estimate', 'POST', data, appHeaders);
+    const oldPrice = (await preview()).value.total;
+    fromDisk.rates.dev += 100;
+    db.saveRateCard(fromDisk);
+    assert.ok((await preview()).value.total > oldPrice);
+    fromDisk.catalog = fromDisk.catalog.filter(c => c.id !== 'maintenance');
+    db.saveRateCard(fromDisk);
+    const refreshed = await httpCall('/api/templates', 'GET', undefined, primaryAuth());
+    assert.equal(refreshed.value.templates.find(t => t.id === id).unavailable, true);
+    assert.equal((await preview()).status, 400);
+  } finally { db.saveRateCard(before); }
+});
 test('password rotation invalidates other sessions and outstanding login tickets', async () => {
   const other = crypto.randomBytes(32).toString('hex');
   db.load().sessions.push({ accountSid: db.load().sessions[0].accountSid, hash: crypto.createHash('sha256').update(other).digest('hex'), until: Date.now() + 60000 });
@@ -707,6 +757,7 @@ test('guest verification card is exclusive to Admin; switching tabs removes it a
         assert.doesNotMatch(view.children[0].innerHTML, />Private</);
       }
       if (tab === 'settings-catalog') {
+        assert.match(view.children[0].innerHTML, /href="#settings-templates">Dynamic templates/);
         assert.match(view.children[0].innerHTML, /Fixture design/);
         assert.match(view.children[0].innerHTML, /₹3,456/);
       }
@@ -758,4 +809,41 @@ test('verified team Overview retains saved invoice and payment totals while gues
   assert.equal(stats.value.value.paid, list.value.reduce((sum, row) => sum + (row.paidAmount || 0), 0));
   assert.equal(stats.value.value.pending, list.value.reduce((sum, row) => sum + (row.invoiceNumber ? row.balance : 0), 0));
   assert.equal((await httpCall('/api/stats')).status, 401);
+});
+
+test('rate-card template picker renders catalogue rows and updates the visible estimate after a quantity change', async () => {
+  const { templateView } = await import('../frontend/js/views/templates.js');
+  const previous = global.fetch;
+  const input = (defaultValue = '') => ({ value: defaultValue, defaultValue });
+  const controls = new Map(['[data-template]', '[data-complexity]', '[data-urgency]', '[data-estimate]', '[data-error]'].map(k => [k, input()]));
+  const rows = db.getRateCard().catalog.map(c => {
+    const checkbox = input(), qty = input(String(c.defaultQty));
+    return { dataset: { service: c.id }, classList: { toggle() {} }, querySelector(selector) { return selector.includes('checkbox') ? checkbox : qty; } };
+  });
+  const host = { innerHTML: '', querySelector: selector => controls.get(selector), querySelectorAll: selector => selector === '[data-service]' ? rows : [] };
+  const prices = [];
+  global.fetch = async (url, options) => {
+    if (!['/api/public/templates', '/api/public/templates/estimate'].includes(url)) throw new Error('Unexpected route');
+    const response = await httpCall(url, options.method || 'GET', options.body ? JSON.parse(options.body) : undefined, appHeaders);
+    if (url.endsWith('/estimate')) prices.push(response.value.total);
+    return Response.json(response.value, { status: response.status });
+  };
+  async function waitForEstimate(count) {
+    for (let n = 0; n < 60 && prices.length < count; n++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(prices.length, count);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  try {
+    await templateView(host);
+    assert.match(host.innerHTML, /Simple website/);
+    assert.match(host.innerHTML, /Mobile app/);
+    assert.doesNotMatch(host.innerHTML, /Save team template/);
+    await waitForEstimate(1);
+    const pages = rows.find(r => r.dataset.service === 'web_pages').querySelector('input[type=number]');
+    pages.value = 8;
+    pages.oninput();
+    await waitForEstimate(2);
+    assert.ok(prices[1] > prices[0]);
+    assert.ok(controls.get('[data-estimate]').innerHTML.includes('₹' + prices[1].toLocaleString('en-IN')));
+  } finally { global.fetch = previous; }
 });

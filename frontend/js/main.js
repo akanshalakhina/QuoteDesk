@@ -5,6 +5,7 @@ import { review } from './views/review.js';
 import { quotes } from './views/quotes.js';
 import { detail } from './views/detail.js';
 import { settings, publicPricing } from './views/settings.js';
+import { templateView } from './views/templates.js';
 import { history } from './views/history.js';
 import { admin } from './views/admin.js';
 import { login, adminIdentity, adminLogin, personalPortal } from './views/login.js';
@@ -105,6 +106,13 @@ async function route(soft = false) {
     } else {
       await adminIdentity(mount, team?.workspace);
     }
+    return;
+  }
+  if (name === 'settings' && sub === 'templates') {
+    const mount = document.createElement('div');
+    view.replaceChildren(mount);
+    document.title = 'Dynamic templates · Quote Desk';
+    await templateView(mount, { internal: team?.workspace === 'team', canManage: team?.admin === true });
     return;
   }
   if ((name === 'settings' && ['guest', 'personal'].includes(team?.workspace)) || (name === 'overview' && team?.workspace === 'guest')) {
