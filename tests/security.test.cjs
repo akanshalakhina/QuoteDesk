@@ -948,3 +948,112 @@ test('Admin tab never opens without a successful password response or asks for a
     assert.deepEqual(paths, ['/api/auth/direct/login', '/api/auth/direct/login']);
   } finally { global.fetch = previous; }
 });
+
+// Capture only synthetic deliveries in process. No live email provider or inbox is used.
+test('optional admin email OTP: guarded delivery, same-browser verification, atomic one-time use and fail-closed errors', async () => {
+  const savedFetch = global.fetch, realNow = Date.now;
+  const envKeys = ['ADMIN_EMAIL_OTP_ENABLED', 'RESEND_API_KEY', 'EMAIL_FROM'];
+  const savedEnv = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+  let clock = realNow() + 16 * 60000;
+  const mail = [];
+  let providerOK = true;
+  const credentials = { email: db.load().admin.email, password: rotatedPassword };
+  const key = random();
+  const codeFrom = msg => msg.text.match(/code is (\d{6})\./)[1];
+  const startDirect = body => httpCall('/api/auth/direct/login', 'POST', body || credentials, appHeaders);
+  const deviceFrom = res => res.headers.getSetCookie().find(c => c.startsWith('qd_admin_device=')).split(';')[0];
+  const verifyDirect = (ticket, code, device) => httpCall('/api/auth/direct/email-otp', 'POST', { ticket, code }, { ...appHeaders, cookie: device || '' });
+  try {
+    Date.now = () => clock;
+    global.fetch = async (url, opts) => {
+      assert.equal(String(url), 'https://api.resend.com/emails');
+      assert.equal(opts.headers.Authorization, 'Bearer ' + key);
+      mail.push(JSON.parse(opts.body));
+      return Response.json(providerOK ? { id: 'mock-delivery' } : { message: 'mock error' }, { status: providerOK ? 200 : 403 });
+    };
+    // Password-only sessions created before enabling the feature cannot silently count as 2FA sessions.
+    delete process.env.ADMIN_EMAIL_OTP_ENABLED;
+    const old = await startDirect();
+    assert.equal(old.status, 200);
+    const oldCookies = old.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
+    process.env.ADMIN_EMAIL_OTP_ENABLED = 'true';
+    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: oldCookies })).status, 401);
+    delete process.env.RESEND_API_KEY;
+    assert.equal((await startDirect()).status, 502);
+    process.env.RESEND_API_KEY = key;
+    process.env.EMAIL_FROM = 'desk@sender.invalid';
+    assert.equal((await startDirect({ ...credentials, password: 'incorrect' })).status, 401);
+    assert.equal(mail.length, 0);
+    const first = await startDirect({ ...credentials, to: 'client@unrelated.invalid' });
+    assert.equal(first.status, 200);
+    assert.equal(first.value.step, 'email-otp');
+    assert.ok(!Object.hasOwn(first.value, 'code') && !Object.hasOwn(first.value, 'ok'));
+    assert.ok(!first.headers.getSetCookie().some(c => c.startsWith('qd_session=')));
+    assert.equal(mail.length, 1);
+    assert.deepEqual(mail[0].to, [credentials.email]);
+    assert.equal(mail[0].from, process.env.EMAIL_FROM);
+    const firstDevice = deviceFrom(first), firstCode = codeFrom(mail[0]);
+    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: firstDevice })).status, 401);
+    assert.equal((await startDirect()).status, 429);
+    assert.equal(mail.length, 1);
+    assert.equal((await verifyDirect(first.value.ticket, firstCode)).status, 401);
+    clock += 61000;
+    const second = await startDirect();
+    assert.equal(second.status, 200);
+    assert.equal((await verifyDirect(first.value.ticket, firstCode, firstDevice)).status, 401);
+    const device = deviceFrom(second), code = codeFrom(mail.at(-1));
+    const attempts = await Promise.all([verifyDirect(second.value.ticket, code, device), verifyDirect(second.value.ticket, code, device)]);
+    assert.deepEqual(attempts.map(r => r.status).sort(), [200, 401]);
+    const success = attempts.find(r => r.status === 200);
+    const signed = { cookie: success.headers.getSetCookie().map(c => c.split(';')[0]).join('; ') };
+    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, signed)).status, 200);
+    clock += 61000;
+    const third = await startDirect();
+    const thirdCode = codeFrom(mail.at(-1)), thirdDevice = deviceFrom(third);
+    const wrong = thirdCode === '000000' ? '111111' : '000000';
+    for (let i = 0; i < 5; i++) assert.equal((await verifyDirect(third.value.ticket, wrong, thirdDevice)).status, 401);
+    assert.equal((await verifyDirect(third.value.ticket, thirdCode, thirdDevice)).status, 401);
+    clock += 61000;
+    const fourth = await startDirect();
+    assert.equal(fourth.status, 200);
+    clock += 301000;
+    assert.equal((await verifyDirect(fourth.value.ticket, codeFrom(mail.at(-1)), deviceFrom(fourth))).status, 401);
+    providerOK = false;
+    const failed = await startDirect();
+    assert.equal(failed.status, 502);
+    assert.equal(failed.headers.get('set-cookie'), null);
+    assert.ok(!Object.hasOwn(failed.value, 'ticket'));
+  } finally {
+    global.fetch = savedFetch; Date.now = realNow;
+    for (const k of envKeys) { if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k]; }
+  }
+});
+
+test('team-bound admin OTP cannot be redeemed by a different team session', async () => {
+  const teamA = await teamSignIn();
+  const teamB = await teamSignIn();
+  const previous = global.fetch;
+  const realNow = Date.now;
+  const names = ['ADMIN_EMAIL_OTP_ENABLED', 'RESEND_API_KEY', 'EMAIL_FROM'];
+  const original = Object.fromEntries(names.map(k => [k, process.env[k]]));
+  let otp;
+  try {
+    Date.now = () => realNow() + 45 * 60000;
+    Object.assign(process.env, { ADMIN_EMAIL_OTP_ENABLED: 'true', RESEND_API_KEY: random(), EMAIL_FROM: 'testing@desk.invalid' });
+    global.fetch = async (url, opts) => {
+      assert.equal(String(url), 'https://api.resend.com/emails');
+      otp = JSON.parse(opts.body).text.match(/code is (\d{6})\./)[1];
+      return Response.json({ id: 'mock-team-mail' });
+    };
+    const headers = { ...appHeaders, cookie: teamA };
+    const challenge = await httpCall('/api/auth/login', 'POST', { email: db.load().admin.email, password: rotatedPassword }, headers);
+    assert.equal(challenge.value.step, 'email-otp');
+    assert.equal(challenge.headers.get('set-cookie'), null);
+    const proof = { ticket: challenge.value.ticket, code: otp };
+    assert.equal((await httpCall('/api/auth/email-otp', 'POST', proof, { ...appHeaders, cookie: teamB })).status, 401);
+    assert.equal((await httpCall('/api/auth/email-otp', 'POST', proof, headers)).status, 200);
+  } finally {
+    global.fetch = previous; Date.now = realNow;
+    for (const k of names) { if (original[k] === undefined) delete process.env[k]; else process.env[k] = original[k]; }
+  }
+});

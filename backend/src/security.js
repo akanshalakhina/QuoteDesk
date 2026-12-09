@@ -215,7 +215,47 @@ async function directBudget(req) {
   if (!await db.allowDirectAdmin(sha(clientIp(req)))) throw bad('Too many sign-in attempts. Try again in 15 minutes.', 429);
 }
 
-// Authenticate and issue the bound session in a single password-verified request.
+// Explicit opt-in; any non-empty non-false value enforces the challenge rather than
+// silently falling back to password-only. Never write login codes to the dev outbox.
+const emailOtpEnabled = () => !['', '0', 'false', 'off', 'no'].includes((process.env.ADMIN_EMAIL_OTP_ENABLED || '').trim().toLowerCase());
+const otpContext = (a, req) => sha(JSON.stringify([binding(req), a.email, a.passHash, a.authEpoch || '']));
+const otpProof = (ticket, code) => crypto.createHmac('sha256', ticket).update(`quotedesk:admin-email-otp:${code}`).digest('hex');
+async function challengeAdmin(a, req, res) {
+  const apiKey = (process.env.RESEND_API_KEY || '').trim().replace(/^['"]|['"]$/g, '').replace(/^Bearer\s+/i, '');
+  const from = (process.env.EMAIL_FROM || '').trim();
+  if (!apiKey || !from) throw bad('Admin email verification is unavailable. Contact the owner.', 502);
+  const ticket = crypto.randomBytes(32).toString('hex');
+  const id = sha(ticket);
+  const code = crypto.randomInt(1000000).toString().padStart(6, '0');
+  if (!await db.reserveOtp(id, otpContext(a, req), otpProof(ticket, code))) {
+    throw bad('A code was requested recently. Use the latest email or try again later.', 429);
+  }
+  try {
+    const sent = await fetch('https://api.resend.com/emails', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(12000),
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'Idempotency-Key': `admin-otp-${id}` },
+      body: JSON.stringify({ from, to: [a.email], subject: 'QuoteDesk admin sign-in code',
+        text: `Your QuoteDesk admin sign-in code is ${code}. It expires in 5 minutes. Do not share it. If you did not request this code, contact the owner.` }),
+    });
+    if (!sent.ok || !(await sent.json()).id) throw new Error('Delivery not accepted');
+  } catch {
+    await db.cancelOtp(id);
+    throw bad('Could not send the admin sign-in code. Check the sender configuration and try again later.', 502);
+  }
+  if (!req.team) setCookie(req, res, deviceToken(req), 300, 'qd_admin_device');
+  return { step: 'email-otp', ticket, expiresInSeconds: 300 };
+}
+async function verifyEmailOtp(body, req, res) {
+  const a = db.load().admin;
+  if (!emailOtpEnabled() || !a || !binding(req) || typeof body.ticket !== 'string' || !/^[a-f0-9]{64}$/.test(body.ticket)) throw bad('Code invalid or expired. Sign in again.', 401);
+  const code = typeof body.code === 'string' && /^\d{6}$/.test(body.code) ? body.code : 'invalid';
+  if (!await db.consumeOtp(sha(body.ticket), otpContext(a, req), otpProof(body.ticket, code))) {
+    throw bad('Code invalid or expired. Use the latest code or sign in again.', 401);
+  }
+  return issueAdminSession(a, req, res, true);
+}
+
+// Always verify the password first, regardless of whether email verification is enabled.
 async function loginPassword(body, req, res) {
   const s = db.load();
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
@@ -235,6 +275,11 @@ async function loginPassword(body, req, res) {
     audit('admin_created', 'Administrator account initialized', req);
   }
   if (!req.team) req.newAdminDevice = crypto.randomBytes(32).toString('hex');
+  if (emailOtpEnabled()) return await challengeAdmin(a, req, res);
+  return issueAdminSession(a, req, res, false);
+}
+function issueAdminSession(a, req, res, emailOtp) {
+  const s = db.load();
   s.loginFails = null;
   // Old, uncompleted enrollment/recovery challenges cannot be resumed.
   s.loginTicket = null;
@@ -242,7 +287,7 @@ async function loginPassword(body, req, res) {
   s.rotation = null;
   const token = crypto.randomBytes(32).toString('hex');
   s.sessions = [...(s.sessions || []).filter(x => x.until > Date.now() && x.hash !== sha(cookieOf(req) || '')),
-    { ...binding(req), hash: sha(token), until: Date.now() + SESSION_HOURS * 3600000, at: new Date().toISOString(), ip: clientIp(req) }].slice(-20);
+    { ...binding(req), emailOtp, hash: sha(token), until: Date.now() + SESSION_HOURS * 3600000, at: new Date().toISOString(), ip: clientIp(req) }].slice(-20);
   audit('login', 'Administrator signed in', req);
   db.save();
   setCookie(req, res, token, SESSION_HOURS * 3600);
@@ -262,7 +307,7 @@ function sessionOf(req) {
   if (!token) return null;
   const s = db.load();
   const h = sha(token);
-  const hit = (s.sessions || []).find((x) => matchesBinding(x, req) && x.hash === h && x.until > Date.now());
+  const hit = (s.sessions || []).find((x) => matchesBinding(x, req) && x.hash === h && x.until > Date.now() && (!emailOtpEnabled() || x.emailOtp === true));
   return hit && s.admin ? s.admin.email : null;
 }
 
@@ -284,6 +329,7 @@ function endBrowserSession(req, res) {
 function logout(req, res, all = false) {
   const s = db.load();
   const h = sha(cookieOf(req) || '');
+  if (all && s.admin) s.admin.authEpoch = crypto.randomBytes(16).toString('hex');
   s.sessions = all ? [] : (s.sessions || []).filter((x) => x.hash !== h);
   audit('logout', all ? 'Signed out on every device' : 'Signed out', req);
   db.save();
@@ -326,6 +372,7 @@ function changeEmail(body, req) {
   if (next.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(next)) throw bad('Enter a valid admin email');
   if (next === req.team?.email) throw bad('Choose a different email from your normal account');
   a.email = next;
+  a.authEpoch = crypto.randomBytes(16).toString('hex');
   const current = sha(cookieOf(req) || '');
   s.sessions = s.sessions.filter(session => session.hash === current);
   s.loginTicket = null;
@@ -339,5 +386,5 @@ const fromApp = (req) => req.method === 'GET' || req.headers['x-requested-with']
 
 module.exports = {
   sanitize, cleanLine, cleanText, csvCell, bad,
-  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, directBudget, teamOf, teamLogout, changeEmail, configured, loginPassword, sessionOf, endBrowserSession, logout, requirePassword, changePassword, audit, fromApp, clientIp,
+  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, directBudget, teamOf, teamLogout, changeEmail, configured, emailOtpEnabled, loginPassword, verifyEmailOtp, sessionOf, endBrowserSession, logout, requirePassword, changePassword, audit, fromApp, clientIp,
 };

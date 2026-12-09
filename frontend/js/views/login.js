@@ -126,7 +126,34 @@ function adminCard(root, content) {
 
 // The server issues a session only after checking the administrator email and password.
 export function adminLogin(root, onDone, { direct = false } = {}) {
-  const path = direct ? '/api/auth/direct/login' : '/api/auth/login';
+  const base = direct ? '/api/auth/direct' : '/api/auth';
+  const path = `${base}/login`;
+  function emailStep(ticket) {
+    adminCard(root, `<h2>Check your admin inbox</h2><p class="muted">Enter the six-digit code sent to the registered admin email. It expires in five minutes.</p>
+      <form class="fields" data-email-otp>
+        <label class="f"><span class="lbl">Email code</span><input class="in mono" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+        <div class="admin-form-actions"><button class="primary" type="submit">Verify and sign in</button>
+          <button class="ghostbtn" type="button" data-restart>Back to sign-in</button></div>
+        <p class="help">No email? Check spam. After one minute, sign in again to request a new code. Only the latest code works.</p>
+      </form>`);
+    const form = $('[data-email-otp]', root);
+    const submit = form.querySelector('button[type=submit]');
+    const restart = $('[data-restart]', root);
+    restart.onclick = () => adminLogin(root, onDone, { direct });
+    form.code.focus();
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true; restart.disabled = true; error(root, '');
+      try {
+        const result = await api(`${base}/email-otp`, { method: 'POST', body: { ticket, code: form.code.value.trim() } });
+        if (result.ok !== true) throw new Error('Sign-in could not be verified.');
+        form.code.value = ''; root.innerHTML = ''; onDone();
+      } catch (ex) {
+        error(root, ex.message); submit.disabled = false; restart.disabled = false; form.code.select();
+      }
+    };
+  }
   adminCard(root, `<h2>Administrator sign-in</h2><p class="muted">Sign in to manage payments and settings.</p>
     <form data-f1 class="fields">
       <label class="f"><span class="lbl">Admin email</span><input class="in" name="email" type="email" autocomplete="username" required></label>
@@ -144,6 +171,11 @@ export function adminLogin(root, onDone, { direct = false } = {}) {
     submit.disabled = true;
     try {
       const result = await api(path, { method: 'POST', body: { email: f.email.value, password: f.password.value } });
+      if (result.step === 'email-otp' && result.ticket) {
+        f.password.value = '';
+        if (root.isConnected !== false) emailStep(result.ticket);
+        return;
+      }
       if (result.ok !== true) throw new Error('Sign-in was not completed. Refresh and try again.');
       f.password.value = ''; root.innerHTML = ''; onDone();
     } catch (ex) { error(root, ex.message); submit.disabled = false; }

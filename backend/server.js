@@ -466,7 +466,7 @@ function adminView() {
     company: invoice.company(),
     payment: pay.settings(),
     google: sec.googleMembers(),
-    security: { email: a.email, passwordChangedAt: a.passChangedAt || a.createdAt || null, activeSessions: (s.sessions || []).filter((x) => x.until > Date.now()).length },
+    security: { email: a.email, emailOtp: sec.emailOtpEnabled(), passwordChangedAt: a.passChangedAt || a.createdAt || null, activeSessions: (s.sessions || []).filter((x) => x.until > Date.now()).length },
     integrations: {
       email: invoice.emailMode === 'resend' ? `Resend, sending from ${process.env.EMAIL_FROM ? 'your domain' : 'onboarding@resend.dev (test mode, only to the Resend account owner)'}` : 'Not connected (RESEND_API_KEY missing)',
       inbound: process.env.RESEND_WEBHOOK_SECRET ? 'On' : 'Off (RESEND_WEBHOOK_SECRET missing)',
@@ -636,6 +636,10 @@ async function handler(req, res) {
         accounts.clear(res, base);
         return await json(res, 200, { ok: true });
       }
+      if (p === '/api/auth/direct/email-otp' && req.method === 'POST') {
+        if (req.team) return await json(res, 400, { error: 'Use team administrator sign-in' });
+        return await json(res, 200, await sec.verifyEmailOtp(await readBody(req), req, res));
+      }
       if (req.method === 'POST' && p === '/api/auth/direct/login') {
         if (req.team) return await json(res, 400, { error: 'Use the team administrator sign-in form' });
         await sec.directBudget(req);
@@ -645,6 +649,7 @@ async function handler(req, res) {
       }
       if (!req.team && !administrator) return await json(res, req.account ? 403 : 401, { error: 'Internal sign-in required' });
       if (p === '/api/auth/me') return await json(res, 200, { email: sec.sessionOf(req), configured: sec.configured() });
+      if (req.team && p === '/api/auth/email-otp' && req.method === 'POST') return await json(res, 200, await sec.verifyEmailOtp(await readBody(req), req, res));
       if (req.team && p === '/api/auth/login' && req.method === 'POST') return await json(res, 200, await sec.loginPassword(await readBody(req), req, res));
       if (p === '/api/auth/logout' && req.method === 'POST') {
         sec.endBrowserSession(req, res);

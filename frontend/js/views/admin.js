@@ -38,7 +38,7 @@ export async function admin(view, { sub }) {
         <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save business details</button></div></form>`;
     } else if (tab === 'security') {
       const s = a.security;
-      inner = `<section class="card"><div class="setsec"><div><h3>Sign in</h3><p>Administrator email and password.</p></div><div>
+      inner = `<section class="card"><div class="setsec"><div><h3>Sign in</h3><p>${s.emailOtp ? 'Admin email and password, followed by an email code.' : 'Administrator email and password.'}</p></div><div>
           <dl class="kv"><dt>Admin email</dt><dd>${esc(s.email || '')}</dd>
           <dt>Password changed</dt><dd>${s.passwordChangedAt ? esc(fmtDateTime(s.passwordChangedAt)) : '—'}</dd><dt>Signed-in devices</dt><dd>${s.activeSessions}</dd></dl>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px"><button class="btn" data-email>Change admin email</button><button class="btn" data-pw>Change password</button><button class="btn" data-all>${I.logout}Sign out everywhere</button></div></div></div>

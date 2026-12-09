@@ -183,4 +183,46 @@ async function allowDirectAdmin(source) {
   return count('all') <= 100 && count(source) <= 10;
 }
 
-module.exports = { allowDirectAdmin, putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };
+// One administrator per namespace. Reserve before sending; count guesses and consume
+// a correct challenge atomically, even across different serverless instances.
+const otpKeys = ['challenge', 'cooldown', 'sends'].map(k => `${PREFIX}:{admin-email-otp}:${k}`);
+const otpLife = 300, otpPause = 60, otpWindow = 900, otpMaxSends = 5, otpMaxGuesses = 5;
+const localOtp = { row: null, pauseUntil: 0, windowUntil: 0, sends: 0 };
+async function reserveOtp(id, context, proof) {
+  if (useRedis) {
+    const script = `
+      if redis.call('EXISTS',KEYS[2]) == 1 then return 0 end
+      if tonumber(redis.call('GET',KEYS[3]) or '0') >= tonumber(ARGV[7]) then return 0 end
+      local n = redis.call('INCR',KEYS[3]); if n == 1 then redis.call('EXPIRE',KEYS[3],ARGV[6]) end
+      redis.call('SET',KEYS[2],'1','EX',ARGV[5]); redis.call('HSET',KEYS[1],'id',ARGV[1],'ctx',ARGV[2],'proof',ARGV[3],'left',ARGV[8]); redis.call('EXPIRE',KEYS[1],ARGV[4]); return 1`;
+    return Number(await redis(['EVAL', script, 3, ...otpKeys, id, context, proof, otpLife, otpPause, otpWindow, otpMaxSends, otpMaxGuesses])) === 1;
+  }
+  const now = Date.now();
+  if (now >= localOtp.windowUntil) { localOtp.sends = 0; localOtp.windowUntil = now + otpWindow * 1000; }
+  if (now < localOtp.pauseUntil || localOtp.sends >= otpMaxSends) return false;
+  localOtp.sends++;
+  localOtp.pauseUntil = now + otpPause * 1000;
+  localOtp.row = { id, context, proof, until: now + otpLife * 1000, left: otpMaxGuesses };
+  return true;
+}
+async function cancelOtp(id) {
+  if (useRedis) {
+    await redis(['EVAL', "if redis.call('HGET',KEYS[1],'id') == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0", 1, otpKeys[0], id]);
+  } else if (localOtp.row?.id === id) { localOtp.row = null; }
+}
+async function consumeOtp(id, context, proof) {
+  if (useRedis) {
+    const script = `
+      if redis.call('HGET',KEYS[1],'id') ~= ARGV[1] or redis.call('HGET',KEYS[1],'ctx') ~= ARGV[2] then return 0 end
+      if redis.call('HGET',KEYS[1],'proof') == ARGV[3] then redis.call('DEL',KEYS[1]); return 1 end
+      if redis.call('HINCRBY',KEYS[1],'left',-1) <= 0 then redis.call('DEL',KEYS[1]) end; return 0`;
+    return Number(await redis(['EVAL', script, 1, otpKeys[0], id, context, proof])) === 1;
+  }
+  const row = localOtp.row;
+  if (!row || row.id !== id || row.context !== context || row.until <= Date.now()) return false;
+  if (row.proof === proof) { localOtp.row = null; return true; }
+  if (--row.left <= 0) localOtp.row = null;
+  return false;
+}
+
+module.exports = { reserveOtp, cancelOtp, consumeOtp, allowDirectAdmin, putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };
