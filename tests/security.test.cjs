@@ -668,3 +668,51 @@ test('guest landing restores the Overview shell without fetching any private wor
     global.fetch = priorFetch;
   }
 });
+
+test('guest verification card is exclusive to Admin; switching tabs removes it and does not request private data', async () => {
+  const prev = { fetch: global.fetch, document: global.document, location: global.location, window: global.window, setInterval: global.setInterval };
+  const handlers = new Map(), calls = [], selectors = new Map();
+  function node() {
+    return { innerHTML: '', textContent: '', hidden: false, children: [], dataset: {},
+      classList: { toggle() {}, contains() { return false; } }, addEventListener() {}, focus() {},
+      replaceChildren(...items) { this.innerHTML = ''; this.children = items; },
+      querySelector(selector) { this.controls ||= new Map(); if (!this.controls.has(selector)) this.controls.set(selector, node()); return this.controls.get(selector); },
+    };
+  }
+  global.document = {
+    createElement: node, addEventListener() {}, querySelectorAll() { return []; },
+    querySelector(selector) { if (!selectors.has(selector)) selectors.set(selector, node()); return selectors.get(selector); },
+  };
+  global.location = new URL('http://localhost/?view=dashboard#overview');
+  global.window = { scrollY: 0, scrollTo() {}, addEventListener(name, fn) { handlers.set(name, fn); } };
+  global.setInterval = () => 0;
+  global.fetch = async url => {
+    calls.push(url);
+    if (url === '/api/team/me') return Response.json({ email: null, workspace: null, admin: false });
+    if (url === '/api/team/google/start') return Response.json({ configured: false });
+    throw new Error('Unexpected private API request');
+  };
+  try {
+    await import('../frontend/js/main.js');
+    await new Promise(resolve => setImmediate(resolve));
+    const view = global.document.querySelector('#view');
+    for (const tab of ['overview', 'review', 'quotes', 'history', 'settings', 'new']) {
+      global.location.hash = tab;
+      handlers.get('hashchange')();
+      assert.doesNotMatch(view.innerHTML, /admin-access|Verify account|Request a quotation|data-f1|data-google/);
+    }
+    assert.deepEqual(calls, ['/api/team/me']);
+    global.location.hash = 'admin';
+    handlers.get('hashchange')();
+    await new Promise(resolve => setImmediate(resolve));
+    const card = view.children[0];
+    assert.match(card.innerHTML, /admin-access/);
+    assert.match(card.querySelector('[data-instruction]').textContent, /set up/);
+    assert.doesNotMatch(card.innerHTML, /Request a quotation/);
+    global.location.hash = 'history';
+    handlers.get('hashchange')();
+    assert.match(view.innerHTML, /<h1>History/);
+    assert.doesNotMatch(view.innerHTML, /admin-access|Verify account|data-f1/);
+    assert.deepEqual(calls, ['/api/team/me', '/api/team/google/start']);
+  } finally { Object.assign(global, prev); }
+});

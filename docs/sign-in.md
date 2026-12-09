@@ -9,6 +9,10 @@ The default **Sign in** link opens Overview in the normal dashboard shell, with 
 3. The initial allowed Google address defaults to `ADMIN_EMAIL`. If the owner uses a different Gmail/Workspace address, set **`GOOGLE_OWNER_EMAIL`** to that address. Additional approved accounts are managed by the administrator in **Admin → Security → Google workspace access** (TOTP required). Email-based enrollment accepts Gmail or verified Google Workspace accounts; a third-party email attached to a Google account without Workspace proof is not trusted. Subsequent sign-ins are pinned to the verified Google account's immutable subject. Never share the administrator password with team members.
 4. Test the real button, popup, approved staff account, new customer account, cross-account record isolation, logout and Admin unlock on the registered staging origin before deploying to production. Never accept a client-supplied email instead of the signed Google ID token. Rotating to a different client ID invalidates existing workspace sessions. If sign-in configuration is missing, access stays closed.
 
+## Where the administrator signs in
+
+Open **Admin** in the sidebar. Guests verify their team identity in that tab and return to `#admin`; approved team sessions go straight to the compact admin email/password form, then the authenticator step. No other tab presents the admin sign-in panel. The public enquiry form remains available from the sidebar. Private API permissions have not changed.
+
 ## Permissions
 
 - Normal Google sign-in: submit an enquiry, follow its quote/invoice and open its Accept or Pay link. Historical or external records are not automatically assigned by email. Normal users cannot view team data or unlock Admin. No `TEAM_EMAIL` or `TEAM_PASSWORD` needed.

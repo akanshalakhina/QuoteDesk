@@ -406,3 +406,12 @@ dialog[open]{animation:dlg .2s var(--ease)}
 .tag.warnt{background:var(--warn-soft);color:var(--warn)}
 .tag.payment{background:var(--pos-soft);color:var(--pos)}
 .tag.invoice{background:var(--accent-soft);color:var(--accent-text)}
+
+/* Credential and identity controls are confined to the Admin tab. */
+.admin-access{width:100%;max-width:28rem;padding:clamp(20px,4vw,28px)}
+.admin-access h2{margin:0 0 8px;font-size:20px;line-height:1.35}
+.admin-access .muted{margin:0 0 20px;line-height:1.55}
+.admin-step{margin:0 0 6px;color:var(--mute);font-size:12px;font-weight:600}
+.admin-access .fields{display:grid;gap:16px}
+.admin-form-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.admin-access .ferr{margin:12px 0 0}

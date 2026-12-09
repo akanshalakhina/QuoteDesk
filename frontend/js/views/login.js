@@ -88,39 +88,67 @@ export async function login(root, onDone) {
     if (me.email && ['team', 'personal'].includes(me.workspace)) { root.replaceChildren(); onDone(me); return; }
     if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); return; }
     if (!privateEntry) return;
-    const config = await api('/api/team/google/start', { method: 'POST', keepSession: true });
-    if (!config.configured) {
-      guestEntry(root, 'Private account access is unavailable. You can still open the dashboard.');
-      return;
-    }
-    const sdk = await googleButtonSdk();
-    sdk.initialize({ client_id: config.clientId, nonce: config.nonce, ux_mode: 'popup', auto_select: false,
-      callback: async result => {
-        try {
-          await api('/api/team/google/verify', { method: 'POST', keepSession: true, body: { credential: result.credential } });
-          // Drop the identity-provider SDK before rendering private workspace data.
-          location.replace('/');
-        } catch (ex) { error(root, ex.message); }
-      },
-    });
-    sdk.renderButton($('[data-google]', root), { type: 'standard', theme: 'outline', size: 'large', text: 'continue_with' });
+    const configured = await showGoogleButton(root, '/');
+    if (!configured) guestEntry(root, 'Private account access is unavailable. You can still open the dashboard.');
   } catch (ex) {
     if (privateEntry) error(root, ex.message);
     else if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); }
   }
 }
 
+// The same verified Google flow can return to a specific application tab. The
+// destinations are fixed by the app, never taken from a URL parameter.
+async function showGoogleButton(root, destination) {
+  const config = await api('/api/team/google/start', { method: 'POST', keepSession: true });
+  if (!config.configured) return false;
+  const sdk = await googleButtonSdk();
+  if (root.isConnected === false) return true;
+  sdk.initialize({ client_id: config.clientId, nonce: config.nonce, ux_mode: 'popup', auto_select: false,
+    callback: async result => {
+      try {
+        await api('/api/team/google/verify', { method: 'POST', keepSession: true, body: { credential: result.credential } });
+        if (root.isConnected === false) location.reload();
+        else location.replace(destination);
+      } catch (ex) { error(root, ex.message); }
+    },
+  });
+  const target = $('[data-google]', root);
+  if (target) sdk.renderButton(target, { type: 'standard', theme: 'outline', size: 'large', text: 'continue_with' });
+  return true;
+}
+
+function adminCard(root, content) {
+  root.innerHTML = `<header class="head"><div><h1>Admin</h1></div></header>
+    <section class="card admin-access" aria-label="Administrator access">
+      ${content}<p class="ferr" role="alert" data-err hidden></p>
+    </section>`;
+}
+
+// Public and personal sessions never submit admin passwords before the team gate.
+export async function adminIdentity(root, workspace) {
+  const personal = workspace === 'personal';
+  adminCard(root, `<h2>Administrator sign-in</h2>
+    <p class="muted" data-instruction>${personal ? 'Your current account has personal access. Continue with an approved team account to open Admin.' : 'Continue with your team account first. Your admin password and authenticator code come next.'}</p>
+    <div data-google aria-label="Verify team account"></div>`);
+  try {
+    const configured = await showGoogleButton(root, '/?view=dashboard#admin');
+    if (!configured && root.isConnected !== false) {
+      $('[data-instruction]', root).textContent = 'Team sign-in is not set up for this deployment. The owner must configure Google sign-in before Admin can open.';
+    }
+  } catch (ex) { error(root, ex.message); }
+}
+
 export function adminLogin(root, onDone) {
   let ticket;
-  const shell = inner => renderForm(root, inner);
+  const shell = inner => adminCard(root, inner);
   const err = msg => error(root, msg);
   function step1() {
-    shell(`<h1>Admin sign in</h1><p class="muted">Enter the separate administrator credentials to manage payments and settings.</p>
-      <form data-f1 novalidate class="fields">
+    shell(`<p class="admin-step">Step 1 of 2</p><h2>Administrator sign-in</h2><p class="muted">Enter your admin email and password to manage payments and settings.</p>
+      <form data-f1 class="fields">
         <label class="f"><span class="lbl">Admin email</span><input class="in" name="email" type="email" autocomplete="username" required></label>
         <label class="f"><span class="lbl">Admin password</span><input class="in" name="password" type="password" autocomplete="current-password" required></label>
-        <button class="primary block lg" type="submit">Continue to admin verification</button>
-        <button class="ghostbtn block" type="button" data-account>Back to overview</button>
+        <div class="admin-form-actions"><button class="primary" type="submit">Continue</button>
+          <button class="ghostbtn" type="button" data-account>Cancel</button></div>
       </form>`);
     const f = $('[data-f1]', root);
     $('[data-account]', root).onclick = () => { location.hash = 'overview'; };
@@ -138,14 +166,14 @@ export function adminLogin(root, onDone) {
 
   function step2(r) {
     const enroll = r.step === 'enroll';
-    shell(`<h1>${enroll ? 'Turn on two-factor sign in' : 'Enter your code'}</h1>
+    shell(`<p class="admin-step">Step 2 of 2</p><h2>${enroll ? 'Set up your authenticator' : 'Enter your authenticator code'}</h2>
       ${enroll ? `<p class="muted">Open <b>Microsoft Authenticator</b> or <b>Google Authenticator</b> on your phone, tap <b>+</b> → add account → scan this QR code. You do this only once.</p>
         <div class="login-qr">${r.qr}</div>`
         : '<p class="muted">Open your authenticator app and type the 6-digit code shown for Quote Desk.</p>'}
-      <form data-f2 novalidate class="fields">
+      <form data-f2 class="fields">
         <label class="f"><span class="lbl">6-digit code</span><input class="in mono" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required style="font-size:20px;letter-spacing:.3em"></label>
-        <button class="primary block lg" type="submit">${enroll ? 'Confirm and sign in' : 'Sign in'}</button>
-        <button class="ghostbtn block" type="button" data-back>Back</button>
+        <div class="admin-form-actions"><button class="primary" type="submit">${enroll ? 'Confirm and sign in' : 'Unlock Admin'}</button>
+          <button class="ghostbtn" type="button" data-back>Back</button></div>
       </form>`);
     const f = $('[data-f2]', root);
     f.code.focus();

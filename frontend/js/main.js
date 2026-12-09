@@ -7,7 +7,7 @@ import { detail } from './views/detail.js';
 import { settings } from './views/settings.js';
 import { history } from './views/history.js';
 import { admin } from './views/admin.js';
-import { login, adminLogin, personalPortal } from './views/login.js';
+import { login, adminIdentity, adminLogin, personalPortal } from './views/login.js';
 
 const view = $('#view');
 let rateCard = null;
@@ -76,15 +76,13 @@ function guestView(name) {
     quote: ['Quote details', 'Use the link in your invoice email, or verify your account to view this record.'],
     history: ['History', 'Sales history, payments and transaction references are private.'],
     settings: ['Rate card', 'The service catalogue and pricing settings are available to verified team members.'],
-    admin: ['Admin', 'Verify your team account, then enter your admin credentials and authenticator code.'],
     new: ['New quote', 'You can send an enquiry without an account. Creating team quotes requires admin access.'],
   };
   const [title, description] = pages[name] || pages.overview;
   const metrics = ['Total quoted', 'Waiting for review', 'Payments received', 'Pending payments'];
   const summary = name === 'overview' ? `<section class="stats" aria-label="Private overview totals">${metrics.map(label => `<div class="stat"><span class="k">${label}</span><span class="v" aria-hidden="true">—</span><span class="d">Private</span></div>`).join('')}</section>` : '';
   view.innerHTML = `<div class="head"><div><h1>${title}</h1><p>Guest workspace</p></div></div>${summary}
-    <section class="card"><p>${description}</p><div class="actions"><a class="primary" href="/?access=account">Verify account</a>
-    <a class="btn" href="/enquiry.html">Request a quotation</a></div></section>`;
+    <p class="muted">${description}</p>`;
   document.title = `${title} · Quote Desk`;
 }
 
@@ -100,6 +98,19 @@ async function route(soft = false) {
   setNav(false);
   current = null;
   const y = window.scrollY;
+  // Render the sign-in flow in its own tab mount. An in-flight verification cannot
+  // paint a password or TOTP form into a different tab after navigation.
+  if (name === 'admin' && !team?.admin) {
+    const mount = document.createElement('div');
+    view.replaceChildren(mount);
+    document.title = 'Admin sign in · Quote Desk';
+    if (team?.workspace === 'team') {
+      adminLogin(mount, () => { if (team) { team.admin = true; syncRole(); route(); } });
+    } else {
+      await adminIdentity(mount, team?.workspace);
+    }
+    return;
+  }
   if (team?.workspace === 'guest') {
     guestView(name);
     if (!soft) view.focus({ preventScroll: true });
@@ -121,9 +132,9 @@ async function route(soft = false) {
     if (!rateCard) rateCard = await api('/api/ratecard');
     const ctx = { canManage: team?.admin === true, sub, id: sub, rateCard, refreshNav, setRateCard: (rc) => { rateCard = rc; } };
     if (locked.on) return;
-    if ((name === 'admin' || name === 'new') && !ctx.canManage) {
-      document.title = 'Admin sign in · Quote Desk';
-      adminLogin(view, () => { team.admin = true; syncRole(); route(); });
+    if (name === 'new' && !ctx.canManage) {
+      view.innerHTML = '<div class="head"><div><h1>New quote</h1><p>Creating a team quote requires admin access.</p></div></div>';
+      document.title = 'New quote · Quote Desk';
       return;
     }
     if (name === 'new') newQuote(view, ctx);
