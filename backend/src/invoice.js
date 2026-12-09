@@ -73,7 +73,7 @@ async function deliver({ to, subject, html, tag }) {
     return { channel: 'email (outbox stub, RESEND_API_KEY not set)', to, at: new Date().toISOString(), file: path.basename(file) };
   }
   const r = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(12000),
     headers: { Authorization: `Bearer ${RESEND_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': tag },
     body: JSON.stringify({ from: FROM(), to: [to], subject, html, ...(REPLY_TO() ? { reply_to: REPLY_TO() } : {}) }),
   });

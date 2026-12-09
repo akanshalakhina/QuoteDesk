@@ -21,7 +21,7 @@ $('#openNav').innerHTML = I.menu;
 $('#closeNav').innerHTML = I.x;
 $('#mNew').innerHTML = I.plus;
 $('[data-signout]').innerHTML = `${I.logout}Sign out`;
-$('[data-signout]').addEventListener('click', async () => { await api('/api/auth/logout', { method: 'POST' }).catch(() => {}); locked(); });
+$('[data-signout]').addEventListener('click', async () => { try { await api('/api/account/logout', { method: 'POST' }); location.replace('/'); } catch (ex) { toast(ex.message, 'err'); } });
 
 const side = $('#side'), scrim = $('#scrim');
 const setNav = (open) => { side.classList.toggle('open', open); scrim.hidden = !open; };
@@ -104,6 +104,9 @@ window.addEventListener('hashchange', () => { if (!locked.on) route(); });
 function locked() {
   if (locked.on) return;
   locked.on = true;
+  rateCard = null;
+  current = null;
+  view.replaceChildren();
   $('#shell').hidden = true;
   $('#dlg').open && $('#dlg').close();
   login($('#login'), unlocked);

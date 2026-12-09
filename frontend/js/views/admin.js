@@ -1,4 +1,4 @@
-// Admin panel: payment (UPI) settings, business details, security and connected services.
+// Admin panel: payment (UPI) settings, business details and security.
 // Every change here asks for a fresh code from the authenticator app.
 import { api, esc, I, toast, openDialog, fmtDateTime, $ } from '../ui.js';
 
@@ -19,10 +19,10 @@ const withCode = (title, fn) => openDialog({
 
 export async function admin(view, { sub }) {
   let a = await api('/api/admin/settings');
-  const tab = ['payments', 'business', 'security', 'services'].includes(sub) ? sub : 'payments';
+  const tab = ['payments', 'business', 'security'].includes(sub) ? sub : 'payments';
 
   function draw() {
-    const tabs = [['payments', 'Payments'], ['business', 'Business details'], ['security', 'Security'], ['services', 'Connected services']];
+    const tabs = [['payments', 'Payments'], ['business', 'Business details'], ['security', 'Security']];
     let inner = '';
     if (tab === 'payments') {
       const p = a.payment;
@@ -32,13 +32,6 @@ export async function admin(view, { sub }) {
           <label class="f"><span class="lbl">Name shown to the payer</span><input class="in" name="payeeName" value="${esc(p.payeeName)}" placeholder="Your business name"></label>
           <label class="f"><span class="lbl">QR works for</span><div class="affix"><input class="in" name="qrMinutes" inputmode="numeric" value="${esc(p.qrMinutes)}"><span>minutes</span></div><span class="help">After this the QR cancels itself and the client makes a new one</span></label>
         </div></div>
-        <div class="setsec"><div><h3>How a payment is matched</h3><p>So a payment never lands on the wrong invoice.</p></div><div class="gate" style="font-size:13px">
-          <ul style="margin:0;padding-left:18px;display:grid;gap:6px">
-            <li>Each QR carries the invoice number and a unique reference in the UPI note.</li>
-            <li>After paying, the client enters the 12-digit UPI transaction ID (UTR). You check it in your bank app and press <b>Verify</b> on the quote.</li>
-            <li>A transaction ID can be recorded on one invoice only, ever.</li>
-            <li>With Razorpay keys added, payments are confirmed automatically by the Razorpay webhook. Now: <b>${esc(a.integrations.payments)}</b>.</li>
-          </ul></div></div>
         <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save payment settings</button></div></form>`;
     } else if (tab === 'business') {
       const c = a.company;
@@ -55,22 +48,10 @@ export async function admin(view, { sub }) {
       inner = `<section class="card"><div class="setsec"><div><h3>Sign in</h3><p>Password plus a code from your authenticator app.</p></div><div>
           <dl class="kv"><dt>Admin email</dt><dd>${esc(s.email || '')}</dd><dt>Two-factor</dt><dd>${s.twoFactorSince ? `<span style="color:var(--pos)">On</span> since ${esc(fmtDateTime(s.twoFactorSince))}` : 'Off'}</dd>
           <dt>Password changed</dt><dd>${s.passwordChangedAt ? esc(fmtDateTime(s.passwordChangedAt)) : '—'}</dd><dt>Signed-in devices</dt><dd>${s.activeSessions}</dd></dl>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px"><button class="btn" data-pw>Change password</button><button class="btn" data-all>${I.logout}Sign out everywhere</button></div></div></div>
-        <div class="setsec"><div><h3>Data protection</h3><p>What is locked.</p></div><div class="gate" style="font-size:13px"><ul style="margin:0;padding-left:18px;display:grid;gap:6px">
-          <li>All quotes, invoices and payments open only after sign-in.</li>
-          <li>Deleting a quote, changing the UPI ID or business details, and changing the password each need a fresh authenticator code.</li>
-          <li>Five wrong attempts lock sign-in for 15 minutes.</li>
-          <li>Every form input is cleaned before it is saved: no scripts, hidden characters or spreadsheet formulas.</li></ul></div></div></section>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px"><button class="btn" data-rotate>Replace authenticator</button><button class="btn" data-email>Change admin email</button><button class="btn" data-pw>Change password</button><button class="btn" data-all>${I.logout}Sign out everywhere</button></div></div></div>
+        </section>
         <section class="card" style="margin-top:16px"><h2>Security log</h2>${a.audit.length ? `<div class="scroll"><table class="list"><thead><tr><th>When</th><th>Event</th><th>Details</th><th>IP</th></tr></thead><tbody>
           ${a.audit.map((x) => `<tr><td class="mono" style="white-space:nowrap">${esc(fmtDateTime(x.at))}</td><td>${x.type === 'login_failed' ? `<span style="color:var(--neg)">${esc(AUDIT[x.type])}</span>` : esc(AUDIT[x.type] || x.type)}</td><td class="muted">${esc(x.text)}</td><td class="mono muted">${esc(x.ip)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nothing yet.</p>'}</section>`;
-    } else {
-      const i = a.integrations;
-      const row = (k, v, key) => `<tr><td>${k}</td><td>${esc(v)}</td><td class="mono muted" style="font-size:12px">${key}</td></tr>`;
-      inner = `<section class="card tablecard"><div class="scroll"><table class="list"><thead><tr><th>Service</th><th>Status</th><th>Set in Vercel</th></tr></thead><tbody>
-        ${row('Email (Resend)', i.email, 'RESEND_API_KEY, EMAIL_FROM')}${row('Email enquiries', i.inbound, 'RESEND_WEBHOOK_SECRET')}
-        ${row('AI reader', i.ai, 'OPENROUTER_API_KEY')}${row('Database', i.storage, 'UPSTASH_REDIS_REST_URL, _TOKEN')}
-        ${row('Payments', i.payments, 'RAZORPAY_KEY_ID, _KEY_SECRET, _WEBHOOK_SECRET')}${row('Admin sign in', 'On, with two-factor', 'ADMIN_EMAIL, ADMIN_PASSWORD')}
-        </tbody></table></div></section><p class="muted" style="font-size:12px;margin-top:12px">Keys are kept in Vercel, never in this dashboard, so nobody can read them from here.</p>`;
     }
     view.innerHTML = `<div class="head"><div><h1>Admin</h1><p>Settings your team controls without a developer.</p></div></div>
       <nav class="tabs" aria-label="Admin sections">${tabs.map(([k, l]) => `<a href="#admin${k === 'payments' ? '' : '-' + k}" class="${tab === k ? 'on' : ''}">${l}</a>`).join('')}</nav>${inner}`;
@@ -89,6 +70,29 @@ export async function admin(view, { sub }) {
         withCode('Save business details?', async (code) => { a = await api('/api/admin/company', { method: 'PUT', body: { ...body, code } }); toast('Business details saved. New emails and invoices use them.'); draw(); });
       }
     });
+    $('[data-rotate]', view)?.addEventListener('click', () => openDialog({
+      title: 'Replace authenticator', confirm: 'Generate replacement QR',
+      body: `<p>Your current authenticator stays active until you verify the new QR.</p>
+        <label class="f">Admin password<input class="in" type="password" name="current" autocomplete="current-password" required></label>
+        <label class="f">Current authenticator code<input class="in mono" name="code" maxlength="6" inputmode="numeric" required></label>`,
+      onSubmit: async fd => {
+        const next = await api('/api/admin/2fa/start', { method: 'POST', body: Object.fromEntries(fd) });
+        setTimeout(() => openDialog({
+          title: 'Scan the new QR', confirm: 'Verify and replace',
+          body: `<p>Keep the old entry until this succeeds. Scan this QR, then enter its new code. All admin devices will be signed out.</p><div class="login-qr">${next.qr}</div>
+            <label class="f">New authenticator code<input class="in mono" name="code" maxlength="6" inputmode="numeric" required></label>`,
+          onSubmit: async form => { await api('/api/admin/2fa/confirm', { method: 'POST', body: Object.fromEntries(form) }); location.reload(); },
+        }), 0);
+      },
+    }));
+    $('[data-email]', view)?.addEventListener('click', () => openDialog({
+      title: 'Change admin sign-in email', confirm: 'Change admin email',
+      body: `<p>This changes only the separate administrator login.</p>
+        <label class="f">New admin email<input class="in" type="email" name="next" required></label>
+        <label class="f">Current admin password<input class="in" type="password" name="current" autocomplete="current-password" required></label>
+        <label class="f">Authenticator code<input class="in mono" name="code" maxlength="6" inputmode="numeric" required></label>`,
+      onSubmit: async fd => { await api('/api/admin/email', { method: 'POST', body: Object.fromEntries(fd) }); location.reload(); },
+    }));
     $('[data-pw]', view)?.addEventListener('click', () => openDialog({
       title: 'Change password',
       confirm: 'Change password',

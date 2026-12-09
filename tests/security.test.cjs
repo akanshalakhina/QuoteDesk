@@ -1,0 +1,484 @@
+// Offline regression tests. No deployment, provider or existing data store is used.
+const { test, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const crypto = require('node:crypto');
+const dns = require('node:dns').promises;
+const { spawnSync } = require('node:child_process');
+const root = path.resolve(__dirname, '..');
+const scratch = fs.mkdtempSync(path.join(root, '.audit-test-'));
+for (const key of Object.keys(process.env)) {
+  if (/^(VERCEL|AUTH0_|ADMIN_|UPSTASH_|KV_REST_|REDIS_|RESEND_|RAZORPAY_|OPENROUTER_|ANTHROPIC_|COMPANY_|UPI_|EMAIL_|INTAKE_SECRET|PUBLIC_URL)/i.test(key)) delete process.env[key];
+}
+const random = () => crypto.randomBytes(24).toString('hex');
+Object.assign(process.env, {
+  DATA_DIR: scratch, PUBLIC_URL: 'https://desk.invalid', ADMIN_EMAIL: 'admin@desk.invalid',
+  AUTH0_DOMAIN: 'accounts.desk.invalid', AUTH0_CLIENT_ID: 'fixture-app', AUTH0_CLIENT_SECRET: random(),
+  ADMIN_ACCOUNT_SUB: 'auth0|owner-fixture',
+  ADMIN_PASSWORD: random(), RAZORPAY_WEBHOOK_SECRET: random(), RAZORPAY_KEY_ID: random(),
+  RAZORPAY_KEY_SECRET: random(), RESEND_WEBHOOK_SECRET: 'whsec_' + crypto.randomBytes(32).toString('base64'),
+});
+const networkFetch = global.fetch;
+let lookup = [];
+let providerNonce;
+let identity;
+let pkceChallenge;
+const signKeys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+global.fetch = async (url, opts) => {
+  if (String(url) === 'https://accounts.desk.invalid/.well-known/jwks.json') {
+    return Response.json({ keys: [{ ...signKeys.publicKey.export({ format: 'jwk' }), kid: 'fixture', alg: 'RS256' }] });
+  }
+  if (String(url) === 'https://accounts.desk.invalid/oauth/token') {
+    assert.equal(crypto.createHash('sha256').update(opts.body.get('code_verifier')).digest('base64url'), pkceChallenge);
+    const { SignJWT } = await import('jose');
+    const signed = await new SignJWT({ nonce: providerNonce, ...identity })
+      .setProtectedHeader({ alg: 'RS256', kid: 'fixture' }).setIssuedAt().setExpirationTime('5m')
+      .setIssuer('https://accounts.desk.invalid/').setAudience('fixture-app').sign(signKeys.privateKey);
+    return Response.json({ id_token: signed });
+  }
+  if (String(url).startsWith('https://api.razorpay.com/v1/payments/qr_codes/')) return Response.json({ items: lookup });
+  throw new Error('Unexpected external request');
+};
+dns.resolveMx = async () => [{ exchange: 'mx.desk.invalid', priority: 1 }];
+const handler = require('../backend/server');
+const db = require('../backend/src/db');
+const sec = require('../backend/src/security');
+const pay = require('../backend/src/payments');
+const intake = require('../backend/src/intake');
+const { extract, learn } = require('../backend/src/extractor');
+const { suppress } = require('../backend/src/emailcheck');
+const server = http.createServer(handler);
+const ready = new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+async function httpCall(route, method = 'GET', body, headers = {}) {
+  await ready;
+  const url = `http://127.0.0.1:${server.address().port}${route}`;
+  const res = await networkFetch(url, {
+    method, redirect: 'manual', headers: { 'Content-Type': 'application/json', ...headers },
+    body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+  });
+  const content = await res.text();
+  return { status: res.status, headers: res.headers, value: res.headers.get('content-type')?.includes('application/json') ? JSON.parse(content) : content };
+}
+after(async () => {
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
+  fs.rmSync(scratch, { recursive: true, force: true });
+});
+let session, secret, quote, primary, rotatedPassword;
+async function signIn(sub, email, verified = true, method = 'email') {
+  const start = await httpCall('/api/account/start?method=' + method);
+  assert.equal(start.status, 303);
+  const u = new URL(start.headers.get('location'));
+  providerNonce = u.searchParams.get('nonce');
+  pkceChallenge = u.searchParams.get('code_challenge');
+  assert.equal(u.searchParams.get('connection'), method === 'google' ? 'google-oauth2' : 'Username-Password-Authentication');
+  if (method === 'signup') assert.equal(u.searchParams.get('screen_hint'), 'signup');
+  identity = { sub, email, email_verified: verified };
+  const transaction = start.headers.get('set-cookie').split(';')[0];
+  const callback = await httpCall(`/api/account/callback?code=fixture&state=${u.searchParams.get('state')}`, 'GET', undefined, { cookie: transaction });
+  assert.equal(callback.status, 303);
+  if (!verified) {
+    assert.equal(callback.headers.get('location'), '/?signin=verify');
+    assert.ok(!callback.headers.getSetCookie().some(x => x.startsWith('qd_account=')));
+    return;
+  }
+  assert.equal(callback.headers.get('location'), '/');
+  return callback.headers.getSetCookie().find(x => x.startsWith('qd_account=')).split(';')[0];
+}
+const primaryAuth = () => ({ cookie: primary, 'x-requested-with': 'quotedesk' });
+const auth = () => ({ cookie: `${primary}; ${session}`, 'x-requested-with': 'quotedesk' });
+const totp = () => sec._totp.hotp(secret, Math.floor(Date.now() / 30000));
+
+test('anonymous requests cannot read private routes; logout does not create anonymous audit rows', async () => {
+  for (const route of ['quotes', 'stats', 'ratecard', 'history', 'history.csv', 'admin/settings']) {
+    assert.equal((await httpCall('/api/' + route)).status, 401);
+  }
+  const n = db.load().audit.length;
+  await httpCall('/api/auth/logout', 'POST', {}, { 'x-requested-with': 'quotedesk' });
+  assert.equal(db.load().audit.length, n);
+});
+test('bounded request reader supports JSON and rejects wrong shape or oversized input', async () => {
+  assert.equal((await httpCall('/api/public/enquiry', 'POST', [])).status, 400);
+  assert.equal((await httpCall('/api/public/enquiry', 'POST', 'x'.repeat(1000001))).status, 413);
+  assert.equal((await httpCall('/api/public/enquiry', 'POST', { website: 'bot' })).status, 200);
+});
+test('direct first-time admin uses bootstrap credentials but does not unlock data before QR verification', async () => {
+  const publicHeaders = { 'x-requested-with': 'quotedesk' };
+  const credentials = { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD };
+  const start = await httpCall('/api/auth/login', 'POST', credentials, publicHeaders);
+  assert.equal(start.status, 200);
+  assert.equal(start.value.step, 'enroll');
+  assert.equal(start.headers.get('set-cookie'), null);
+  assert.equal((await httpCall('/api/admin/settings')).status, 401);
+  assert.equal((await httpCall('/api/history')).status, 401);
+});
+test('password alone cannot access records; TOTP creates an HttpOnly strict session', async () => {
+  primary = await signIn(process.env.ADMIN_ACCOUNT_SUB, 'owner-normal@desk.invalid');
+  const first = await httpCall('/api/auth/login', 'POST', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }, primaryAuth());
+  assert.equal(first.value.step, 'enroll');
+  assert.equal(first.headers.get('set-cookie'), null);
+  assert.equal(Object.hasOwn(first.value, 'secret'), false);
+  assert.match(first.value.qr, /<svg/);
+  secret = db.load().loginTicket.secret; // test-only data in disposable store
+  const second = await httpCall('/api/auth/verify', 'POST', { ticket: first.value.ticket, code: totp() }, primaryAuth());
+  assert.equal(second.status, 200);
+  const cookie = second.headers.get('set-cookie');
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /SameSite=Strict/);
+  session = cookie.split(';')[0];
+  assert.equal((await httpCall('/api/quotes', 'GET', undefined, auth())).status, 200);
+});
+test('UPI settings need the app header and step-up authentication', async () => {
+  const cfg = { upiId: 'merchant@bank', payeeName: 'Test', qrMinutes: 10 };
+  assert.equal((await httpCall('/api/admin/payment', 'PUT', cfg, { cookie: `${primary}; ${session}` })).status, 403);
+  assert.equal((await httpCall('/api/admin/payment', 'PUT', cfg, auth())).status, 400);
+  assert.equal((await httpCall('/api/admin/payment', 'PUT', { ...cfg, code: totp() }, auth())).status, 200);
+});
+test('password rotation invalidates other sessions and outstanding login tickets', async () => {
+  const other = crypto.randomBytes(32).toString('hex');
+  db.load().sessions.push({ accountSid: db.load().sessions[0].accountSid, hash: crypto.createHash('sha256').update(other).digest('hex'), until: Date.now() + 60000 });
+  const next = random() + 'a1';
+  rotatedPassword = next;
+  await httpCall('/api/auth/login', 'POST', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }, primaryAuth());
+  const result = await httpCall('/api/admin/password', 'POST', { current: process.env.ADMIN_PASSWORD, next, code: totp() }, auth());
+  assert.equal(result.status, 200);
+  assert.equal(db.load().loginTicket, null);
+  assert.equal((await httpCall('/api/quotes', 'GET', undefined, { cookie: `${primary}; qd_session=${other}` })).status, 401);
+  assert.equal((await httpCall('/api/quotes', 'GET', undefined, auth())).status, 200);
+});
+test('accepted local quote survives on disk; document links use the canonical origin', async () => {
+  const res = await httpCall('/api/inquiries', 'POST', {
+    name: 'Fixture', email: 'client@desk.invalid', mode: 'catalog', items: [{ id: 'web_pages', qty: 2 }],
+  }, { ...auth(), 'x-forwarded-host': 'unconfigured.invalid' });
+  assert.equal(res.value.status, 'sent');
+  assert.equal(res.value.token, undefined);
+  quote = db.load().quotes.find(q => q.id === res.value.id);
+  const folder = path.join(scratch, 'outbox');
+  const mail = fs.readFileSync(path.join(folder, fs.readdirSync(folder)[0]), 'utf8');
+  assert.ok(mail.includes('https://desk.invalid/api/public/accept/'));
+  assert.ok(!mail.includes('unconfigured.invalid'));
+  const base = `/api/public/accept/${quote.id}`;
+  assert.equal((await httpCall(base)).status, 404);
+  const page = await httpCall(`${base}?t=${quote.token}`, 'POST', {});
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
+  assert.match(page.headers.get('content-security-policy'), /script-src 'nonce-/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(scratch, 'db.json'))).quotes[0].status, 'accepted');
+});
+test('invoice resend respects delivery suppression and cannot write another outbox message', async () => {
+  suppress(quote.client.email, 'bounce');
+  const n = fs.readdirSync(path.join(scratch, 'outbox')).length;
+  await httpCall(`/api/quotes/${quote.id}/resend-invoice`, 'POST', {}, auth());
+  assert.match(quote.invoiceDelivery.error, /bounced/);
+  assert.equal(fs.readdirSync(path.join(scratch, 'outbox')).length, n);
+});
+test('cache preserves scope but never returns prior client prose or unresolved scope', async () => {
+  const brief = 'fixture with twenty pages and login';
+  learn(brief, [{ id: 'web_pages', qty: 20 }], 'medium', 'normal');
+  const entry = db.load().cache.at(-1);
+  entry.extraction.summary = 'private fixture summary';
+  assert.equal((await extract(brief)).source, 'cache-exact');
+  assert.equal((await extract(brief)).summary, '');
+  const near = await extract(brief + ' localized');
+  assert.equal(near.source, 'cache-similar');
+  assert.equal(near.summary, '');
+  entry.extraction.unmatched = ['private fixture detail'];
+  assert.ok(!(await extract(brief)).source.startsWith('cache-'));
+});
+test('Svix expects a supported version, fresh numeric timestamp and authentic signature', () => {
+  const payload = JSON.stringify({ type: 'fixture' });
+  const id = 'fixture-event';
+  const key = Buffer.from(process.env.RESEND_WEBHOOK_SECRET.slice(6), 'base64');
+  function headers(ts, version = 'v1') {
+    const digest = crypto.createHmac('sha256', key).update(`${id}.${ts}.${payload}`).digest('base64');
+    return { 'svix-id': id, 'svix-timestamp': ts, 'svix-signature': `${version},${digest}` };
+  }
+  const now = String(Math.floor(Date.now()/1000));
+  assert.doesNotThrow(() => intake.verifySvix(payload, headers(now)));
+  for (const h of [headers('0'), headers('invalid'), headers(now, 'unknown'), {}]) assert.throws(() => intake.verifySvix(payload, h));
+});
+const request = { id: 'request-fixture', gateway: 'razorpay', gatewayId: 'qr_fixture', amount: 500, status: 'open' };
+function charge(id = 'pay_fixture') {
+  return { id, status: 'captured', currency: 'INR', amount: 50000, notes: { quote_id: quote.id, request_id: request.id } };
+}
+async function deliver(p, qr = { id: request.gatewayId }, event = 'qr_code.credited') {
+  const raw = JSON.stringify({ event, payload: { payment: { entity: p }, qr_code: { entity: qr } } });
+  const signature = crypto.createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(raw).digest('hex');
+  const res = await httpCall('/api/payments/razorpay', 'POST', raw, { 'x-razorpay-signature': signature });
+  assert.equal(res.status, 200);
+  return res.value;
+}
+test('signed but inconsistent payment records go to reconciliation, not revenue', async () => {
+  quote.payRequests = [request];
+  assert.equal((await httpCall('/api/payments/razorpay', 'POST', {})).status, 401);
+  for (const p of [{ ...charge(), currency: 'USD' }, { ...charge(), status: 'authorized' }, { ...charge(), amount: 40000 }]) {
+    assert.equal((await deliver(p)).review, true);
+  }
+  assert.equal(quote.paidAmount || 0, 0);
+  assert.equal(quote.events.filter(e => e.gatewayId === charge().id).length, 1);
+});
+test('capture-only notes need independent provider association; exact charge credits once', async () => {
+  assert.equal((await deliver(charge(), null, 'payment.captured')).review, true);
+  lookup = [charge()];
+  assert.equal((await deliver(charge(), null, 'payment.captured')).ok, true);
+  assert.equal((await deliver(charge())).duplicate, true);
+  assert.equal(quote.paidAmount, 500);
+  assert.equal((await deliver(charge('pay_second'))).review, true);
+});
+test('normal QR credit, manual payment, milestone balance and History still work', async () => {
+  const second = { ...request, id: 'second', gatewayId: 'qr_second', status: 'open' };
+  quote.payRequests.push(second);
+  const p = charge('pay_other');
+  p.notes.request_id = second.id;
+  assert.equal((await deliver(p, { id: second.gatewayId })).ok, true);
+  const paid = await httpCall(`/api/quotes/${quote.id}/pay`, 'POST', { mode: 'Cash', amount: 100 }, auth());
+  assert.equal(paid.value.paidAmount, 1100);
+  assert.equal(paid.value.balance, quote.pricing.total - 1100);
+  assert.equal((await httpCall('/api/history', 'GET', undefined, auth())).value.filter(r => r.type === 'payment').length, 3);
+});
+test('corrupt local database fails closed and remains unchanged', () => {
+  const dir = fs.mkdtempSync(path.join(scratch, 'corrupt-'));
+  const file = path.join(dir, 'db.json');
+  fs.writeFileSync(file, 'incomplete');
+  const child = spawnSync(process.execPath, ['-e', `require('node:assert/strict').throws(() => require('./backend/src/db').load())`], { cwd: root, env: { ...process.env, DATA_DIR: dir } });
+  assert.equal(child.status, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'incomplete');
+});
+test('overlapping Redis request contexts use independent memory and dirty flags (mock REST)', () => {
+  const code = `
+    const assert = require('node:assert/strict');
+    const db = require('./backend/src/db');
+    const writes = [];
+    global.fetch = async (url, opts) => {
+      const cmd = JSON.parse(opts.body);
+      if (cmd[0] === 'SET') writes.push(JSON.parse(cmd[2]).label);
+      return Response.json({ result: null });
+    };
+    async function task(label, delay) {
+      return db.requestScope(async () => {
+        await db.init();
+        db.load().label = label;
+        db.save();
+        await new Promise(r => setTimeout(r, delay));
+        assert.equal(db.load().label, label);
+        await db.flush();
+      });
+    }
+    Promise.all([task('first', 25), task('second', 5)]).then(() => assert.deepEqual(writes, ['second', 'first']));`;
+  const child = spawnSync(process.execPath, ['-e', code], {
+    cwd: root, env: { ...process.env, UPSTASH_REDIS_REST_URL: 'https://redis.invalid', UPSTASH_REDIS_REST_TOKEN: random() },
+  });
+  assert.equal(child.status, 0);
+});
+
+test('trusted deployment origin works without PUBLIC_URL and never uses request host headers', async () => {
+  const saved = process.env.PUBLIC_URL;
+  delete process.env.PUBLIC_URL;
+  process.env.VERCEL_PROJECT_PRODUCTION_URL = 'production.desk.invalid';
+  process.env.VERCEL = '1';
+  try {
+    const res = await httpCall('/api/inquiries', 'POST', {
+      name: 'Deployment fixture', email: 'host-check@desk.invalid', mode: 'catalog', items: [{ id: 'web_pages', qty: 1 }],
+    }, { ...auth(), 'x-forwarded-host': 'untrusted.invalid' });
+    assert.equal(res.value.status, 'sent');
+    const html = fs.readFileSync(path.join(scratch, 'outbox', res.value.delivery.file), 'utf8');
+    assert.ok(html.includes('https://production.desk.invalid/api/public/accept/'));
+    assert.ok(!html.includes('untrusted.invalid'));
+  } finally {
+    delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    delete process.env.VERCEL;
+    process.env.PUBLIC_URL = saved;
+  }
+});
+test('normal public expiry, duplicate UTR protection and manual reconciliation controls', () => {
+  const fixture = { id: 'fixture', number: 'fixture', pricing: { total: 1000 }, invoiceNumber: 'fixture', paidAmount: 0, events: [] };
+  db.load().quotes.push(fixture);
+  const r = { id: 'plain', gateway: 'upi', amount: 400, status: 'open', expiresAt: new Date(Date.now() - 1000).toISOString() };
+  fixture.payRequests = [r];
+  assert.equal(pay.refresh(fixture), true);
+  assert.equal(r.status, 'expired');
+  const ref = '100000000001';
+  pay.claim(fixture, { requestId: r.id, utr: ref });
+  assert.equal(fixture.paidAmount, 0);
+  pay.verifyClaim(fixture, { requestId: r.id, approve: true });
+  assert.equal(fixture.paidAmount, 400);
+  assert.throws(() => pay.recordPayment(fixture, { amount: 1, ref }));
+  fixture.payRequests.push({ id: 'conflict', amount: 700, status: 'claimed' });
+  assert.throws(() => pay.verifyClaim(fixture, { requestId: 'conflict', approve: true }));
+  assert.equal(fixture.paidAmount, 400);
+});
+test('CSV export is framed as an attachment and formula prefixes are quoted as text', async () => {
+  const csv = sec.csvCell('=fixture');
+  assert.ok(csv.startsWith("'="));
+  db.load().quotes.pop(); // remove the previous in-memory payment-only test fixture
+  const res = await httpCall('/api/history.csv', 'GET', undefined, auth());
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-disposition'), /^attachment/);
+});
+
+test('short quantities cannot reuse a different exact quote price', async () => {
+  const brief = 'website build for 2 pages';
+  learn(brief, [{ id: 'web_pages', qty: 2 }], 'medium', 'normal');
+  const changed = await extract('website build for 12 pages');
+  assert.notEqual(changed.source, 'cache-exact');
+  assert.equal(changed.items.find(i => i.id === 'web_pages').qty, 12);
+});
+test('invalid manual payment does not accept a sent quote or email an invoice', async () => {
+  const draft = await httpCall('/api/inquiries', 'POST', {
+    name: 'Manual fixture', email: 'manual@desk.invalid', mode: 'catalog', items: [{ id: 'web_pages', qty: 1 }],
+  }, auth());
+  const q = db.load().quotes.find(q => q.id === draft.value.id);
+  assert.equal(q.status, 'sent');
+  assert.equal((await httpCall(`/api/quotes/${q.id}/pay`, 'POST', { amount: 1, mode: 'unknown' }, auth())).status, 400);
+  assert.equal(q.status, 'sent');
+  assert.equal(q.invoiceNumber, undefined);
+});
+test('expiry and replay checks apply to admin login tickets and authenticator codes', async () => {
+  const step = Math.floor(Date.now() / 30000);
+  assert.equal(sec._totp.checkTotp(secret, sec._totp.hotp(secret, step), step), null);
+  assert.equal(sec._totp.checkTotp(secret, sec._totp.hotp(secret, step - 3)), null);
+  const ticket = random();
+  db.load().loginTicket = { accountSid: db.load().sessions[0].accountSid, hash: crypto.createHash('sha256').update(ticket).digest('hex'), until: Date.now() - 1 };
+  const response = await httpCall('/api/auth/verify', 'POST', { ticket, code: totp() }, primaryAuth());
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get('set-cookie'), null);
+});
+
+test('bundled auto-send cap still holds an above-limit quote for owner review', async () => {
+  const res = await httpCall('/api/inquiries', 'POST', {
+    name: 'Review fixture', email: 'review@desk.invalid', mode: 'catalog', items: [{ id: 'web_pages', qty: 12 }],
+  }, auth());
+  assert.equal(res.status, 201);
+  assert.ok(res.value.pricing.total > db.getRateCard().autoSend.maxTotal);
+  assert.equal(res.value.status, 'needs_review');
+  assert.equal(res.value.delivery, undefined);
+});
+test('plain UPI QR created offline binds expected amount to first milestone', () => {
+  const code = `
+    const assert = require('node:assert/strict');
+    const db = require('./backend/src/db');
+    const pay = require('./backend/src/payments');
+    (async () => {
+      await db.init();
+      const q = { id: 'local', invoiceNumber: 'fixture', pricing: { total: 1000 } };
+      const request = await pay.createRequest(q, 'client');
+      const view = await pay.view(q, request);
+      assert.equal(view.amount, 400);
+      assert.match(view.qr, /<svg/);
+      assert.equal(new URL(view.upi).searchParams.get('am'), '400.00');
+      assert.equal(Date.parse(request.expiresAt) - Date.parse(request.createdAt) >= 599990, true);
+    })();`;
+  const child = spawnSync(process.execPath, ['-e', code], {
+    cwd: root, env: { ...process.env, RAZORPAY_KEY_ID: '', RAZORPAY_KEY_SECRET: '', UPI_ID: 'fixture@bank' },
+  });
+  assert.equal(child.status, 0);
+});
+
+test('normal signups cannot become administrators or see another account’s records', async () => {
+  const user = await signIn('auth0|client-a', 'a@desk.invalid', true, 'signup');
+  const other = await signIn('google-oauth2|client-b', 'b@desk.invalid', true, 'google');
+  const headers = { cookie: user, 'x-requested-with': 'quotedesk' };
+  assert.equal((await httpCall('/api/account/me', 'GET', undefined, headers)).value.canOpenAdmin, false);
+  for (const path of ['/api/admin/settings', '/api/history', '/api/quotes', '/api/stats', '/api/ratecard']) {
+    assert.equal((await httpCall(path, 'GET', undefined, headers)).status, 403);
+  }
+  assert.equal((await httpCall('/api/auth/login', 'POST', {}, headers)).status, 403);
+  const created = await httpCall('/api/account/enquiries', 'POST', { name: 'Fixture client', text: 'A landing page please', email: 'ignored@desk.invalid' }, headers);
+  assert.equal(created.status, 201);
+  const own = await httpCall('/api/account/enquiries', 'GET', undefined, headers);
+  assert.equal(own.value.length, 1);
+  assert.equal(own.value[0].number, created.value.number);
+  assert.equal(db.load().quotes.find(q => q.number === created.value.number).client.email, 'a@desk.invalid');
+  assert.deepEqual((await httpCall('/api/account/enquiries', 'GET', undefined, { cookie: other })).value, []);
+});
+test('unverified email and incomplete callback cannot create a normal account session', async () => {
+  await signIn('auth0|unverified', 'fixture@desk.invalid', false);
+  const incomplete = await httpCall('/api/account/callback');
+  assert.equal(incomplete.headers.get('location'), '/?signin=retry');
+  assert.ok(!incomplete.headers.getSetCookie().some(x => x.startsWith('qd_account=')));
+});
+test('owner needs independent admin session; old admin cookie does not unlock another primary login', async () => {
+  const signedAgain = await signIn(process.env.ADMIN_ACCOUNT_SUB, 'owner-normal@desk.invalid');
+  const second = { cookie: `${signedAgain}; ${session}`, 'x-requested-with': 'quotedesk' };
+  assert.equal((await httpCall('/api/account/me', 'GET', undefined, second)).value.canOpenAdmin, true);
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, second)).status, 401);
+  for (const path of ['/api/admin/settings', '/api/history', '/api/stats', '/api/quotes', '/api/ratecard']) {
+    assert.equal((await httpCall(path, 'GET', undefined, auth())).status, 200);
+  }
+});
+test('administrator email changes only after admin password and authenticator check', async () => {
+  const change = { next: 'separate-admin@desk.invalid', current: rotatedPassword };
+  const denied = await httpCall('/api/admin/email', 'POST', change, auth());
+  assert.equal(denied.status, 400);
+  const accepted = await httpCall('/api/admin/email', 'POST', { ...change, code: totp() }, auth());
+  assert.equal(accepted.status, 200);
+  assert.equal(db.load().admin.email, change.next);
+});
+
+test('account logout clears both layers of the elevated browser session' , async () => {
+  const response = await httpCall('/api/account/logout', 'POST', {}, auth());
+  assert.equal(response.status, 200);
+  const cleared = response.headers.getSetCookie();
+  for (const name of ['qd_session', 'qd_account', 'qd_login_tx']) {
+    assert.ok(cleared.some(c => c.startsWith(name + '=;') && c.includes('Max-Age=0')));
+  }
+  assert.equal((await httpCall('/api/quotes', 'GET', undefined, auth())).status, 401);
+});
+
+test('authenticator replacement is QR-only, requires confirmation, and revokes previous admin sessions', async () => {
+  // Select a later valid time step for this new disposable admin sign-in.
+  const code = sec._totp.hotp(secret, Math.floor(Date.now()/30000) + 1);
+  const first = await httpCall('/api/auth/login', 'POST', { email: db.load().admin.email, password: rotatedPassword }, primaryAuth());
+  const elevated = await httpCall('/api/auth/verify', 'POST', { ticket: first.value.ticket, code }, primaryAuth());
+  assert.equal(elevated.status, 200);
+  session = elevated.headers.get('set-cookie').split(';')[0];
+  const start = await httpCall('/api/admin/2fa/start', 'POST', { current: rotatedPassword, code }, auth());
+  assert.equal(start.status, 200);
+  assert.deepEqual(Object.keys(start.value), ['qr']);
+  assert.equal(db.load().admin.totpSecret, secret);
+  const replacement = db.load().rotation.secret;
+  assert.notEqual(replacement, secret);
+  const freshCode = sec._totp.hotp(replacement, Math.floor(Date.now()/30000));
+  assert.equal((await httpCall('/api/admin/2fa/confirm', 'POST', { code: freshCode }, auth())).status, 200);
+  assert.equal(db.load().admin.totpSecret, replacement);
+  assert.equal(db.load().sessions.length, 0);
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, auth())).status, 401);
+});
+
+test('direct admin works without Auth0 and still requires the current password, TOTP and a live session', async () => {
+  const savedDomain = process.env.AUTH0_DOMAIN;
+  delete process.env.AUTH0_DOMAIN;
+  const head = { 'x-requested-with': 'quotedesk' };
+  try {
+    assert.equal((await httpCall('/api/account/me')).value.configured, false);
+    assert.equal((await httpCall('/enquiry.html')).status, 200);
+    assert.equal((await httpCall('/api/history')).status, 401);
+    const credentials = { email: db.load().admin.email, password: rotatedPassword };
+    const stalePassword = await httpCall('/api/auth/login', 'POST', { ...credentials, password: process.env.ADMIN_PASSWORD }, head);
+    assert.equal(stalePassword.status, 401);
+    const first = await httpCall('/api/auth/login', 'POST', credentials, head);
+    assert.equal(first.value.step, 'code');
+    assert.equal(first.headers.get('set-cookie'), null);
+    const denied = await httpCall('/api/auth/verify', 'POST', { ticket: first.value.ticket, code: 'invalid' }, head);
+    assert.equal(denied.status, 401);
+    assert.equal((await httpCall('/api/quotes')).status, 401);
+    const step = Math.max(Math.floor(Date.now()/30000), db.load().admin.lastStep + 1);
+    const code = sec._totp.hotp(db.load().admin.totpSecret, step);
+    const success = await httpCall('/api/auth/verify', 'POST', { ticket: first.value.ticket, code }, head);
+    assert.equal(success.status, 200);
+    const cookie = success.headers.get('set-cookie').split(';')[0];
+    const headers = { ...head, cookie };
+    const state = (await httpCall('/api/account/me', 'GET', undefined, headers)).value;
+    assert.equal(state.signedIn, false);
+    assert.equal(state.adminOpen, true);
+    for (const path of ['/api/admin/settings', '/api/history', '/api/quotes', '/api/stats', '/api/ratecard']) {
+      assert.equal((await httpCall(path, 'GET', undefined, headers)).status, 200);
+    }
+    await httpCall('/api/account/logout', 'POST', {}, headers);
+    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, headers)).status, 401);
+  } finally {
+    process.env.AUTH0_DOMAIN = savedDomain;
+  }
+});

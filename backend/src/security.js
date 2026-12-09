@@ -131,26 +131,36 @@ function fail(s, req, why) {
   return bad(s.loginFails.count >= MAX_FAILS ? `Too many wrong attempts. Try again in ${LOCK_MIN} minutes.` : 'Email, password or code is not correct', 401);
 }
 
+// Direct admin sessions are minted only after admin password and TOTP. An owner-account
+// session cannot become a direct session just because its normal login expired.
+const binding = req => req.account?.sid ? { accountSid: req.account.sid } : { directAdmin: true };
+const matchesBinding = (record, req) => req.account?.sid
+  ? !record.directAdmin && record.accountSid === req.account.sid
+  : record.directAdmin === true && !record.accountSid;
+
 // Step 1: email + password. Returns a short-lived ticket for step 2.
 async function loginPassword(body, req) {
   const s = db.load();
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
   const a = adminRecord();
   if (!a) throw bad('Admin login is not set up yet. Add ADMIN_EMAIL and ADMIN_PASSWORD in Vercel and redeploy.', 401);
+  if (a.bootstrap && a.email === req.account?.email) throw bad('Configure a different administrator email from your normal owner account.');
   const email = String(body.email || '').trim().toLowerCase();
   const pw = String(body.password || '');
   const ok = sameText(email, a.email) && (a.bootstrap ? sameText(pw, process.env.ADMIN_PASSWORD || '') : checkPassword(pw, a.passHash));
   if (!ok) throw fail(s, req, `Wrong email or password for ${email.slice(0, 60)}`);
   const reset = /^(1|true|yes)$/i.test(process.env.ADMIN_RESET_2FA || '');
-  const enroll = !a.totpSecret || reset;
+  // Recovery of an already enrolled admin requires the allowlisted owner account;
+  // the direct path must still verify the existing factor even if recovery is enabled.
+  const enroll = !a.totpSecret || (reset && !!req.account?.sid);
   const ticket = crypto.randomBytes(24).toString('hex');
-  s.loginTicket = { hash: sha(ticket), until: Date.now() + 5 * 60000, enroll, secret: enroll ? newSecret() : null };
+  s.loginTicket = { ...binding(req), hash: sha(ticket), until: Date.now() + 5 * 60000, enroll, secret: enroll ? newSecret() : null };
   db.save();
   if (!enroll) return { step: 'code', ticket };
   const label = encodeURIComponent(`Quote Desk:${a.email}`);
   const otpauth = `otpauth://totp/${label}?secret=${s.loginTicket.secret}&issuer=${encodeURIComponent('Quote Desk')}&algorithm=SHA1&digits=6&period=30`;
   const QR = require('qrcode');
-  return { step: 'enroll', ticket, secret: s.loginTicket.secret, qr: await QR.toString(otpauth, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }) };
+  return { step: 'enroll', ticket, qr: await QR.toString(otpauth, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }) };
 }
 
 // Step 2: the 6-digit code. On success creates the session cookie.
@@ -159,19 +169,19 @@ function loginCode(body, req, res) {
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
   const t = s.loginTicket;
   const given = Buffer.from(sha(String(body.ticket || '')));
-  if (!t || Date.now() > t.until || !crypto.timingSafeEqual(given, Buffer.from(t.hash))) throw bad('Login timed out. Enter your password again.', 401);
+  if (!t || !matchesBinding(t, req) || Date.now() > t.until || !crypto.timingSafeEqual(given, Buffer.from(t.hash))) throw bad('Login timed out. Enter your password again.', 401);
   let a = adminRecord();
   const secret = t.enroll ? t.secret : a.totpSecret;
   const step = checkTotp(secret, body.code, t.enroll ? -1 : a.lastStep ?? -1);
   if (step == null) throw fail(s, req, 'Wrong authenticator code');
   if (a.bootstrap) { a = { email: a.email, passHash: hashPassword(process.env.ADMIN_PASSWORD), createdAt: new Date().toISOString() }; audit('admin_created', `Admin account created for ${a.email}`, req); }
-  if (t.enroll) { a.totpSecret = secret; a.totpSince = new Date().toISOString(); audit('2fa_enrolled', 'Two-factor authentication turned on', req); }
+  if (t.enroll) { s.sessions = []; a.totpSecret = secret; a.totpSince = new Date().toISOString(); audit('2fa_enrolled', 'Two-factor authentication turned on', req); }
   a.lastStep = step;
   s.admin = a;
   s.loginTicket = null;
   s.loginFails = null;
   const token = crypto.randomBytes(32).toString('hex');
-  s.sessions = [...(s.sessions || []).filter((x) => x.until > Date.now()), { hash: sha(token), until: Date.now() + SESSION_HOURS * 3600000, at: new Date().toISOString(), ip: clientIp(req) }].slice(-20);
+  s.sessions = [...(s.sessions || []).filter((x) => x.until > Date.now()), { ...binding(req), hash: sha(token), until: Date.now() + SESSION_HOURS * 3600000, at: new Date().toISOString(), ip: clientIp(req) }].slice(-20);
   audit('login', 'Signed in', req);
   db.save();
   setCookie(req, res, token, SESSION_HOURS * 3600);
@@ -179,8 +189,8 @@ function loginCode(body, req, res) {
 }
 
 function setCookie(req, res, value, maxAge) {
-  const secure = String(req.headers['x-forwarded-proto'] || '').startsWith('https') ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
+  const secure = (process.env.VERCEL || req.socket?.encrypted || String(req.headers['x-forwarded-proto'] || '') === 'https') ? '; Secure' : '';
+  res.appendHeader('Set-Cookie', `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
 }
 const cookieOf = (req) => (String(req.headers.cookie || '').match(new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`)) || [])[1];
 
@@ -190,8 +200,15 @@ function sessionOf(req) {
   if (!token) return null;
   const s = db.load();
   const h = sha(token);
-  const hit = (s.sessions || []).find((x) => x.hash === h && x.until > Date.now());
+  const hit = (s.sessions || []).find((x) => matchesBinding(x, req) && x.hash === h && x.until > Date.now());
   return hit && s.admin ? s.admin.email : null;
+}
+
+// Expire stale, unrecognized or differently bound admin cookies as well (e.g. shared browser).
+function endBrowserSession(req, res) {
+  const token = cookieOf(req);
+  if (token && db.load().sessions.some(s => s.hash === sha(token))) logout(req, res);
+  else setCookie(req, res, '', 0);
 }
 
 function logout(req, res, all = false) {
@@ -225,7 +242,59 @@ function changePassword(body, req) {
   requireCode(body.code, req, 'change the password');
   a.passHash = hashPassword(pw);
   a.passChangedAt = new Date().toISOString();
+  const s = db.load();
+  const current = sha(cookieOf(req) || '');
+  s.sessions = (s.sessions || []).filter(session => session.hash === current);
+  s.loginTicket = null;
   audit('password', 'Password changed', req);
+  db.save();
+}
+
+// Keep the existing factor active until the owner proves possession of the replacement.
+async function beginRotation(body, req) {
+  const s = db.load();
+  if (!checkPassword(body.current, s.admin.passHash)) throw bad('Current admin password is not correct');
+  requireCode(body.code, req, 'replace the authenticator');
+  const secret = newSecret();
+  s.rotation = { secret, session: sha(cookieOf(req)), ...binding(req), until: Date.now() + 300000 };
+  db.save();
+  const label = encodeURIComponent(`Quote Desk:${s.admin.email}`);
+  const uri = `otpauth://totp/${label}?secret=${secret}&issuer=Quote%20Desk&algorithm=SHA1&digits=6&period=30`;
+  return { qr: await require('qrcode').toString(uri, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }) };
+}
+function completeRotation(body, req, res) {
+  const s = db.load(), pending = s.rotation;
+  if (!pending || pending.session !== sha(cookieOf(req)) || !matchesBinding(pending, req) || pending.until < Date.now()) {
+    throw bad('Replacement timed out. Start again.');
+  }
+  if (lockedOut(s)) throw bad('Too many attempts. Try again later.');
+  const step = checkTotp(pending.secret, body.code);
+  if (step == null) {
+    fail(s, req, 'Incorrect verification for replacement authenticator');
+    throw bad('Enter the code from the new authenticator entry');
+  }
+  s.admin.totpSecret = pending.secret;
+  s.admin.totpSince = new Date().toISOString();
+  s.admin.lastStep = step;
+  s.rotation = null;
+  s.loginTicket = null;
+  s.loginFails = null;
+  audit('2fa_enrolled', 'Authenticator replaced; previous admin sessions revoked', req);
+  logout(req, res, true);
+}
+
+function changeEmail(body, req) {
+  const s = db.load(), a = s.admin;
+  if (!checkPassword(body.current, a.passHash)) throw bad('Current admin password is not correct');
+  const next = String(body.next || '').trim().toLowerCase();
+  if (next.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(next)) throw bad('Enter a valid admin email');
+  if (next === req.account?.email) throw bad('Choose a different email from your normal account');
+  requireCode(body.code, req, 'change the admin email');
+  a.email = next;
+  const current = sha(cookieOf(req) || '');
+  s.sessions = s.sessions.filter(session => session.hash === current);
+  s.loginTicket = null;
+  audit('settings', 'Admin sign-in email changed', req);
   db.save();
 }
 
@@ -234,6 +303,6 @@ const fromApp = (req) => req.method === 'GET' || req.headers['x-requested-with']
 
 module.exports = {
   sanitize, cleanLine, cleanText, csvCell, bad,
-  configured, loginPassword, loginCode, sessionOf, logout, requireCode, changePassword, audit, fromApp, clientIp,
+  beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
   _totp: { hotp, checkTotp, base32, unbase32 },
 };

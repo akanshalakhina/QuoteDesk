@@ -21,7 +21,8 @@ const FORMAT = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@(?=.{4,253}$)([a-z0-9](?:[a-
 const cache = new Map();
 
 async function domainTakesMail(domain) {
-  if (cache.has(domain)) return cache.get(domain);
+  const hit = cache.get(domain);
+  if (hit && hit.until > Date.now()) return hit.value;
   const timeout = new Promise((ok) => setTimeout(() => ok('unknown'), 3000));
   const look = (async () => {
     try {
@@ -37,7 +38,10 @@ async function domainTakesMail(domain) {
     }
   })();
   const r = await Promise.race([look, timeout]);
-  if (r !== 'unknown') cache.set(domain, r);
+  if (r !== 'unknown') {
+    if (cache.size >= 4096) cache.delete(cache.keys().next().value);
+    cache.set(domain, { value: r, until: Date.now() + 3600000 });
+  }
   return r;
 }
 

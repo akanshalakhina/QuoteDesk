@@ -142,7 +142,8 @@ function verifyClaim(q, body) {
   const r = (q.payRequests || []).find((x) => x.id === String(body.requestId || ''));
   if (!r || r.status !== 'claimed') throw bad('Nothing to verify for this payment');
   if (body.approve) {
-    const amount = Math.min(r.amount, balanceOf(q));
+    if (r.amount > balanceOf(q)) throw bad('Balance changed. Reconcile this payment with your bank before recording it.');
+    const amount = r.amount;
     recordPayment(q, { amount, mode: 'UPI', ref: r.utr, by: 'client', requestId: r.id });
     r.status = 'paid'; r.paidAt = now();
   } else {
@@ -153,26 +154,56 @@ function verifyClaim(q, body) {
 }
 
 // Razorpay webhook: qr_code.credited (and payment.captured with our notes) confirm the payment automatically
-function razorpayWebhook(raw, headers) {
+async function razorpayWebhook(raw, headers) {
   if (!RZP_WEBHOOK) throw bad('RAZORPAY_WEBHOOK_SECRET is not set', 401);
   const sig = String(headers['x-razorpay-signature'] || '');
   const want = crypto.createHmac('sha256', RZP_WEBHOOK).update(raw).digest('hex');
-  if (sig.length !== want.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) throw bad('Signature does not match', 401);
+  if (!/^[a-f0-9]{64}$/.test(sig) || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want))) throw bad('Signature does not match', 401);
   const evt = JSON.parse(raw);
   const pay = evt.payload?.payment?.entity;
   const qrc = evt.payload?.qr_code?.entity;
   if (!pay || !['qr_code.credited', 'payment.captured'].includes(evt.event)) return { ignored: evt.event };
-  const notes = qrc?.notes || pay.notes || {};
-  const q = db.load().quotes.find((x) => x.id === notes.quote_id || (x.payRequests || []).some((r) => r.gatewayId && r.gatewayId === qrc?.id));
-  if (!q) return { ignored: 'no matching invoice' };
-  if ((q.payments || []).some((p) => p.gatewayId === pay.id)) return { duplicate: true };
-  const r = (q.payRequests || []).find((x) => x.id === notes.request_id || (qrc && x.gatewayId === qrc.id));
-  const amount = Math.min(Math.round(pay.amount / 100), balanceOf(q));
-  if (amount <= 0) return { ignored: 'already fully paid' };
-  recordPayment(q, { amount, mode: 'Razorpay', ref: pay.acquirer_data?.rrn || pay.id, by: 'razorpay', requestId: r?.id || null, gatewayId: pay.id });
-  if (r) { r.status = 'paid'; r.paidAt = now(); }
+  const notes = { ...pay.notes, ...qrc?.notes };
+  const quotes = db.load().quotes;
+  if (!pay.id || typeof pay.id !== 'string') return { ignored: 'missing payment identity' };
+  if (quotes.some(q => q.payments?.some(p => p.gatewayId === pay.id))) return { duplicate: true };
+  const q = qrc?.id
+    ? quotes.find(q => q.payRequests?.some(r => r.gatewayId === qrc.id))
+    : quotes.find(q => q.id === notes.quote_id);
+  if (!q?.invoiceNumber) return { ignored: 'no matching invoice' };
+  const r = q.payRequests?.find(r => qrc?.id ? r.gatewayId === qrc.id : r.id === notes.request_id);
+  function reconcile(reason) {
+    // Keep an operator-visible exception rather than silently booking the wrong amount.
+    const event = (q.events ||= []).find(e => e.gatewayId === pay.id && e.type === 'held');
+    if (!event) {
+      q.events.push({ at: now(), type: 'held', gatewayId: pay.id, text: `Payment needs bank reconciliation: ${reason}` });
+      db.save();
+    }
+    return { review: true };
+  }
+  if (!r?.gatewayId || r.gateway !== 'razorpay' || (notes.quote_id && notes.quote_id !== q.id) ||
+      (notes.request_id && notes.request_id !== r.id)) return reconcile('request does not match');
+  const validCharge = p => p?.id === pay.id && p.status === 'captured' && p.currency === 'INR' &&
+    Number.isSafeInteger(p.amount) && p.amount > 0 && p.amount === r.amount * 100;
+  if (!validCharge(pay)) return reconcile('capture, currency or amount does not match');
+  if (!qrc?.id) {
+    // Notes locate a candidate; the provider, not the notes, proves QR ownership.
+    if (!RZP_ID || !RZP_SECRET) return reconcile('QR lookup not configured');
+    const response = await fetch(`https://api.razorpay.com/v1/payments/qr_codes/${encodeURIComponent(r.gatewayId)}/payments`, {
+      redirect: 'error', signal: AbortSignal.timeout(10000),
+      headers: { Authorization: 'Basic ' + Buffer.from(`${RZP_ID}:${RZP_SECRET}`).toString('base64') },
+    });
+    if (!response.ok) throw bad('Payment provider lookup unavailable', 502);
+    const list = await response.json();
+    if (!Array.isArray(list.items) || !list.items.some(validCharge)) return reconcile('QR association not confirmed');
+  }
+  if (quotes.some(q => q.payments?.some(p => p.gatewayId === pay.id))) return { duplicate: true };
+  if (r.status === 'paid' || r.amount > balanceOf(q)) return reconcile('already credited or balance changed');
+  const amount = r.amount;
+  recordPayment(q, { amount, mode: 'Razorpay', ref: pay.acquirer_data?.rrn || pay.id, by: 'razorpay', requestId: r.id, gatewayId: pay.id });
+  r.status = 'paid'; r.paidAt = now();
   db.save();
   return { ok: true, invoice: q.invoiceNumber, amount };
 }
 
-module.exports = { settings, schedule, nextDue, balanceOf, refresh, recordPayment, createRequest, view, claim, verifyClaim, razorpayWebhook, gateway, MODES, UPI_ID, normUtr };
+module.exports = { settings, schedule, nextDue, balanceOf, refresh, recordPayment, createRequest, view, claim, verifyClaim, razorpayWebhook, gateway, MODES, UPI_ID, normUtr, utrTaken };

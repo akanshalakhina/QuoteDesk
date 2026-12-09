@@ -9,6 +9,7 @@ const { price } = require('./src/pricing');
 const invoice = require('./src/invoice');
 const intake = require('./src/intake');
 const sec = require('./src/security');
+const accounts = require('./src/accounts');
 const pay = require('./src/payments');
 const { checkEmail, suppress } = require('./src/emailcheck');
 
@@ -19,7 +20,7 @@ const ALERT_MIN = 40;    // ping the owner
 const ESCALATE_MIN = 55; // escalate to team lead
 
 // Every response first writes pending changes to storage (Redis on Vercel)
-const SECURE = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()' };
+const SECURE = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()' };
 const json = async (res, code, body) => { await db.flush(); res.writeHead(code, { ...SECURE, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); };
 // Server-made pages: only our own inline scripts run (each gets this response's nonce); all client data is escaped
 const html = async (res, code, body) => {
@@ -30,19 +31,51 @@ const html = async (res, code, body) => {
   res.end(body.replace(/<script>/g, `<script nonce="${nonce}">`));
 };
 // Public address of this app, used in the links inside client emails
-const baseUrl = (req) => (process.env.PUBLIC_URL || `${(req.headers['x-forwarded-proto'] || 'http').split(',')[0]}://${req.headers['x-forwarded-host'] || req.headers.host}`).replace(/\/$/, '');
+// Request headers describe a caller, not a trusted destination for bearer links.
+function baseUrl() {
+  const deployment = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
+  const configured = process.env.PUBLIC_URL || (deployment ? `https://${deployment}` : '');
+  if (!configured && process.env.VERCEL) throw new Error('No trusted deployment origin');
+  const u = new URL(configured || `http://localhost:${PORT}`);
+  const local = !process.env.VERCEL && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  if ((u.protocol !== 'https:' && !(local && u.protocol === 'http:')) || u.username || u.password || u.pathname !== '/' || u.search || u.hash) {
+    throw new Error('Invalid canonical origin');
+  }
+  return u.origin;
+}
 const tokenOf = (q) => (q.token ||= crypto.randomBytes(16).toString('hex'));
 const clientLinks = (q, base) => ({
   accept: `${base}/api/public/accept/${q.id}?t=${tokenOf(q)}`,
   view: `${base}/api/public/doc/${q.id}?t=${tokenOf(q)}`,
   pay: `${base}/api/public/pay/${q.id}?t=${tokenOf(q)}`,
 });
-const readBody = (req) => new Promise((ok, bad) => {
-  let s = ''; req.on('data', (c) => { s += c; if (s.length > 1e6) req.destroy(); });
-  req.on('end', () => { try { ok(sec.sanitize(s ? JSON.parse(s) : {}) || {}); } catch (e) { bad(Object.assign(new Error('Invalid JSON body'), { code: 400 })); } });
-});
+// Count bytes before decoding so split UTF-8 characters remain intact for signatures.
+function readBytes(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let bytes = 0;
+    req.on('error', () => reject(Object.assign(new Error('Request interrupted'), { code: 400 })));
+    req.on('aborted', () => reject(Object.assign(new Error('Request interrupted'), { code: 400 })));
+    req.on('data', chunk => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (bytes > limit) {
+        chunks.length = 0;
+        reject(Object.assign(new Error('Request too large'), { code: 413 }));
+      } else chunks.push(buf);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
+}
 const bad = (msg) => Object.assign(new Error(msg), { code: 400 });
-const readRaw = (req) => new Promise((ok) => { let s = ''; req.on('data', (c) => { s += c; if (s.length > 2e6) req.destroy(); }); req.on('end', () => ok(s)); });
+async function readBody(req) {
+  const raw = await readBytes(req, 1000000);
+  let body;
+  try { body = JSON.parse(raw || '{}'); } catch { throw bad('Invalid JSON body'); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('Expected a JSON object');
+  return sec.sanitize(body);
+}
+const readRaw = req => readBytes(req, 2000000);
 // Our own sender address, so a bounce or auto-reply to our emails is never quoted
 const OWN_FROM = (String(process.env.EMAIL_FROM || '').match(/<([^>]+)>/)?.[1] || process.env.EMAIL_FROM || 'onboarding@resend.dev').toLowerCase();
 const findQuote = (id) => db.load().quotes.find((q) => q.id === id);
@@ -85,7 +118,7 @@ function validItems(items, rc) {
   return items.filter((i) => ids.has(i.id)).map((i) => ({ id: i.id, qty: Math.max(0, Math.round(Number(i.qty) || 0)) })).filter((i) => i.qty > 0);
 }
 
-async function createQuote(body, base) {
+async function createQuote(body, base, accountKey = null) {
   const t0 = Date.now();
   const rc = db.getRateCard();
   const name = sec.cleanLine(body.name, 80);
@@ -110,6 +143,7 @@ async function createQuote(body, base) {
   const q = {
     id: Math.random().toString(36).slice(2, 10),
     number: db.nextQuoteNumber(),
+    ...(accountKey ? { accountKey } : {}),
     createdAt: now(),
     client: { name, email, company: sec.cleanLine(body.company, 120), returning: !!body.returning },
     source: ['form', 'call', 'email', 'whatsapp', 'manual'].includes(body.source) ? body.source : 'form',
@@ -228,9 +262,12 @@ async function acceptQuote(q, by, base) {
   q.invoiceNumber = db.nextInvoiceNumber();
   log(q, 'accepted', by === 'client' ? `Client accepted from the email. Tax invoice ${q.invoiceNumber} created` : `Marked accepted. Tax invoice ${q.invoiceNumber} created`);
   await emailInvoice(q, base);
+  db.save();
 }
 async function emailInvoice(q, base) {
   try {
+    const check = await checkEmail(q.client.email);
+    if (!check.ok) throw bad(check.reason);
     q.invoiceDelivery = await invoice.sendInvoiceEmail(q, clientLinks(q, base));
     log(q, 'sent', `Tax invoice ${q.invoiceNumber} emailed to ${q.client.email}`);
   } catch (e) {
@@ -245,7 +282,9 @@ async function quoteAction(q, action, req, base) {
     if (!q.client.email) throw bad('Add the client email before sending');
     if (!q.pricing.lines.some((l) => !l.overhead)) throw bad('Add at least one item before sending');
     await sendQuote(q, 'reviewer', base);
-    learn(q.text, q.extraction.items, q.extraction.complexity, q.extraction.urgency); // the approved scope feeds the cache
+    if (!q.extraction.custom?.length && !q.extraction.unmatched?.length) {
+      learn(q.text, q.extraction.items, q.extraction.complexity, q.extraction.urgency);
+    } // A catalogue-only cache entry must never represent a manually priced exception.
   } else if (action === 'accept') {
     if (q.status !== 'sent') throw bad('Only a sent quotation can be accepted');
     await acceptQuote(q, 'team', base);
@@ -259,7 +298,8 @@ async function quoteAction(q, action, req, base) {
     if (!Number.isFinite(amount) || amount <= 0) throw bad('Enter the amount received');
     if (amount > pay.balanceOf(q)) throw bad(`That is more than the balance due of ₹${pay.balanceOf(q).toLocaleString('en-IN')}`);
     const ref = sec.cleanLine(b.ref, 40);
-    if (ref && pay.normUtr(ref) && db.load().quotes.some((x) => (x.payments || []).some((y) => y.ref === pay.normUtr(ref)))) throw bad(`Transaction ID ${pay.normUtr(ref)} is already recorded`);
+    if (!pay.MODES.includes(b.mode || 'UPI')) throw bad('Choose how the money was paid');
+    if (ref && pay.utrTaken(ref)) throw bad('Transaction ID is already recorded or awaiting verification');
     if (q.status === 'sent') await acceptQuote(q, 'payment', base);
     pay.recordPayment(q, { amount, mode: b.mode || 'UPI', ref, date: b.date, by: 'team' });
   } else if (action === 'qr') { // dashboard: show the client a payment QR (on a call, or in the office)
@@ -339,7 +379,7 @@ async function intakeRoute(req, res, p, url, base) {
   // Generic forwarder: POST {from, subject, text|html} with header x-intake-secret
   // Razorpay payment webhook: confirms QR payments automatically by transaction
   if (p === '/api/payments/razorpay' && req.method === 'POST') {
-    await json(res, 200, pay.razorpayWebhook(await readRaw(req), req.headers));
+    await json(res, 200, await pay.razorpayWebhook(await readRaw(req), req.headers));
     return true;
   }
   if (p === '/api/intake/email' && req.method === 'POST') {
@@ -366,7 +406,7 @@ async function publicRoute(req, res, p, url, base) {
   if (!m) return false;
   const q = findQuote(m[2]);
   const t = url.searchParams.get('t') || '';
-  const ok = q && q.token && t.length === q.token.length && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(q.token));
+  const ok = q && q.token && /^[a-f0-9]{32}$/.test(t) && /^[a-f0-9]{32}$/.test(q.token) && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(q.token));
   const { esc, inr, clientPage } = invoice;
   if (!ok) { await html(res, 404, clientPage('Link not valid', '<div class=card><h1>This link is not valid</h1><p class=muted>Please use the latest email we sent you, or reply to it and we will help.</p></div>')); return true; }
   if (m[1] === 'doc') { await html(res, 200, invoice.render(q, clientLinks(q, base))); return true; }
@@ -456,6 +496,9 @@ async function adminRoute(req, res, p) {
     db.save();
     await json(res, 200, adminView()); return true;
   }
+  if (p === '/api/admin/2fa/start' && req.method === 'POST') { await json(res, 200, await sec.beginRotation(await readBody(req), req)); return true; }
+  if (p === '/api/admin/2fa/confirm' && req.method === 'POST') { sec.completeRotation(await readBody(req), req, res); await json(res, 200, { ok: true }); return true; }
+  if (p === '/api/admin/email' && req.method === 'POST') { sec.changeEmail(await readBody(req), req); await json(res, 200, { ok: true }); return true; }
   if (p === '/api/admin/password' && req.method === 'POST') { sec.changePassword(await readBody(req), req); await json(res, 200, { ok: true }); return true; }
   if (p === '/api/admin/logout-all' && req.method === 'POST') { sec.logout(req, res, true); await json(res, 200, { ok: true }); return true; }
   return false;
@@ -483,52 +526,103 @@ function historyCsv() {
 
 // Public enquiry form: a few per visitor per hour, so bots cannot burn the AI quota
 const hits = new Map();
+let lastSweep = 0;
 function rateLimit(req, max = 5) {
   const ip = sec.clientIp(req), t = Date.now();
+  if (t - lastSweep >= 60000) {
+    for (const [key, times] of hits) if (t - times[times.length - 1] >= 3600000) hits.delete(key);
+    lastSweep = t;
+  }
+  if (!hits.has(ip) && hits.size >= 10000) throw Object.assign(new Error('Enquiries are temporarily busy'), { code: 429 });
   const list = (hits.get(ip) || []).filter((x) => t - x < 3600000);
   if (list.length >= max) throw Object.assign(new Error('Too many enquiries from this connection. Please try again in an hour or email us.'), { code: 429 });
   list.push(t); hits.set(ip, list);
 }
 
 async function handler(req, res) {
-  const url = new URL(req.url, 'http://x');
-  const p = url.pathname;
-  const base = baseUrl(req);
   try {
+    const url = new URL(req.url, 'http://x');
+    const p = url.pathname;
+    const base = baseUrl();
     if (p.startsWith('/api/')) { await db.init(); invoice.applySettings(db.load().settings.company); }
     if (await publicRoute(req, res, p, url, base)) return;
     if (await intakeRoute(req, res, p, url, base)) return;
-    // Login (public) -- everything after this needs a signed-in admin
-    if (p === '/api/auth/me') { const who = sec.sessionOf(req); return json(res, who ? 200 : 401, { email: who, configured: sec.configured() }); }
-    if (p === '/api/auth/login' && req.method === 'POST') return json(res, 200, await sec.loginPassword(await readBody(req), req));
-    if (p === '/api/auth/verify' && req.method === 'POST') return json(res, 200, sec.loginCode(await readBody(req), req, res));
-    if (p === '/api/auth/logout' && req.method === 'POST') { sec.logout(req, res); return json(res, 200, { ok: true }); }
+    // Normal accounts and elevated administration are independent trust boundaries.
+    if (p === '/api/account/start' && req.method === 'GET') {
+      const method = url.searchParams.get('method');
+      if (!['google', 'email', 'signup'].includes(method)) throw bad('Choose a sign-in method');
+      return await accounts.start(res, base, method);
+    }
+    if (p === '/api/account/callback' && req.method === 'GET') return await accounts.callback(req, res, url, base, () => sec.endBrowserSession(req, res));
+    if (p.startsWith('/api/')) req.account = await accounts.current(req);
+    if (p === '/api/account/me' && req.method === 'GET') {
+      return await json(res, 200, { configured: accounts.configured(), signedIn: !!req.account,
+        email: req.account?.email || null, canOpenAdmin: accounts.owner(req.account),
+        adminOpen: (!req.account || accounts.owner(req.account)) && !!sec.sessionOf(req) });
+    }
+    if (p === '/api/account/logout' && req.method === 'POST' && sec.fromApp(req)) {
+      sec.endBrowserSession(req, res);
+      accounts.clear(res, base);
+      return await json(res, 200, { ok: true });
+    }
+    if (p === '/api/account/enquiries' && ['GET', 'POST'].includes(req.method)) {
+      if (!req.account) return await json(res, 401, { error: 'Please sign in' });
+      const key = accounts.accountKey(req.account);
+      if (req.method === 'GET') {
+        const rows = db.load().quotes.filter(q => q.accountKey === key).map(q => ({
+          number: q.number, invoice: q.invoiceNumber || null, status: q.status, at: q.createdAt,
+          total: ['sent', 'accepted', 'paid'].includes(q.status) ? q.pricing.total : null,
+          paid: q.invoiceNumber ? q.paidAmount || 0 : null,
+          links: q.token && ['sent', 'accepted', 'paid'].includes(q.status) ? clientLinks(q, base) : null,
+        }));
+        return await json(res, 200, rows);
+      }
+      if (!sec.fromApp(req)) return await json(res, 403, { error: 'Request blocked' });
+      const b = await readBody(req);
+      rateLimit(req);
+      const q = await createQuote({ name: b.name, company: b.company, text: b.text, email: req.account.email,
+        source: 'form', strictEmail: true }, base, key);
+      return await json(res, 201, { number: q.number });
+    }
     if (p.startsWith('/api/')) {
-      if (!sec.sessionOf(req)) return json(res, 401, { error: 'Please sign in' });
-      if (!sec.fromApp(req)) return json(res, 403, { error: 'Request blocked' });
+      // A customer login is not an administrator identity. Direct admin login is
+      // independent of Auth0, but all private routes still require a verified admin session.
+      if (req.account && !accounts.owner(req.account)) return await json(res, 403, { error: 'Administrator access required' });
+      if (!sec.fromApp(req)) return await json(res, 403, { error: 'Request blocked' });
+    }
+    if (p === '/api/auth/me') { const who = sec.sessionOf(req); return await json(res, who ? 200 : 401, { email: who, configured: sec.configured() }); }
+    if (p === '/api/auth/login' && req.method === 'POST') return await json(res, 200, await sec.loginPassword(await readBody(req), req));
+    if (p === '/api/auth/verify' && req.method === 'POST') return await json(res, 200, sec.loginCode(await readBody(req), req, res));
+    if (p === '/api/auth/logout' && req.method === 'POST' && sec.fromApp(req)) {
+      if (sec.sessionOf(req)) sec.logout(req, res);
+      return await json(res, 200, { ok: true });
+    }
+    if (p.startsWith('/api/')) {
+      if (!sec.sessionOf(req)) return await json(res, 401, { error: 'Please sign in' });
+      if (!sec.fromApp(req)) return await json(res, 403, { error: 'Request blocked' });
     }
     if (await adminRoute(req, res, p)) return;
-    if (p === '/api/history' && req.method === 'GET') return json(res, 200, history());
+    if (p === '/api/history' && req.method === 'GET') return await json(res, 200, history());
     if (p === '/api/history.csv' && req.method === 'GET') {
       await db.flush();
       res.writeHead(200, { ...SECURE, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="sales-history-${new Date().toISOString().slice(0, 10)}.csv"`, 'Cache-Control': 'no-store' });
       return res.end('\uFEFF' + historyCsv());
     }
-    if (p === '/api/inquiries' && req.method === 'POST') return json(res, 201, withSla(await createQuote(await readBody(req), base)));
-    if (p === '/api/quotes' && req.method === 'GET') return json(res, 200, db.load().quotes.map(withSla));
-    if (p === '/api/stats') return json(res, 200, stats());
+    if (p === '/api/inquiries' && req.method === 'POST') return await json(res, 201, withSla(await createQuote(await readBody(req), base)));
+    if (p === '/api/quotes' && req.method === 'GET') return await json(res, 200, db.load().quotes.map(withSla));
+    if (p === '/api/stats') return await json(res, 200, stats());
     if (p === '/api/price' && req.method === 'POST') { // live estimate, nothing saved
       const b = await readBody(req); const rc = db.getRateCard();
-      return json(res, 200, price({ items: validItems(b.items, rc), complexity: ['low', 'medium', 'high'].includes(b.complexity) ? b.complexity : 'medium', urgency: b.urgency === 'rush' ? 'rush' : 'normal', returning: !!b.returning }, rc));
+      return await json(res, 200, price({ items: validItems(b.items, rc), complexity: ['low', 'medium', 'high'].includes(b.complexity) ? b.complexity : 'medium', urgency: b.urgency === 'rush' ? 'rush' : 'normal', returning: !!b.returning }, rc));
     }
-    if (p === '/api/ratecard' && req.method === 'GET') return json(res, 200, db.getRateCard());
-    if (p === '/api/ratecard' && req.method === 'PUT') return json(res, 200, updateRateCard(await readBody(req)));
+    if (p === '/api/ratecard' && req.method === 'GET') return await json(res, 200, db.getRateCard());
+    if (p === '/api/ratecard' && req.method === 'PUT') return await json(res, 200, updateRateCard(await readBody(req)));
     const m = p.match(/^\/api\/quotes\/(\w+)(?:\/([\w-]+))?$/);
     if (m) {
       const q = findQuote(m[1]);
-      if (!q) return json(res, 404, { error: 'Quote not found' });
+      if (!q) return await json(res, 404, { error: 'Quote not found' });
       const action = m[2];
-      if (!action && req.method === 'GET') return json(res, 200, withSla(q));
+      if (!action && req.method === 'GET') return await json(res, 200, withSla(q));
       if (!action && req.method === 'PUT') { // reviewer edits client, items, complexity or urgency -> reprice
         if (!['needs_review', 'ready'].includes(q.status)) throw bad('A sent quotation can no longer be edited');
         const b = await readBody(req);
@@ -550,29 +644,39 @@ async function handler(req, res) {
         const last = q.events?.[q.events.length - 1];
         if (!last || last.type !== 'edited') log(q, 'edited', 'Edited by reviewer');
         else last.at = now();
-        db.save(); return json(res, 200, withSla(q));
+        db.save(); return await json(res, 200, withSla(q));
       }
-      if (action === 'invoice') return html(res, 200, invoice.render(q));
+      if (action === 'invoice') return await html(res, 200, invoice.render(q));
       if (req.method === 'POST') {
         const r = await quoteAction(q, action, req, base);
-        if (r && typeof r === 'object') return json(res, 200, r);
-        if (r) return json(res, 200, withSla(q));
+        if (r && typeof r === 'object') return await json(res, 200, r);
+        if (r) return await json(res, 200, withSla(q));
       }
     }
-    if (p.startsWith('/api/')) return json(res, 404, { error: 'Not found' });
+    if (p.startsWith('/api/')) return await json(res, 404, { error: 'Not found' });
     // static frontend
     const file = path.join(FRONTEND, p === '/' ? 'index.html' : path.normalize(p).replace(/^([\\/])+/, ''));
     if (!file.startsWith(FRONTEND) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); return res.end('Not found'); }
     res.writeHead(200, { ...SECURE, 'Content-Type': (MIME[path.extname(file)] || 'text/plain') + '; charset=utf-8', 'Cache-Control': 'no-cache' });
     fs.createReadStream(file).pipe(res);
   } catch (e) {
-    if (![400, 401, 403, 429, 502].includes(e.code)) console.error(e);
-    json(res, [400, 401, 403, 429, 502].includes(e.code) ? e.code : 500, { error: [400, 401, 403, 429, 502].includes(e.code) ? e.message : 'Something went wrong on the server' }).catch(() => {});
+    const known = [400, 401, 403, 413, 429, 502].includes(e.code);
+    if (!known) console.error('Request failed:', e.name || 'Error');
+    if (!res.destroyed && !res.headersSent) {
+      // Error handling must finish even if storage cannot flush.
+      try {
+        await json(res, known ? e.code : 500, { error: known ? e.message : 'Something went wrong on the server' });
+      } catch {
+        res.writeHead(503, { ...SECURE, 'Cache-Control': 'no-store', 'Content-Type': 'application/json' });
+        res.end('{"error":"Storage unavailable"}');
+      }
+    }
   }
 }
 
-module.exports = handler; // used by api/index.js on Vercel
+const scopedHandler = (req, res) => db.requestScope(() => handler(req, res));
+module.exports = scopedHandler; // used by api/index.js on Vercel
 
 if (require.main === module) {
-  http.createServer(handler).listen(PORT, () => console.log(`Invoice automation running on http://localhost:${PORT}  (AI tier: ${aiAvailable() ? MODEL : 'off - rules + cache only'}, email: ${invoice.emailMode}, storage: ${db.storage})`));
+  http.createServer(scopedHandler).listen(PORT, () => console.log(`Invoice automation running on http://localhost:${PORT}  (AI tier: ${aiAvailable() ? MODEL : 'off - rules + cache only'}, email: ${invoice.emailMode}, storage: ${db.storage})`));
 }

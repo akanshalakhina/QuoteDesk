@@ -28,3 +28,6 @@ npm-debug.log*
 # OS files
 .DS_Store
 Thumbs.db
+
+# Disposable data created only by local security tests
+.audit-test-*/

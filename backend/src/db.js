@@ -6,6 +6,8 @@
 // init() before each request and flush() before answering.
 const fs = require('fs');
 const path = require('path');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { randomUUID } = require('node:crypto');
 
 const BUNDLED = path.join(__dirname, '..', 'data');
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : process.env.VERCEL ? '/tmp/invoice-data' : BUNDLED;
@@ -23,15 +25,26 @@ if (!useRedis && !fs.existsSync(RATECARD_FILE)) fs.copyFileSync(path.join(BUNDLE
 const empty = () => ({ quotes: [], cache: [], counters: { quote: 0, invoice: 0 }, aiUsage: { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, usd: 0 } });
 const bundledRateCard = () => JSON.parse(fs.readFileSync(path.join(BUNDLED, 'ratecard.json'), 'utf8'));
 
-let db = null;
-let rateCard = null;
-let dirtyDb = false;
-let dirtyRc = false;
+// In a warm serverless instance, concurrent handlers must not share dirty flags or snapshots.
+// Cross-instance writes still need a transactional ledger; this isolates memory only.
+const scope = new AsyncLocalStorage();
+const newState = () => ({ db: null, rateCard: null, dirtyDb: false, dirtyRc: false });
+const local = newState();
+const state = () => useRedis ? scope.getStore() : local;
+const requestScope = fn => useRedis ? scope.run(newState(), fn) : fn();
+function atomicJson(file, obj) {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
 
 async function redis(cmd) {
-  const r = await fetch(REDIS_URL, { method: 'POST', headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) });
+  if (new URL(REDIS_URL).protocol !== 'https:') throw new Error('Redis requires HTTPS');
+  const r = await fetch(REDIS_URL, { redirect: 'error', signal: AbortSignal.timeout(10000), method: 'POST', headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) });
   const out = await r.json().catch(() => ({}));
-  if (!r.ok || out.error) throw new Error(`Storage error: ${out.error || r.status}`);
+  if (!r.ok || out.error || !Object.hasOwn(out, 'result')) throw new Error(`Storage error: ${out.error || r.status}`);
   return out.result;
 }
 
@@ -50,11 +63,11 @@ function normalize(d) {
 
 // Load fresh data for this request. With Redis this always re-reads, since another instance may have written.
 async function init() {
-  dirtyDb = false; dirtyRc = false;
+  state().dirtyDb = false; state().dirtyRc = false;
   if (useRedis) {
     const [d, rc] = await Promise.all([redis(['GET', `${PREFIX}:db`]), redis(['GET', `${PREFIX}:ratecard`])]);
-    db = normalize(d ? JSON.parse(d) : empty());
-    rateCard = rc ? JSON.parse(rc) : bundledRateCard();
+    state().db = normalize(d ? JSON.parse(d) : empty());
+    state().rateCard = rc ? JSON.parse(rc) : bundledRateCard();
   } else {
     load();
   }
@@ -63,45 +76,45 @@ async function init() {
 async function flush() {
   if (!useRedis) return;
   const jobs = [];
-  if (dirtyDb) jobs.push(redis(['SET', `${PREFIX}:db`, JSON.stringify(db)]));
-  if (dirtyRc) jobs.push(redis(['SET', `${PREFIX}:ratecard`, JSON.stringify(rateCard)]));
-  dirtyDb = false; dirtyRc = false;
+  if (state().dirtyDb) jobs.push(redis(['SET', `${PREFIX}:db`, JSON.stringify(state().db)]));
+  if (state().dirtyRc) jobs.push(redis(['SET', `${PREFIX}:ratecard`, JSON.stringify(state().rateCard)]));
+  state().dirtyDb = false; state().dirtyRc = false;
   await Promise.all(jobs);
 }
 
 function load() {
-  if (db) return db;
-  try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
-  catch { db = empty(); }
-  return normalize(db);
+  if (state().db) return state().db;
+  try { state().db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
+  catch (err) { if (err.code !== 'ENOENT') throw err; state().db = empty(); }
+  return normalize(state().db);
 }
 function save() {
-  if (useRedis) { dirtyDb = true; return; }
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  if (useRedis) { state().dirtyDb = true; return; }
+  atomicJson(DB_FILE, state().db);
 }
 
 function getRateCard() {
-  if (useRedis) return JSON.parse(JSON.stringify(rateCard || bundledRateCard()));
+  if (useRedis) return JSON.parse(JSON.stringify(state().rateCard || bundledRateCard()));
   return JSON.parse(fs.readFileSync(RATECARD_FILE, 'utf8'));
 }
 function saveRateCard(rc) {
-  if (useRedis) { rateCard = rc; dirtyRc = true; return; }
-  fs.writeFileSync(RATECARD_FILE, JSON.stringify(rc, null, 2));
+  if (useRedis) { state().rateCard = rc; state().dirtyRc = true; return; }
+  atomicJson(RATECARD_FILE, rc);
 }
 
 function nextQuoteNumber() {
   load();
-  db.counters.quote += 1;
-  dirtyDb = true;
-  return `QT-${new Date().getFullYear()}-${String(db.counters.quote).padStart(4, '0')}`;
+  state().db.counters.quote += 1;
+  state().dirtyDb = true;
+  return `QT-${new Date().getFullYear()}-${String(state().db.counters.quote).padStart(4, '0')}`;
 }
 
 // Tax invoices get their own unbroken series, as GST requires
 function nextInvoiceNumber() {
   load();
-  db.counters.invoice += 1;
-  dirtyDb = true;
-  return `INV-${new Date().getFullYear()}-${String(db.counters.invoice).padStart(4, '0')}`;
+  state().db.counters.invoice += 1;
+  state().dirtyDb = true;
+  return `INV-${new Date().getFullYear()}-${String(state().db.counters.invoice).padStart(4, '0')}`;
 }
 
-module.exports = { init, flush, load, save, getRateCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };
+module.exports = { requestScope, init, flush, load, save, getRateCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };

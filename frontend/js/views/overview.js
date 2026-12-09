@@ -30,7 +30,6 @@ export async function overview(view) {
 
     <section class="card" style="margin-top:24px">
       <div class="sec-head"><h2>Payments</h2><a href="#history">Sales history</a></div>
-      ${!s.payments.upiSet && s.payments.gateway === 'upi' ? `<div class="notice" style="margin-bottom:12px">Add your UPI ID in <a href="#admin">Admin → Payments</a> so clients can pay invoices by QR.</div>` : ''}
       ${dues.length ? `<div class="rows">${dues.slice(0, 6).map((q) => `
         <a class="qrow" href="#quote-${esc(q.id)}"><span class="tag ${q.toVerify?.length ? 'warnt' : ''}">${q.toVerify?.length ? 'Verify' : 'Pending'}</span>
           <span><span class="qn">${esc(q.client.name)}</span><span class="qm">${esc(q.invoiceNumber)} · ${q.toVerify?.length ? `client reported ${inr(q.toVerify[0].amount)}, Txn ${esc(q.toVerify[0].utr)}` : `${esc((q.schedule || []).find((m) => m.status === 'due')?.label || '')} due · ${inr(q.paidAmount || 0)} of ${inr(q.pricing.total)} received`}</span></span>

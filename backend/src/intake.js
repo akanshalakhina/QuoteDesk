@@ -16,11 +16,12 @@ function verifySvix(raw, headers) {
   if (!WEBHOOK_SECRET) throw bad('RESEND_WEBHOOK_SECRET is not set', 401);
   const id = headers['svix-id'], ts = headers['svix-timestamp'], sig = headers['svix-signature'];
   if (!id || !ts || !sig) throw bad('Missing webhook signature', 401);
-  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) throw bad('Webhook timestamp too old', 401);
+  if (!/^\d{1,12}$/.test(ts) || Math.abs(Date.now() / 1000 - Number(ts)) > 300) throw bad('Webhook timestamp too old', 401);
   const key = Buffer.from(WEBHOOK_SECRET.replace(/^whsec_/, ''), 'base64');
   const expected = crypto.createHmac('sha256', key).update(`${id}.${ts}.${raw}`).digest();
   const ok = String(sig).split(' ').some((part) => {
-    const [, b64] = part.split(',');
+    const [version, b64] = part.split(',');
+    if (version !== 'v1') return false;
     const got = Buffer.from(b64 || '', 'base64');
     return got.length === expected.length && crypto.timingSafeEqual(got, expected);
   });
@@ -29,7 +30,7 @@ function verifySvix(raw, headers) {
 
 function checkSecret(headers, url) {
   const given = headers['x-intake-secret'] || url.searchParams.get('secret') || '';
-  if (!INTAKE_SECRET || given.length !== INTAKE_SECRET.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(INTAKE_SECRET))) throw bad('Wrong or missing intake secret', 401);
+  if (!INTAKE_SECRET || Buffer.byteLength(given) !== Buffer.byteLength(INTAKE_SECRET) || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(INTAKE_SECRET))) throw bad('Wrong or missing intake secret', 401);
 }
 
 // "Rohit Mehra <rohit@mehratraders.in>" -> { name, email }

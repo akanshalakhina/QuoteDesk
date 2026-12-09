@@ -9,7 +9,7 @@ const STOP = new Set('a an the and or of to for in on with is are be we i our my
 
 const normalize = (t) => t.toLowerCase().replace(/[^a-z0-9ऀ-ॿ\s-]/g, ' ').replace(/\s+/g, ' ').trim();
 const tokens = (t) => normalize(t).split(' ').filter((w) => w.length > 2 && !STOP.has(w));
-const hash = (t) => crypto.createHash('sha256').update(tokens(t).sort().join(' ')).digest('hex');
+const hash = (t) => crypto.createHash('sha256').update('ordered-v2:' + normalize(t).trim()).digest('hex');
 
 function tf(list) { const m = new Map(); for (const w of list) m.set(w, (m.get(w) || 0) + 1); return m; }
 function cosine(a, b) {
@@ -202,13 +202,17 @@ async function extract(text) {
   const h = hash(text);
   const vec = tf(tokens(text));
 
-  // L1 exact (same requirement text, any word order)
-  const exact = store.cache.find((e) => e.hash === h);
-  if (exact) { exact.hits = (exact.hits || 0) + 1; return { ...exact.extraction, source: 'cache-exact', similarity: 1 }; }
+  // L1 exact: retain small quantities, negations and word order. Older entries may only match L2.
+  // Legacy entries may contain a different client's words. Never reuse prose across clients,
+  // and never treat an unresolved scope as complete just by dropping its unmatched text.
+  const reusable = e => !e.extraction?.unmatched?.length && e.extraction?.items?.every(i => rc.catalog.some(c => c.id === i.id));
+  const exact = store.cache.find((e) => e.hash === h && reusable(e));
+  if (exact) { exact.hits = (exact.hits || 0) + 1; return { ...exact.extraction, summary: '', unmatched: [], source: 'cache-exact', similarity: 1 }; }
 
   // L2 similar requirement seen before -> reuse its item list, re-read quantities from this text
   let best = null, bestScore = 0;
   for (const e of store.cache) {
+    if (!reusable(e)) continue;
     const s = cosine(vec, new Map(Object.entries(e.tf)));
     if (s > bestScore) { bestScore = s; best = e; }
   }
@@ -217,7 +221,7 @@ async function extract(text) {
     best.hits = (best.hits || 0) + 1;
     const ruleQty = Object.fromEntries(rules.items.map((i) => [i.id, i.qty]));
     const items = best.extraction.items.map((i) => ({ ...i, qty: ruleQty[i.id] ?? i.qty }));
-    return { ...best.extraction, items, urgency: rules.urgency, source: 'cache-similar', similarity: +bestScore.toFixed(2) };
+    return { ...best.extraction, summary: '', unmatched: [], items, urgency: rules.urgency, source: 'cache-similar', similarity: +bestScore.toFixed(2) };
   }
 
   // AI reads every new brief when a key is set
@@ -242,7 +246,9 @@ async function extract(text) {
 
 function remember(h, vec, extraction, golden = false) {
   const store = db.load();
+  if (extraction.unmatched?.length) return;
   const { source, similarity, ...clean } = extraction;
+  clean.summary = '';
   const existing = store.cache.find((e) => e.hash === h);
   if (existing) { existing.extraction = clean; existing.golden = existing.golden || golden; return; }
   store.cache.push({ hash: h, tf: Object.fromEntries(vec), extraction: clean, golden, hits: 0, createdAt: new Date().toISOString() });
