@@ -60,15 +60,30 @@ async function personalPortal(root, account) {
     };
   }
 
+function guestEntry(root, note = 'Continue as a guest to request a quotation.') {
+  renderForm(root, `<h1>Quote Desk</h1><p class="muted">${esc(note)}</p>
+    <a class="primary block lg" href="/enquiry.html">Sign in</a>`);
+}
+
 export async function login(root, onDone) {
-  renderForm(root, `<h1>Sign in to Quote Desk</h1><p class="muted">Continue with your Google account. No QuoteDesk password needed.</p>
-    <div data-google aria-label="Google sign-in"></div>`);
+  // Public entry is a link, not a credential. Only a server-verified session opens private views.
+  const privateEntry = new URLSearchParams(globalThis.location?.search || '').get('access') === 'account';
+  if (privateEntry) {
+    renderForm(root, `<h1>Account sign in</h1><p class="muted">Verify your Google account to open your workspace.</p>
+      <div data-google aria-label="Google sign-in"></div>`);
+  } else {
+    guestEntry(root);
+  }
   try {
     const me = await api('/api/team/me', { keepSession: true });
     if (me.email && me.workspace === 'personal') return await personalPortal(root, me);
     if (me.email && me.workspace === 'team') { root.replaceChildren(); onDone(me); return; }
+    if (!privateEntry) return;
     const config = await api('/api/team/google/start', { method: 'POST', keepSession: true });
-    if (!config.configured) { error(root, 'Google sign-in is not configured yet. Please contact the owner.'); return; }
+    if (!config.configured) {
+      guestEntry(root, 'Private account access is unavailable. You can still continue as a guest.');
+      return;
+    }
     const sdk = await googleButtonSdk();
     sdk.initialize({ client_id: config.clientId, nonce: config.nonce, ux_mode: 'popup', auto_select: false,
       callback: async result => {
@@ -80,7 +95,7 @@ export async function login(root, onDone) {
       },
     });
     sdk.renderButton($('[data-google]', root), { type: 'standard', theme: 'outline', size: 'large', text: 'continue_with' });
-  } catch (ex) { error(root, ex.message); }
+  } catch (ex) { if (privateEntry) error(root, ex.message); }
 }
 
 export function adminLogin(root, onDone) {

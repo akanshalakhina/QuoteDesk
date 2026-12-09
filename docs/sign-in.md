@@ -1,6 +1,6 @@
 # QuoteDesk: Continue with Google
 
-One action on the welcome screen: **Continue with Google**. Every verified Google account can open a personal portal without approval, signup forms or a QuoteDesk password. Clients see only enquiries created under their signed Google identity, never records claimed by matching email. Approved internal users go directly to the shared read-only workspace. **Admin** still requires the separate administrator credentials and TOTP.
+The default welcome screen has one **Sign in** link to the public enquiry form. It does not require Google or create a private session. From the enquiry form choose **Open your private workspace** (or visit `/?access=account`) for verified account access. Existing verified sessions still open their workspace at `/`. The private entry offers **Continue with Google**. Every verified Google account can open a personal portal without approval, signup forms or a QuoteDesk password. Clients see only enquiries created under their signed Google identity, never records claimed by matching email. Approved internal users go directly to the shared read-only workspace. **Admin** still requires the separate administrator credentials and TOTP.
 
 ## Deployment
 

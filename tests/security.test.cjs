@@ -524,7 +524,7 @@ test('the welcome screen uses the Google button, does not unlock on click alone,
     initialize(options) { googleOptions = options; },
     renderButton(element, options) { googleRendered = !!element && options.text === 'continue_with'; },
   } } } };
-  global.location = { replace(path) { navigated = path === '/'; } };
+  global.location = { search: '?access=account', replace(path) { navigated = path === '/'; } };
   const controls = new Map();
   const host = { innerHTML: '', replaceChildren() { this.innerHTML = ''; }, querySelector(k) {
     if (!controls.has(k)) controls.set(k, {});
@@ -614,4 +614,26 @@ test('personal Google session renders the customer portal rather than the intern
     assert.match(host.innerHTML, /Request a quotation/);
     assert.doesNotMatch(host.innerHTML, /Open admin dashboard/);
   } finally { global.fetch = original; }
+});
+
+test('default Sign in is a single public enquiry link, with no Google flow or private session', async () => {
+  const { login } = await import('../frontend/js/views/login.js');
+  const priorFetch = global.fetch;
+  const root = { innerHTML: '' };
+  const calls = [];
+  try {
+    global.fetch = async url => {
+      calls.push(url);
+      return Response.json({ email: null, workspace: null, admin: false });
+    };
+    await login(root, () => assert.fail('Guest cannot unlock private workspace'));
+    assert.match(root.innerHTML, /href="\/enquiry.html">Sign in<\/a>/);
+    assert.equal((root.innerHTML.match(/<(?:button|a)\b/g) || []).length, 1);
+    assert.doesNotMatch(root.innerHTML, /Google sign-in is not configured|data-google/);
+    assert.deepEqual(calls, ['/api/team/me']);
+    const landing = await httpCall('/enquiry.html');
+    assert.equal(landing.status, 200);
+    assert.equal(landing.headers.get('set-cookie'), null);
+    assert.equal((await httpCall('/api/admin/settings')).status, 401);
+  } finally { global.fetch = priorFetch; }
 });
