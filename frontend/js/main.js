@@ -7,7 +7,7 @@ import { detail } from './views/detail.js';
 import { settings } from './views/settings.js';
 import { history } from './views/history.js';
 import { admin } from './views/admin.js';
-import { login, adminLogin } from './views/login.js';
+import { login, adminLogin, personalPortal } from './views/login.js';
 
 const view = $('#view');
 let rateCard = null;
@@ -22,7 +22,7 @@ $('#openNav').innerHTML = I.menu;
 $('#closeNav').innerHTML = I.x;
 $('#mNew').innerHTML = I.plus;
 $('[data-signout]').innerHTML = `${I.logout}Sign out`;
-$('[data-signout]').addEventListener('click', async () => { try { await api('/api/team/logout', { method: 'POST' }); location.replace('/'); } catch (ex) { toast(ex.message, 'err'); } });
+$('[data-signout]').addEventListener('click', async () => { if (team?.workspace === 'guest') { location.replace('/'); return; } try { await api('/api/team/logout', { method: 'POST' }); location.replace('/'); } catch (ex) { toast(ex.message, 'err'); } });
 
 const side = $('#side'), scrim = $('#scrim');
 const setNav = (open) => { side.classList.toggle('open', open); scrim.hidden = !open; };
@@ -49,11 +49,12 @@ onOffline((isOff) => {
   offline = isOff;
   $('#offline').hidden = !isOff;
   clearInterval(retry);
-  if (isOff) retry = setInterval(() => api('/api/stats').then(() => route(true)).catch(() => {}), 4000);
+  if (isOff && team?.workspace === 'team') retry = setInterval(() => api('/api/stats').then(() => route(true)).catch(() => {}), 4000);
 });
 
 // ---------- sidebar counts ----------
 async function refreshNav() {
+  if (team?.workspace !== 'team') return;
   try {
     const qs = await api('/api/quotes');
     const open = qs.filter(isDraft);
@@ -63,6 +64,28 @@ async function refreshNav() {
     c.classList.toggle('risk', risk);
     c.title = risk ? 'Some drafts are past the 40 minute alert' : '';
   } catch { /* offline banner covers it */ }
+}
+
+// Public navigation uses the real shell. Never request business data for a guest,
+// never imply that an unverified total is zero, and never mint a session here.
+function guestView(name) {
+  const pages = {
+    overview: ['Overview', 'Workspace totals and activity are visible to signed-in team members.'],
+    review: ['Review desk', 'Review reasons and suggested costs are private to the team.'],
+    quotes: ['Quotes', 'Quotations and invoices are private. Sign in to view the records you can access.'],
+    quote: ['Quote details', 'Use the link in your invoice email, or verify your account to view this record.'],
+    history: ['History', 'Sales history, payments and transaction references are private.'],
+    settings: ['Rate card', 'The service catalogue and pricing settings are available to verified team members.'],
+    admin: ['Admin', 'Verify your team account, then enter your admin credentials and authenticator code.'],
+    new: ['New quote', 'You can send an enquiry without an account. Creating team quotes requires admin access.'],
+  };
+  const [title, description] = pages[name] || pages.overview;
+  const metrics = ['Total quoted', 'Waiting for review', 'Payments received', 'Pending payments'];
+  const summary = name === 'overview' ? `<section class="stats" aria-label="Private overview totals">${metrics.map(label => `<div class="stat"><span class="k">${label}</span><span class="v" aria-hidden="true">—</span><span class="d">Private</span></div>`).join('')}</section>` : '';
+  view.innerHTML = `<div class="head"><div><h1>${title}</h1><p>Guest workspace</p></div></div>${summary}
+    <section class="card"><p>${description}</p><div class="actions"><a class="primary" href="/?access=account">Verify account</a>
+    <a class="btn" href="/enquiry.html">Request a quotation</a></div></section>`;
+  document.title = `${title} · Quote Desk`;
 }
 
 // ---------- router ----------
@@ -77,6 +100,22 @@ async function route(soft = false) {
   setNav(false);
   current = null;
   const y = window.scrollY;
+  if (team?.workspace === 'guest') {
+    guestView(name);
+    if (!soft) view.focus({ preventScroll: true });
+    return;
+  }
+  if (team?.workspace === 'personal') {
+    if (['overview', 'quotes', 'history', 'quote', 'new'].includes(name)) {
+      await personalPortal(view, team, name);
+    } else {
+      const title = NAV[name]?.[1] || 'Workspace';
+      view.innerHTML = `<div class="head"><div><h1>${esc(title)}</h1></div></div><section class="card"><p>This section is restricted to the internal team.</p><a class="btn" href="#overview">Back to my overview</a></section>`;
+    }
+    document.title = `${NAV[name]?.[1] || 'Quotes'} · Quote Desk`;
+    if (!soft) view.focus({ preventScroll: true });
+    return;
+  }
   if (!soft) view.innerHTML = '<div class="skel" style="width:30%;height:28px"></div><div class="skel" style="width:60%"></div>';
   try {
     if (!rateCard) rateCard = await api('/api/ratecard');
@@ -121,7 +160,10 @@ function locked() {
 function syncRole() {
   $('.newbtn').hidden = !team?.admin;
   $('#mNew').hidden = !team?.admin;
-  $('[data-who]').textContent = `${team.email} · ${team.admin ? 'Admin' : 'Team'}`;
+  const guest = team.workspace === 'guest';
+  $('[data-who]').textContent = guest ? 'Guest workspace' : `${team.email} · ${team.admin ? 'Admin' : team.workspace === 'team' ? 'Team' : 'My account'}`;
+  $('[data-signout]').innerHTML = `${I.logout}${guest ? 'Exit' : 'Sign out'}`;
+  if (guest) $('[data-count]').textContent = '';
 }
 function unlocked(me) {
   team = me;
@@ -135,7 +177,7 @@ locked();
 
 // keep clocks honest without re-rendering forms
 setInterval(() => {
-  if (locked.on) return;
+  if (locked.on || team?.workspace !== 'team') return;
   current?.tick?.();
   const name = (location.hash || '#overview').slice(1).split('-')[0];
   if (['overview', 'review', 'quotes', ''].includes(name) && !document.querySelector('input:focus') && !$('#dlg').open) route(true);

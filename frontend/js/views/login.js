@@ -22,7 +22,7 @@ async function googleButtonSdk() {
   return window.google.accounts.id;
 }
 
-async function personalPortal(root, account) {
+export async function personalPortal(root, account, page = 'quotes') {
     let records;
     try { records = await api('/api/account/enquiries', { keepSession: true }); }
     catch (ex) {
@@ -31,13 +31,23 @@ async function personalPortal(root, account) {
       error(root, ex.message);
       return;
     }
+    if (page === 'overview' || page === 'history') {
+      const invoices = records.filter(q => q.invoice);
+      const total = invoices.reduce((sum, q) => sum + q.total, 0);
+      const paid = invoices.reduce((sum, q) => sum + q.paid, 0);
+      const metrics = [['My enquiries', records.length], ['My invoices', invoices.length], ['Received', inr(paid)], ['Pending', inr(total - paid)]];
+      const rows = records.slice().sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).map(q =>
+        `<div class="qrow"><span>${esc(q.invoice || q.number)} · ${esc(q.status.replaceAll('_', ' '))}</span><span class="muted">${esc(new Date(q.at).toLocaleDateString('en-IN'))}</span></div>`).join('');
+      root.innerHTML = `<div class="head"><div><h1>${page === 'overview' ? 'Overview' : 'History'}</h1><p>Your workspace · ${esc(account.email)}</p></div><a class="btn" href="#quotes">My quotes</a></div>
+        ${page === 'overview' ? `<section class="stats">${metrics.map(([k, v]) => `<div class="stat"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join('')}</section>` : ''}
+        <section class="card"><h2>My enquiries</h2>${rows || '<p class="muted">No enquiries yet. Open My quotes to request a quotation.</p>'}</section>`;
+      return;
+    }
     const actions = q => q.links ? `<div class="actions">
       <a class="btn sm" href="${esc(q.links.view)}">View ${q.invoice ? 'invoice' : 'quote'}</a>
       ${q.status === 'sent' ? `<a class="btn sm" href="${esc(q.links.accept)}">Review and accept</a>` : ''}
       ${q.invoice && q.paid < q.total ? `<a class="btn sm" href="${esc(q.links.pay)}">Pay by UPI</a>` : ''}</div>` : '';
-    renderForm(root, `<h1>Your account</h1><p class="muted">Signed in as ${esc(account.email)}</p>
-      <div class="actions">
-      <button class="btn" data-out>Sign out</button></div>
+    root.innerHTML = `<div class="head"><div><h1>Quotes</h1><p>Your workspace · ${esc(account.email)}</p></div></div><section class="card">
       <h2>My enquiries</h2>${records.length ? records.map(q => `<section class="card"><b>${esc(q.invoice || q.number)}</b> · ${esc(q.status.replaceAll('_', ' '))}
       <p>${q.invoice ? `Total ${inr(q.total)} · Paid ${inr(q.paid)} · Pending ${inr(q.total - q.paid)}` : q.links ? `Quotation ${inr(q.total)}` : 'Waiting for review'}</p>${actions(q)}</section>`).join('')
       : '<p class="muted">No enquiries from this account yet. Earlier documents still open from their email links.</p>'}
@@ -45,10 +55,7 @@ async function personalPortal(root, account) {
       <label class="f">Your name<input class="in" name="name" maxlength="80" autocomplete="name" required></label>
       <label class="f">Company (optional)<input class="in" name="company" maxlength="120" autocomplete="organization"></label>
       <label class="f">What do you need?<textarea class="in" name="text" minlength="10" maxlength="6000" required></textarea></label>
-      <button class="primary block" type="submit">Send enquiry</button></form>`);
-    $('[data-out]', root).onclick = async () => {
-      try { await api('/api/team/logout', { method: 'POST' }); location.replace('/'); } catch (ex) { error(root, ex.message); }
-    };
+      <button class="primary block" type="submit">Send enquiry</button></form><p class="ferr" role="alert" data-err hidden></p></section>`;
     const form = $('[data-enquiry]', root);
     form.onsubmit = async e => {
       e.preventDefault();
@@ -60,14 +67,16 @@ async function personalPortal(root, account) {
     };
   }
 
-function guestEntry(root, note = 'Continue as a guest to request a quotation.') {
+function guestEntry(root, note = 'Open the Quote Desk dashboard.') {
   renderForm(root, `<h1>Quote Desk</h1><p class="muted">${esc(note)}</p>
-    <a class="primary block lg" href="/enquiry.html">Sign in</a>`);
+    <a class="primary block lg" href="/?view=dashboard#overview">Sign in</a>`);
 }
 
 export async function login(root, onDone) {
   // Public entry is a link, not a credential. Only a server-verified session opens private views.
-  const privateEntry = new URLSearchParams(globalThis.location?.search || '').get('access') === 'account';
+  const params = new URLSearchParams(globalThis.location?.search || '');
+  const privateEntry = params.get('access') === 'account';
+  const guestDashboard = !privateEntry && params.get('view') === 'dashboard';
   if (privateEntry) {
     renderForm(root, `<h1>Account sign in</h1><p class="muted">Verify your Google account to open your workspace.</p>
       <div data-google aria-label="Google sign-in"></div>`);
@@ -76,12 +85,12 @@ export async function login(root, onDone) {
   }
   try {
     const me = await api('/api/team/me', { keepSession: true });
-    if (me.email && me.workspace === 'personal') return await personalPortal(root, me);
-    if (me.email && me.workspace === 'team') { root.replaceChildren(); onDone(me); return; }
+    if (me.email && ['team', 'personal'].includes(me.workspace)) { root.replaceChildren(); onDone(me); return; }
+    if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); return; }
     if (!privateEntry) return;
     const config = await api('/api/team/google/start', { method: 'POST', keepSession: true });
     if (!config.configured) {
-      guestEntry(root, 'Private account access is unavailable. You can still continue as a guest.');
+      guestEntry(root, 'Private account access is unavailable. You can still open the dashboard.');
       return;
     }
     const sdk = await googleButtonSdk();
@@ -95,7 +104,10 @@ export async function login(root, onDone) {
       },
     });
     sdk.renderButton($('[data-google]', root), { type: 'standard', theme: 'outline', size: 'large', text: 'continue_with' });
-  } catch (ex) { if (privateEntry) error(root, ex.message); }
+  } catch (ex) {
+    if (privateEntry) error(root, ex.message);
+    else if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); }
+  }
 }
 
 export function adminLogin(root, onDone) {

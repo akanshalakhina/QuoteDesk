@@ -596,10 +596,10 @@ test('any verified Google account can use its personal portal; records belong to
 });
 
 test('personal Google session renders the customer portal rather than the internal dashboard', async () => {
-  const { login } = await import('../frontend/js/views/login.js');
+  const { login, personalPortal } = await import('../frontend/js/views/login.js');
   const original = global.fetch;
   const controls = new Map();
-  const host = { innerHTML: '', querySelector(k) {
+  const host = { innerHTML: '', replaceChildren() { this.innerHTML = ''; }, querySelector(k) {
     if (!controls.has(k)) controls.set(k, {});
     return controls.get(k);
   } };
@@ -609,14 +609,20 @@ test('personal Google session renders the customer portal rather than the intern
     throw new Error('Unexpected endpoint');
   };
   try {
-    await login(host, () => assert.fail('Personal login cannot open internal dashboard'));
+    let scope;
+    await login(host, me => { scope = me; });
+    assert.equal(scope.workspace, 'personal');
+    assert.equal(scope.admin, false);
+    await personalPortal(host, scope, 'overview');
+    assert.match(host.innerHTML, /<h1>Overview<\/h1>/);
+    await personalPortal(host, scope, 'quotes');
     assert.match(host.innerHTML, /My enquiries/);
     assert.match(host.innerHTML, /Request a quotation/);
     assert.doesNotMatch(host.innerHTML, /Open admin dashboard/);
   } finally { global.fetch = original; }
 });
 
-test('default Sign in is a single public enquiry link, with no Google flow or private session', async () => {
+test('default Sign in opens the full navigation at Overview without granting a private session', async () => {
   const { login } = await import('../frontend/js/views/login.js');
   const priorFetch = global.fetch;
   const root = { innerHTML: '' };
@@ -627,7 +633,7 @@ test('default Sign in is a single public enquiry link, with no Google flow or pr
       return Response.json({ email: null, workspace: null, admin: false });
     };
     await login(root, () => assert.fail('Guest cannot unlock private workspace'));
-    assert.match(root.innerHTML, /href="\/enquiry.html">Sign in<\/a>/);
+    assert.match(root.innerHTML, /href="\/\?view=dashboard#overview">Sign in<\/a>/);
     assert.equal((root.innerHTML.match(/<(?:button|a)\b/g) || []).length, 1);
     assert.doesNotMatch(root.innerHTML, /Google sign-in is not configured|data-google/);
     assert.deepEqual(calls, ['/api/team/me']);
@@ -636,4 +642,29 @@ test('default Sign in is a single public enquiry link, with no Google flow or pr
     assert.equal(landing.headers.get('set-cookie'), null);
     assert.equal((await httpCall('/api/admin/settings')).status, 401);
   } finally { global.fetch = priorFetch; }
+});
+
+test('guest landing restores the Overview shell without fetching any private workspace records', async () => {
+  const { login } = await import('../frontend/js/views/login.js');
+  const shell = await httpCall('/?view=dashboard');
+  assert.equal(shell.status, 200);
+  for (const tab of ['overview', 'review', 'quotes', 'history', 'settings', 'admin']) {
+    assert.ok(shell.value.includes(`data-nav="${tab}"`));
+  }
+  const priorLocation = global.location, priorFetch = global.fetch;
+  const calls = [];
+  try {
+    global.location = new URL('http://localhost/?view=dashboard#overview');
+    global.fetch = async url => {
+      calls.push(url);
+      return Response.json({ email: null, workspace: null, admin: false });
+    };
+    let scope;
+    await login({ innerHTML: '', replaceChildren() {} }, me => { scope = me; });
+    assert.deepEqual(scope, { workspace: 'guest', admin: false });
+    assert.deepEqual(calls, ['/api/team/me']);
+  } finally {
+    global.location = priorLocation;
+    global.fetch = priorFetch;
+  }
 });
