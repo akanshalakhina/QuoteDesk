@@ -124,21 +124,10 @@ function adminCard(root, content) {
     </section>`;
 }
 
-// Public and personal sessions never submit admin passwords before the team gate.
-export async function adminIdentity(root, workspace) {
-  const personal = workspace === 'personal';
-  adminCard(root, `<h2>Administrator sign-in</h2>
-    <p class="muted" data-instruction>${personal ? 'Your current account has personal access. Continue with an approved team account to open Admin.' : 'Continue with your team account first. Your admin password and authenticator code come next.'}</p>
-    <div data-google aria-label="Verify team account"></div>`);
-  try {
-    const configured = await showGoogleButton(root, '/?view=dashboard#admin');
-    if (!configured && root.isConnected !== false) {
-      $('[data-instruction]', root).textContent = 'Team sign-in is not set up for this deployment. The owner must configure Google sign-in before Admin can open.';
-    }
-  } catch (ex) { error(root, ex.message); }
-}
-
-export function adminLogin(root, onDone) {
+// The Admin tab alone presents these fields. A standalone admin uses the same
+// administrator password and authenticator, without becoming a Google team member.
+export function adminLogin(root, onDone, { direct = false } = {}) {
+  const authPath = direct ? '/api/auth/direct' : '/api/auth';
   let ticket;
   const shell = inner => adminCard(root, inner);
   const err = msg => error(root, msg);
@@ -157,7 +146,7 @@ export function adminLogin(root, onDone) {
       e.preventDefault(); err('');
       const btn = f.querySelector('button'); btn.disabled = true;
       try {
-        const r = await api('/api/auth/login', { method: 'POST', body: { email: f.email.value, password: f.password.value } });
+        const r = await api(`${authPath}/login`, { method: 'POST', body: { email: f.email.value, password: f.password.value } });
         ticket = r.ticket;
         step2(r);
       } catch (ex) { err(ex.message); btn.disabled = false; }
@@ -182,7 +171,7 @@ export function adminLogin(root, onDone) {
       e.preventDefault(); err('');
       const btn = f.querySelector('button[type=submit]'); btn.disabled = true;
       try {
-        await api('/api/auth/verify', { method: 'POST', body: { ticket, code: f.code.value.trim() } });
+        await api(`${authPath}/verify`, { method: 'POST', body: { ticket, code: f.code.value.trim() } });
         root.innerHTML = '';
         onDone();
       } catch (ex) {

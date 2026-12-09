@@ -8,7 +8,7 @@ import { settings, publicPricing } from './views/settings.js';
 import { templateView } from './views/templates.js';
 import { history } from './views/history.js';
 import { admin } from './views/admin.js';
-import { login, adminIdentity, adminLogin, personalPortal } from './views/login.js';
+import { login, adminLogin, personalPortal } from './views/login.js';
 
 const view = $('#view');
 let rateCard = null;
@@ -101,11 +101,7 @@ async function route(soft = false) {
     const mount = document.createElement('div');
     view.replaceChildren(mount);
     document.title = 'Admin sign in · Quote Desk';
-    if (team?.workspace === 'team') {
-      adminLogin(mount, () => { if (team) { team.admin = true; syncRole(); route(); } });
-    } else {
-      await adminIdentity(mount, team?.workspace);
-    }
+    adminLogin(mount, () => location.reload(), { direct: team?.workspace !== 'team' });
     return;
   }
   if (name === 'settings' && sub === 'templates') {

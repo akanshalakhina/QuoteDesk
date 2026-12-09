@@ -161,4 +161,26 @@ async function dropCustomer(hash) {
   else customerSessions.delete(key);
 }
 
-module.exports = { putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };
+// Throttle standalone administrator sign-in independently from normal accounts.
+// Increment and apply expiry in one atomic Redis operation (in memory for local dev).
+const localAdminWindows = new Map();
+async function allowDirectAdmin(source) {
+  if (!/^[a-f0-9]{64}$/.test(source)) throw new Error('Invalid rate-limit key');
+  const seconds = 15 * 60;
+  if (useRedis) {
+    const script = "local a=redis.call('INCR',KEYS[1]); if a==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; if a>100 then return 0 end; local b=redis.call('INCR',KEYS[2]); if b==1 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; if b>10 then return 0 end; return 1";
+    const prefix = `${PREFIX}:{admin-auth}`;
+    return Number(await redis(['EVAL', script, 2, `${prefix}:all`, `${prefix}:src:${source}`, seconds])) === 1;
+  }
+  const now = Date.now();
+  for (const [key, bucket] of localAdminWindows) if (bucket.until <= now) localAdminWindows.delete(key);
+  const count = key => {
+    const bucket = localAdminWindows.get(key) || { hits: 0, until: now + seconds * 1000 };
+    bucket.hits++;
+    localAdminWindows.set(key, bucket);
+    return bucket.hits;
+  };
+  return count('all') <= 100 && count(source) <= 10;
+}
+
+module.exports = { allowDirectAdmin, putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };

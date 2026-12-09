@@ -232,11 +232,28 @@ async function teamLogout(req, res, nextWorkspace = null) {
   if (nextWorkspace !== 'team') setCookie(req, res, '', 0, 'qd_team');
   setCookie(req, res, '', 0, 'qd_google_challenge');
 }
-const binding = req => ({ accountSid: req.team.sid });
-const matchesBinding = (record, req) => !!req.team?.sid && !record.directAdmin && record.accountSid === req.team.sid;
+const deviceToken = req => req.newAdminDevice || cookieToken(req, 'qd_admin_device');
+function binding(req) {
+  if (req.team?.sid) return { accountSid: req.team.sid };
+  const device = deviceToken(req);
+  if (!device) return null;
+  // Bound to a fresh HttpOnly browser secret AND the current identity context.
+  const context = req.googleUser ? `google:${customerToken(req)}` : req.account?.sid ? `account:${req.account.sid}` : 'guest';
+  return { standaloneBinding: sha(`direct-admin:${device}:${context}`) };
+}
+function matchesBinding(record, req) {
+  const expected = binding(req);
+  if (!expected) return false;
+  return expected.accountSid ? !record.standaloneBinding && record.accountSid === expected.accountSid
+    : !record.accountSid && record.standaloneBinding === expected.standaloneBinding;
+}
+const ticketKey = req => req.team ? 'loginTicket' : 'directAdminTicket';
+async function directBudget(req) {
+  if (!await db.allowDirectAdmin(sha(clientIp(req)))) throw bad('Too many sign-in attempts. Try again in 15 minutes.', 429);
+}
 
 // Step 1: email + password. Returns a short-lived ticket for step 2.
-async function loginPassword(body, req) {
+async function loginPassword(body, req, res) {
   const s = db.load();
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
   const a = adminRecord();
@@ -244,16 +261,25 @@ async function loginPassword(body, req) {
   const email = String(body.email || '').trim().toLowerCase();
   const pw = String(body.password || '');
   const ok = sameText(email, a.email) && (a.bootstrap ? sameText(pw, process.env.ADMIN_PASSWORD || '') : checkPassword(pw, a.passHash));
-  if (!ok) throw fail(s, req, `Wrong email or password for ${email.slice(0, 60)}`);
+  if (!ok) {
+    if (req.team) throw fail(s, req, `Wrong email or password for ${email.slice(0, 60)}`);
+    audit('login_failed', 'Incorrect standalone administrator credentials', req);
+    throw bad('Email, password or code is not correct', 401);
+  }
+  if (!req.team) {
+    req.newAdminDevice = crypto.randomBytes(32).toString('hex');
+    setCookie(req, res, req.newAdminDevice, 5 * 60, 'qd_admin_device');
+  }
   const reset = /^(1|true|yes)$/i.test(process.env.ADMIN_RESET_2FA || '');
   // Temporary operator-controlled recovery still requires team and administrator credentials.
   const enroll = !a.totpSecret || (reset && req.team?.email === ownerMail());
   const ticket = crypto.randomBytes(24).toString('hex');
-  s.loginTicket = { ...binding(req), hash: sha(ticket), until: Date.now() + 5 * 60000, enroll, secret: enroll ? newSecret() : null };
+  const key = ticketKey(req);
+  s[key] = { ...binding(req), attempts: 0, hash: sha(ticket), until: Date.now() + 5 * 60000, enroll, secret: enroll ? newSecret() : null };
   db.save();
   if (!enroll) return { step: 'code', ticket };
   const label = encodeURIComponent(`Quote Desk:${a.email}`);
-  const otpauth = `otpauth://totp/${label}?secret=${s.loginTicket.secret}&issuer=${encodeURIComponent('Quote Desk')}&algorithm=SHA1&digits=6&period=30`;
+  const otpauth = `otpauth://totp/${label}?secret=${s[key].secret}&issuer=${encodeURIComponent('Quote Desk')}&algorithm=SHA1&digits=6&period=30`;
   const QR = require('qrcode');
   return { step: 'enroll', ticket, qr: await QR.toString(otpauth, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }) };
 }
@@ -262,24 +288,33 @@ async function loginPassword(body, req) {
 function loginCode(body, req, res) {
   const s = db.load();
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
-  const t = s.loginTicket;
+  const key = ticketKey(req);
+  const t = s[key];
   const given = Buffer.from(sha(String(body.ticket || '')));
   if (!t || !matchesBinding(t, req) || Date.now() > t.until || !crypto.timingSafeEqual(given, Buffer.from(t.hash))) throw bad('Login timed out. Enter your password again.', 401);
   let a = adminRecord();
   const secret = t.enroll ? t.secret : a.totpSecret;
   const step = checkTotp(secret, body.code, t.enroll ? -1 : a.lastStep ?? -1);
-  if (step == null) throw fail(s, req, 'Wrong authenticator code');
+  if (step == null) {
+    if (req.team) throw fail(s, req, 'Wrong authenticator code');
+    t.attempts = (t.attempts || 0) + 1;
+    if (t.attempts >= MAX_FAILS) s[key] = null;
+    audit('login_failed', 'Incorrect standalone administrator authenticator code', req);
+    throw bad('Email, password or code is not correct', 401);
+  }
   if (a.bootstrap) { a = { email: a.email, passHash: hashPassword(process.env.ADMIN_PASSWORD), createdAt: new Date().toISOString() }; audit('admin_created', `Admin account created for ${a.email}`, req); }
   if (t.enroll) { s.sessions = []; a.totpSecret = secret; a.totpSince = new Date().toISOString(); audit('2fa_enrolled', 'Two-factor authentication turned on', req); }
   a.lastStep = step;
   s.admin = a;
   s.loginTicket = null;
+  s.directAdminTicket = null;
   s.loginFails = null;
   const token = crypto.randomBytes(32).toString('hex');
   s.sessions = [...(s.sessions || []).filter((x) => x.until > Date.now()), { ...binding(req), hash: sha(token), until: Date.now() + SESSION_HOURS * 3600000, at: new Date().toISOString(), ip: clientIp(req) }].slice(-20);
   audit('login', 'Signed in', req);
   db.save();
   setCookie(req, res, token, SESSION_HOURS * 3600);
+  if (!req.team) setCookie(req, res, deviceToken(req), SESSION_HOURS * 3600, 'qd_admin_device');
   return { ok: true, email: a.email };
 }
 
@@ -301,9 +336,17 @@ function sessionOf(req) {
 
 // Expire stale, unrecognized or differently bound admin cookies as well (e.g. shared browser).
 function endBrowserSession(req, res) {
+  const store = db.load();
+  if (store.directAdminTicket && matchesBinding(store.directAdminTicket, req)) {
+    store.directAdminTicket = null;
+    db.save();
+  }
   const token = cookieOf(req);
   if (token && db.load().sessions.some(s => s.hash === sha(token))) logout(req, res);
-  else setCookie(req, res, '', 0);
+  else {
+    setCookie(req, res, '', 0);
+    setCookie(req, res, '', 0, 'qd_admin_device');
+  }
 }
 
 function logout(req, res, all = false) {
@@ -313,6 +356,7 @@ function logout(req, res, all = false) {
   audit('logout', all ? 'Signed out on every device' : 'Signed out', req);
   db.save();
   setCookie(req, res, '', 0);
+  setCookie(req, res, '', 0, 'qd_admin_device');
 }
 
 // Sensitive changes (UPI ID, business details, password, permanent delete) need a fresh authenticator code
@@ -341,6 +385,7 @@ function changePassword(body, req) {
   const current = sha(cookieOf(req) || '');
   s.sessions = (s.sessions || []).filter(session => session.hash === current);
   s.loginTicket = null;
+  s.directAdminTicket = null;
   audit('password', 'Password changed', req);
   db.save();
 }
@@ -373,6 +418,7 @@ function completeRotation(body, req, res) {
   s.admin.lastStep = step;
   s.rotation = null;
   s.loginTicket = null;
+  s.directAdminTicket = null;
   s.loginFails = null;
   audit('2fa_enrolled', 'Authenticator replaced; previous admin sessions revoked', req);
   logout(req, res, true);
@@ -389,6 +435,7 @@ function changeEmail(body, req) {
   const current = sha(cookieOf(req) || '');
   s.sessions = s.sessions.filter(session => session.hash === current);
   s.loginTicket = null;
+  s.directAdminTicket = null;
   audit('settings', 'Admin sign-in email changed', req);
   db.save();
 }
@@ -398,6 +445,6 @@ const fromApp = (req) => req.method === 'GET' || req.headers['x-requested-with']
 
 module.exports = {
   sanitize, cleanLine, cleanText, csvCell, bad,
-  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, teamOf, teamLogout, beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
+  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, directBudget, teamOf, teamLogout, beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
   _totp: { hotp, checkTotp, base32, unbase32 },
 };

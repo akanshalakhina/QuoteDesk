@@ -11,7 +11,7 @@ The default **Sign in** link opens Overview in the normal dashboard shell, with 
 
 ## Where the administrator signs in
 
-Open **Admin** in the sidebar. Guests verify their team identity in that tab and return to `#admin`; approved team sessions go straight to the compact admin email/password form, then the authenticator step. No other tab presents the admin sign-in panel. The public enquiry form remains available from the sidebar. Private API permissions have not changed.
+Open **Admin** in the sidebar. Guests, customers and team members see the administrator email/password form immediately, followed by the authenticator code. A standalone admin does not need Google or Auth0. `ADMIN_EMAIL` and `ADMIN_PASSWORD` from Vercel bootstrap the administrator; if the credentials were changed in Admin, the current saved credentials are used instead (old environment credentials do not become a fallback). Never prefill or return the admin password. For a new admin, the first sign-in enrolls the authenticator after the correct password; later sign-ins verify the existing factor. Standalone tickets and sessions require an additional HttpOnly browser binding, rate-limited attempts and valid TOTP. Standalone login cannot trigger the Google-owner recovery shortcut. Normal dashboards and client APIs otherwise retain their existing permissions.
 
 ## Published pricing and financial records
 
@@ -25,7 +25,7 @@ Open **Rate card → Dynamic templates**. Project starters and a template per cu
 
 - Normal Google sign-in: submit an enquiry, follow its quote/invoice and open its Accept or Pay link. Historical or external records are not automatically assigned by email. Normal users cannot view team data or unlock Admin. No `TEAM_EMAIL` or `TEAM_PASSWORD` needed.
 - Approved staff Google sign-in: Overview, Review desk, quotes, invoices, per-milestone paid/pending amounts, payment and sales History, and rate card/catalog. No private data without a verified session; no mutations or bulk exports with a read-only session.
-- Admin tab: a separate password plus authenticator code opens payment verification/entry, UPI and business settings, staff approval, rate changes, quote approval/deletion and CSV export. The privileged session is bound to the exact Google workspace session. Removing approval blocks previously issued sessions. Team logout revokes both layers.
+- Admin tab: a separate password plus authenticator code opens payment verification/entry, UPI and business settings, staff approval, rate changes, quote approval/deletion and CSV export. Elevations from a Google team account are bound to that exact workspace session; standalone administrator sessions are bound to the credentialed browser. Signing out revokes the admin session. Removing team approval blocks that account’s Google-bound elevation.
 - Existing public enquiry forms and emailed client links are separate. Optional legacy customer accounts do not automatically grant internal workspace access.
 
 Google setup: https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid

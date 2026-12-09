@@ -617,23 +617,35 @@ async function handler(req, res) {
         accounts.clear(res, base);
         return await json(res, 200, identity);
       }
-      if (p === '/api/team/me' && req.method === 'GET') return await json(res, 200, { email: req.team?.email || req.googleUser?.email || null, workspace: req.team ? 'team' : req.googleUser ? 'personal' : null, admin: !!sec.sessionOf(req) });
+      const administrator = sec.sessionOf(req);
+      if (p === '/api/team/me' && req.method === 'GET') return await json(res, 200, {
+        email: administrator || req.team?.email || req.googleUser?.email || null,
+        workspace: administrator || req.team ? 'team' : req.googleUser ? 'personal' : null,
+        admin: !!administrator,
+      });
       if (p === '/api/team/logout' && req.method === 'POST') {
         await sec.teamLogout(req, res);
         accounts.clear(res, base);
         return await json(res, 200, { ok: true });
       }
-      if (!req.team) return await json(res, req.account ? 403 : 401, { error: 'Internal team sign-in required' });
+      if (req.method === 'POST' && ['/api/auth/direct/login', '/api/auth/direct/verify'].includes(p)) {
+        if (req.team) return await json(res, 400, { error: 'Use the team administrator sign-in form' });
+        await sec.directBudget(req);
+        const body = await readBody(req);
+        const result = p === '/api/auth/direct/login' ? await sec.loginPassword(body, req, res) : sec.loginCode(body, req, res);
+        return await json(res, 200, result);
+      }
+      if (!req.team && !administrator) return await json(res, req.account ? 403 : 401, { error: 'Internal sign-in required' });
       if (p === '/api/auth/me') return await json(res, 200, { email: sec.sessionOf(req), configured: sec.configured() });
-      if (p === '/api/auth/login' && req.method === 'POST') return await json(res, 200, await sec.loginPassword(await readBody(req), req));
-      if (p === '/api/auth/verify' && req.method === 'POST') return await json(res, 200, sec.loginCode(await readBody(req), req, res));
+      if (req.team && p === '/api/auth/login' && req.method === 'POST') return await json(res, 200, await sec.loginPassword(await readBody(req), req, res));
+      if (req.team && p === '/api/auth/verify' && req.method === 'POST') return await json(res, 200, sec.loginCode(await readBody(req), req, res));
       if (p === '/api/auth/logout' && req.method === 'POST') {
         sec.endBrowserSession(req, res);
         return await json(res, 200, { ok: true });
       }
       const canRead = req.method === 'GET' && (['/api/stats', '/api/quotes', '/api/history', '/api/ratecard', '/api/templates'].includes(p) ||
         /^\/api\/quotes\/\w+(?:\/invoice)?$/.test(p));
-      if (!canRead && !sec.sessionOf(req)) return await json(res, 403, { error: 'Unlock the Admin tab to perform this action.' });
+      if (!canRead && !administrator) return await json(res, 403, { error: 'Unlock the Admin tab to perform this action.' });
     }
     if (p === '/api/templates' && req.method === 'GET') return await json(res, 200, templates.list(db.getRateCard(), true));
     if (p === '/api/admin/templates' && req.method === 'POST') {
