@@ -117,4 +117,42 @@ function nextInvoiceNumber() {
   return `INV-${new Date().getFullYear()}-${String(state().db.counters.invoice).padStart(4, '0')}`;
 }
 
-module.exports = { requestScope, init, flush, load, save, getRateCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };
+// Customer sessions expire separately from staff sessions and financial records.
+// Local dev uses memory (restart signs customers out); Redis uses isolated TTL keys.
+const customerSessions = new Map();
+const sessionTTL = 8 * 3600;
+let lastCustomerSweep = 0;
+function customerKey(hash) {
+  if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid session key');
+  return `${PREFIX}:customer-session:${hash}`;
+}
+async function putCustomer(hash, identity) {
+  const key = customerKey(hash);
+  if (useRedis) {
+    await redis(['SET', key, JSON.stringify(identity), 'EX', sessionTTL]);
+    return;
+  }
+  const now = Date.now();
+  if (now - lastCustomerSweep > 60000) {
+    for (const [k, row] of customerSessions) if (row.until <= now) customerSessions.delete(k);
+    lastCustomerSweep = now;
+  }
+  if (customerSessions.size >= 10000) throw Object.assign(new Error('Please try signing in later'), { code: 429 });
+  customerSessions.set(key, { identity, until: now + sessionTTL * 1000 });
+}
+async function getCustomer(hash) {
+  const key = customerKey(hash);
+  if (useRedis) {
+    const value = await redis(['GET', key]);
+    return value ? JSON.parse(value) : null;
+  }
+  const entry = customerSessions.get(key);
+  return entry && entry.until > Date.now() ? entry.identity : null;
+}
+async function dropCustomer(hash) {
+  const key = customerKey(hash);
+  if (useRedis) await redis(['DEL', key]);
+  else customerSessions.delete(key);
+}
+
+module.exports = { putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };

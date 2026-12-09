@@ -1,17 +1,18 @@
 # QuoteDesk: Continue with Google
 
-One action on the welcome screen: **Continue with Google**. Google verifies the account; QuoteDesk separately checks workspace membership. An approved user goes straight to the read-only dashboard without a team password or signup form. An unknown Gmail account cannot see client records. **Admin** still requires the separate administrator credentials and TOTP.
+One action on the welcome screen: **Continue with Google**. Every verified Google account can open a personal portal without approval, signup forms or a QuoteDesk password. Clients see only enquiries created under their signed Google identity, never records claimed by matching email. Approved internal users go directly to the shared read-only workspace. **Admin** still requires the separate administrator credentials and TOTP.
 
 ## Deployment
 
 1. In Google Cloud / Google Auth Platform configure the OAuth consent screen (and test users if it is in Testing), then create a **Web application** OAuth client. Register the exact public origin, e.g. `https://invoice-one-ruby.vercel.app`, under **Authorized JavaScript origins**. For staging/local tests add the exact staging origin or `http://localhost:4000`. The button uses Google Identity Services popup mode, not a server redirect flow.
 2. Set **`GOOGLE_CLIENT_ID`** in the corresponding Vercel environment to the web client ID ending in `.apps.googleusercontent.com`. No Google client secret, Auth0 credentials, `TEAM_EMAIL` or `TEAM_PASSWORD` are needed for this flow. Leave the existing Redis, `ADMIN_EMAIL`, `ADMIN_PASSWORD` and payment/email configuration intact.
 3. The initial allowed Google address defaults to `ADMIN_EMAIL`. If the owner uses a different Gmail/Workspace address, set **`GOOGLE_OWNER_EMAIL`** to that address. Additional approved accounts are managed by the administrator in **Admin → Security → Google workspace access** (TOTP required). Email-based enrollment accepts Gmail or verified Google Workspace accounts; a third-party email attached to a Google account without Workspace proof is not trusted. Subsequent sign-ins are pinned to the verified Google account's immutable subject. Never share the administrator password with team members.
-4. Test the real button, popup, approved account, rejected nonmember, logout and Admin unlock on the registered staging origin before deploying to production. Never accept a client-supplied email instead of the signed Google ID token. Rotating to a different client ID invalidates existing workspace sessions. If sign-in configuration is missing, access stays closed.
+4. Test the real button, popup, approved staff account, new customer account, cross-account record isolation, logout and Admin unlock on the registered staging origin before deploying to production. Never accept a client-supplied email instead of the signed Google ID token. Rotating to a different client ID invalidates existing workspace sessions. If sign-in configuration is missing, access stays closed.
 
 ## Permissions
 
-- Approved Google sign-in: Overview, Review desk, quotes, invoices, per-milestone paid/pending amounts, payment and sales History, and rate card/catalog. No private data without a verified session; no mutations or bulk exports with a read-only session.
+- Normal Google sign-in: submit an enquiry, follow its quote/invoice and open its Accept or Pay link. Historical or external records are not automatically assigned by email. Normal users cannot view team data or unlock Admin. No `TEAM_EMAIL` or `TEAM_PASSWORD` needed.
+- Approved staff Google sign-in: Overview, Review desk, quotes, invoices, per-milestone paid/pending amounts, payment and sales History, and rate card/catalog. No private data without a verified session; no mutations or bulk exports with a read-only session.
 - Admin tab: a separate password plus authenticator code opens payment verification/entry, UPI and business settings, staff approval, rate changes, quote approval/deletion and CSV export. The privileged session is bound to the exact Google workspace session. Removing approval blocks previously issued sessions. Team logout revokes both layers.
 - Existing public enquiry forms and emailed client links are separate. Optional legacy customer accounts do not automatically grant internal workspace access.
 

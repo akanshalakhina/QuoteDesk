@@ -493,16 +493,16 @@ test('all team records are readable without elevation; administrative mutations 
     assert.equal((await httpCall(p, method, method === 'GET' ? undefined : {}, headers)).status, 403);
   }
 });
-test('Google login requires a verified, approved, authoritative account and a matching browser challenge', async () => {
+test('Google verifies every login; only approved authoritative identities get the shared workspace', async () => {
   assert.equal((await googleAttempt({ email_verified: false })).status, 401);
   assert.equal((await googleAttempt({ nonce: 'different' })).status, 401);
   assert.equal((await googleAttempt({}, false)).status, 401);
-  assert.equal((await googleAttempt({ email: 'another@gmail.com', sub: 'another' })).status, 403);
-  assert.equal((await googleAttempt({ sub: 'reassigned-mailbox' })).status, 403);
+  assert.equal((await googleAttempt({ email: 'another@gmail.com', sub: 'another' })).value.workspace, 'personal');
+  assert.equal((await googleAttempt({ sub: 'reassigned-mailbox' })).value.workspace, 'personal');
   const owner = process.env.GOOGLE_OWNER_EMAIL;
   try {
     process.env.GOOGLE_OWNER_EMAIL = 'owner@external.invalid';
-    assert.equal((await googleAttempt({ email: 'owner@external.invalid' })).status, 403);
+    assert.equal((await googleAttempt({ email: 'owner@external.invalid' })).value.workspace, 'personal');
     assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 401);
   } finally { process.env.GOOGLE_OWNER_EMAIL = owner; }
 });
@@ -567,4 +567,51 @@ test('owner can use the existing admin email with verified Workspace, without an
     assert.equal(response.status, 200);
     assert.equal(response.value.admin, false);
   } finally { process.env.GOOGLE_OWNER_EMAIL = previous; }
+});
+
+test('any verified Google account can use its personal portal; records belong to the subject and logout revokes access', async () => {
+  const person = { email: 'new-person@desk.invalid', sub: 'personal-fixture-a' };
+  const connected = await googleAttempt(person);
+  assert.equal(connected.status, 200);
+  assert.equal(connected.value.workspace, 'personal');
+  assert.equal(connected.value.admin, false);
+  const personalHeaders = response => ({ ...appHeaders, cookie: response.headers.getSetCookie().find(c => /^qd_google_user=[a-f0-9]{64};/.test(c)).split(';')[0] });
+  const first = personalHeaders(connected);
+  const mine = await httpCall('/api/team/me', 'GET', undefined, first);
+  assert.equal(mine.value.email, person.email);
+  assert.equal(mine.value.workspace, 'personal');
+  assert.deepEqual((await httpCall('/api/account/enquiries', 'GET', undefined, first)).value, []);
+  const added = await httpCall('/api/account/enquiries', 'POST', { name: 'Portal fixture', text: 'A landing page with a contact form' }, first);
+  assert.equal(added.status, 201);
+  assert.equal((await httpCall('/api/account/enquiries', 'GET', undefined, first)).value[0].number, added.value.number);
+  const different = personalHeaders(await googleAttempt({ ...person, sub: 'personal-fixture-b' }));
+  assert.deepEqual((await httpCall('/api/account/enquiries', 'GET', undefined, different)).value, []);
+  for (const endpoint of ['/api/quotes', '/api/stats', '/api/history', '/api/admin/settings']) {
+    assert.equal((await httpCall(endpoint, 'GET', undefined, first)).status, 403);
+  }
+  assert.equal((await httpCall('/api/auth/login', 'POST', {}, first)).status, 403);
+  assert.equal((await httpCall('/api/team/logout', 'POST', {}, first)).status, 200);
+  assert.equal((await httpCall('/api/account/enquiries', 'GET', undefined, first)).status, 401);
+  assert.equal((await httpCall('/api/team/me', 'GET', undefined, first)).value.email, null);
+});
+
+test('personal Google session renders the customer portal rather than the internal dashboard', async () => {
+  const { login } = await import('../frontend/js/views/login.js');
+  const original = global.fetch;
+  const controls = new Map();
+  const host = { innerHTML: '', querySelector(k) {
+    if (!controls.has(k)) controls.set(k, {});
+    return controls.get(k);
+  } };
+  global.fetch = async url => {
+    if (url === '/api/team/me') return Response.json({ email: 'client@desk.invalid', workspace: 'personal', admin: false });
+    if (url === '/api/account/enquiries') return Response.json([]);
+    throw new Error('Unexpected endpoint');
+  };
+  try {
+    await login(host, () => assert.fail('Personal login cannot open internal dashboard'));
+    assert.match(host.innerHTML, /My enquiries/);
+    assert.match(host.innerHTML, /Request a quotation/);
+    assert.doesNotMatch(host.innerHTML, /Open admin dashboard/);
+  } finally { global.fetch = original; }
 });

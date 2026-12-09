@@ -97,7 +97,7 @@ async function callback(req, res, url, base, endAdminSession) {
       return redirect(res, '/?signin=retry');
     }
     if (id.email_verified !== true || typeof id.email !== 'string' || id.email.length > 254 || !id.email.includes('@')) return redirect(res, '/?signin=verify');
-    endAdminSession();
+    await endAdminSession();
     const ttl = 7200;
     setCookie(res, session, await seal(c, session, { sub: id.sub, email: id.email.toLowerCase(), sid: opaque() }, ttl), ttl, base);
     redirect(res, '/');

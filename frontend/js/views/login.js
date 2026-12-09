@@ -1,4 +1,4 @@
-import { api, $ } from '../ui.js';
+import { api, $, esc, inr } from '../ui.js';
 
 function renderForm(root, inner) {
   root.innerHTML = `<div class="login"><div class="login-card"><div class="brand" style="margin-bottom:20px">Quote Desk</div>
@@ -22,12 +22,51 @@ async function googleButtonSdk() {
   return window.google.accounts.id;
 }
 
+async function personalPortal(root, account) {
+    let records;
+    try { records = await api('/api/account/enquiries', { keepSession: true }); }
+    catch (ex) {
+      if (ex.status === 401) { location.replace('/'); return; }
+      renderForm(root, '<h1>Could not load your account</h1><a class="btn" href="/">Try again</a>');
+      error(root, ex.message);
+      return;
+    }
+    const actions = q => q.links ? `<div class="actions">
+      <a class="btn sm" href="${esc(q.links.view)}">View ${q.invoice ? 'invoice' : 'quote'}</a>
+      ${q.status === 'sent' ? `<a class="btn sm" href="${esc(q.links.accept)}">Review and accept</a>` : ''}
+      ${q.invoice && q.paid < q.total ? `<a class="btn sm" href="${esc(q.links.pay)}">Pay by UPI</a>` : ''}</div>` : '';
+    renderForm(root, `<h1>Your account</h1><p class="muted">Signed in as ${esc(account.email)}</p>
+      <div class="actions">
+      <button class="btn" data-out>Sign out</button></div>
+      <h2>My enquiries</h2>${records.length ? records.map(q => `<section class="card"><b>${esc(q.invoice || q.number)}</b> · ${esc(q.status.replaceAll('_', ' '))}
+      <p>${q.invoice ? `Total ${inr(q.total)} · Paid ${inr(q.paid)} · Pending ${inr(q.total - q.paid)}` : q.links ? `Quotation ${inr(q.total)}` : 'Waiting for review'}</p>${actions(q)}</section>`).join('')
+      : '<p class="muted">No enquiries from this account yet. Earlier documents still open from their email links.</p>'}
+      <h2>Request a quotation</h2><form class="fields" data-enquiry>
+      <label class="f">Your name<input class="in" name="name" maxlength="80" autocomplete="name" required></label>
+      <label class="f">Company (optional)<input class="in" name="company" maxlength="120" autocomplete="organization"></label>
+      <label class="f">What do you need?<textarea class="in" name="text" minlength="10" maxlength="6000" required></textarea></label>
+      <button class="primary block" type="submit">Send enquiry</button></form>`);
+    $('[data-out]', root).onclick = async () => {
+      try { await api('/api/team/logout', { method: 'POST' }); location.replace('/'); } catch (ex) { error(root, ex.message); }
+    };
+    const form = $('[data-enquiry]', root);
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const btn = form.querySelector('button'); btn.disabled = true;
+      try {
+        await api('/api/account/enquiries', { method: 'POST', keepSession: true, body: Object.fromEntries(new FormData(form)) });
+        await personalPortal(root, account);
+      } catch (ex) { error(root, ex.message); btn.disabled = false; }
+    };
+  }
+
 export async function login(root, onDone) {
-  renderForm(root, `<h1>Sign in to Quote Desk</h1><p class="muted">Continue with your approved Google account.</p>
+  renderForm(root, `<h1>Sign in to Quote Desk</h1><p class="muted">Continue with your Google account. No QuoteDesk password needed.</p>
     <div data-google aria-label="Google sign-in"></div>`);
   try {
     const me = await api('/api/team/me', { keepSession: true });
-    if (me.email) { root.replaceChildren(); onDone(me); return; }
+    if (me.email && me.workspace === 'personal') return await personalPortal(root, me);
+    if (me.email && me.workspace === 'team') { root.replaceChildren(); onDone(me); return; }
     const config = await api('/api/team/google/start', { method: 'POST', keepSession: true });
     if (!config.configured) { error(root, 'Google sign-in is not configured yet. Please contact the owner.'); return; }
     const sdk = await googleButtonSdk();

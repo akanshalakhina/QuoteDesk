@@ -555,15 +555,18 @@ async function handler(req, res) {
       if (!['google', 'email', 'signup'].includes(method)) throw bad('Choose a sign-in method');
       return await accounts.start(res, base, method);
     }
-    if (p === '/api/account/callback' && req.method === 'GET') return await accounts.callback(req, res, url, base, () => sec.endBrowserSession(req, res));
-    if (p.startsWith('/api/')) req.account = await accounts.current(req);
+    if (p === '/api/account/callback' && req.method === 'GET') return await accounts.callback(req, res, url, base, () => sec.teamLogout(req, res));
+    if (p.startsWith('/api/')) {
+      req.googleUser = await sec.googleCustomerOf(req);
+      req.account = req.googleUser || await accounts.current(req);
+    }
     if (p === '/api/account/me' && req.method === 'GET') {
       return await json(res, 200, { configured: accounts.configured(), signedIn: !!req.account,
         email: req.account?.email || null, canOpenAdmin: false,
         adminOpen: false });
     }
     if (p === '/api/account/logout' && req.method === 'POST' && sec.fromApp(req)) {
-      sec.endBrowserSession(req, res);
+      await sec.teamLogout(req, res);
       accounts.clear(res, base);
       return await json(res, 200, { ok: true });
     }
@@ -590,10 +593,14 @@ async function handler(req, res) {
       req.team = sec.teamOf(req);
       if (!sec.fromApp(req)) return await json(res, 403, { error: 'Request blocked' });
       if (p === '/api/team/google/start' && req.method === 'POST') return await json(res, 200, sec.googleChallenge(req, res));
-      if (p === '/api/team/google/verify' && req.method === 'POST') return await json(res, 200, await sec.teamGoogle(await readBody(req), req, res));
-      if (p === '/api/team/me' && req.method === 'GET') return await json(res, 200, { email: req.team?.email || null, admin: !!sec.sessionOf(req) });
+      if (p === '/api/team/google/verify' && req.method === 'POST') {
+        const identity = await sec.teamGoogle(await readBody(req), req, res);
+        accounts.clear(res, base);
+        return await json(res, 200, identity);
+      }
+      if (p === '/api/team/me' && req.method === 'GET') return await json(res, 200, { email: req.team?.email || req.googleUser?.email || null, workspace: req.team ? 'team' : req.googleUser ? 'personal' : null, admin: !!sec.sessionOf(req) });
       if (p === '/api/team/logout' && req.method === 'POST') {
-        sec.teamLogout(req, res);
+        await sec.teamLogout(req, res);
         accounts.clear(res, base);
         return await json(res, 200, { ok: true });
       }

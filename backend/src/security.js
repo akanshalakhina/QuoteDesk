@@ -148,6 +148,13 @@ function teamOf(req) {
   const found = (db.load().teamSessions || []).find(x => x.hash === digest && x.until > Date.now() && x.googleSub && x.aud === googleClientId());
   return found && approved(found.email) ? { email: found.email, sid: digest } : null;
 }
+const customerToken = req => cookieToken(req, 'qd_google_user');
+async function googleCustomerOf(req) {
+  const token = customerToken(req);
+  if (!token || !googleClientId()) return null;
+  const user = await db.getCustomer(sha(token));
+  return user && user.aud === googleClientId() && user.iss === 'https://accounts.google.com' ? user : null;
+}
 function googleChallenge(req, res) {
   const clientId = googleClientId();
   if (!clientId) return { configured: false };
@@ -177,22 +184,28 @@ async function teamGoogle(body, req, res) {
       typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 255 || typeof claims.email !== 'string' ||
       claims.email_verified !== true) throw bad('Google sign-in could not be verified.', 401);
   const email = claims.email.toLowerCase();
-  // For email-based enrollment Google must be authoritative (Gmail or Workspace).
-  if ((!email.endsWith('@gmail.com') && !(typeof claims.hd === 'string' && claims.hd.length > 0)) || !approved(email)) {
-    throw bad('This Google account does not have workspace access. Contact the administrator.', 403);
-  }
-  const store = db.load(), pins = (store.googleBindings ||= []);
+  if (email.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email)) throw bad('Invalid Google account email', 401);
+  const store = db.load();
+  const pins = store.googleBindings || [];
   const pin = pins.find(entry => entry.email === email);
-  if (pin && pin.sub !== claims.sub) throw bad('Account identity changed. Contact the administrator.', 403);
-  if (!pin) pins.push({ email, sub: claims.sub });
-  const old = teamToken(req), token = crypto.randomBytes(32).toString('hex'), now = Date.now();
-  endBrowserSession(req, res);
-  store.teamSessions = [...(store.teamSessions || []).filter(x => x.until > now && x.googleSub && (!old || x.hash !== sha(old))),
-    { hash: sha(token), email, googleSub: claims.sub, aud, until: now + 8 * 3600000 }].slice(-50);
-  audit('login', 'Approved Google account signed in', req);
-  setCookie(req, res, '', 0, 'qd_google_challenge');
-  setCookie(req, res, token, 8 * 3600, 'qd_team');
-  return { email, admin: false };
+  const authoritative = email.endsWith('@gmail.com') || (typeof claims.hd === 'string' && claims.hd.length > 0);
+  const isStaff = approved(email) && authoritative && (!pin || pin.sub === claims.sub);
+
+  // Every verified Google subject can sign in. Email alone never grants ownership of an invoice.
+  // Changing accounts must discard any old elevated, staff and customer sessions in this browser.
+  await teamLogout(req, res, isStaff ? 'team' : 'personal');
+  const personal = crypto.randomBytes(32).toString('hex');
+  await db.putCustomer(sha(personal), { iss: 'https://accounts.google.com', sub: claims.sub, email, aud });
+  setCookie(req, res, personal, 8 * 3600, 'qd_google_user');
+  if (isStaff) {
+    if (!pin) (store.googleBindings ||= []).push({ email, sub: claims.sub });
+    const token = crypto.randomBytes(32).toString('hex'), now = Date.now();
+    store.teamSessions = [...(store.teamSessions || []).filter(x => x.until > now && x.googleSub),
+      { hash: sha(token), email, googleSub: claims.sub, aud, until: now + 8 * 3600000 }].slice(-50);
+    audit('login', 'Approved Google account signed in to team workspace', req);
+    setCookie(req, res, token, 8 * 3600, 'qd_team');
+  }
+  return { email, workspace: isStaff ? 'team' : 'personal', admin: false };
 }
 function googleMembers() { return { owner: ownerMail(), members: db.load().settings.googleMembers || [] }; }
 function setGoogleMembers(body, req) {
@@ -206,14 +219,17 @@ function setGoogleMembers(body, req) {
   store.teamSessions = (store.teamSessions || []).filter(x => approved(x.email));
   audit('settings', 'Google workspace access list updated', req);
 }
-function teamLogout(req, res) {
+async function teamLogout(req, res, nextWorkspace = null) {
+  const personal = customerToken(req);
+  if (personal) await db.dropCustomer(sha(personal));
+  if (!nextWorkspace) setCookie(req, res, '', 0, 'qd_google_user');
   const token = teamToken(req), store = db.load();
   endBrowserSession(req, res);
   if (token) {
     store.teamSessions = (store.teamSessions || []).filter(x => x.hash !== sha(token));
     db.save();
   }
-  setCookie(req, res, '', 0, 'qd_team');
+  if (nextWorkspace !== 'team') setCookie(req, res, '', 0, 'qd_team');
   setCookie(req, res, '', 0, 'qd_google_challenge');
 }
 const binding = req => ({ accountSid: req.team.sid });
@@ -382,6 +398,6 @@ const fromApp = (req) => req.method === 'GET' || req.headers['x-requested-with']
 
 module.exports = {
   sanitize, cleanLine, cleanText, csvCell, bad,
-  googleChallenge, teamGoogle, googleMembers, setGoogleMembers, teamOf, teamLogout, beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
+  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, teamOf, teamLogout, beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
   _totp: { hotp, checkTotp, base32, unbase32 },
 };
