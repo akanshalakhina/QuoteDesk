@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+  <title>Prototype · Quote Desk</title>
+  <link rel="stylesheet" href="/styles.css">
+  <style>
+    .prototype { max-width: 850px; margin: 0 auto; padding: 40px 20px; }
+    .prototype .card { margin-bottom: 16px; }
+    .prototype .stats { grid-template-columns: repeat(auto-fit,minmax(175px,1fr)); }
+    .prototype .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .prototype ol { padding-left: 1.4em; }
+  </style>
+</head>
+<body>
+  <main class="prototype">
+    <header class="head"><div><span class="tag">Prototype · sample data only</span>
+      <h1>Quote Desk</h1><p>Try accepting a quote and recording its instalments. Nothing is saved, emailed or charged.</p></div>
+      <a class="btn" href="/">Return to sign-in</a>
+    </header>
+    <section class="stats" aria-label="Demo totals">
+      <div class="stat"><span class="k">Invoiced</span><span class="v" id="invoiced">₹0</span></div>
+      <div class="stat"><span class="k">Paid</span><span class="v" id="paid">₹0</span></div>
+      <div class="stat"><span class="k">Pending</span><span class="v" id="pending">₹0</span></div>
+    </section>
+    <section class="card"><div class="sec-head"><h2>Sample website project</h2><span id="status" class="tag">Quotation sent</span></div>
+      <p>DEMO-QT-001 · Five website pages and a contact form · <b>₹50,000</b></p>
+      <p class="muted" id="instruction">Accept the sample quotation to raise a demo invoice.</p>
+      <ol id="schedule" hidden aria-label="Payment milestones"></ol>
+      <div class="actions"><button class="primary" id="advance" type="button" disabled>Accept sample quote</button>
+        <button class="btn" id="reset" type="button" disabled>Reset demo</button></div>
+      <noscript>Enable JavaScript to try the sample workflow.</noscript>
+    </section>
+    <section class="card"><h2>Demo history</h2><ol id="history" aria-live="polite"><li>Sample quotation sent.</li></ol></section>
+  </main>
+  <script type="module" src="/js/demo.js"></script>
+</body>
+</html>

@@ -23,14 +23,14 @@ export function login(root, onDone) {
       unavailable: 'Account sign-in is not configured yet.',
     };
     const note = messages[new URLSearchParams(location.search).get('signin')];
-    const option = (method, label, cls) => configured
-      ? `<a class="${cls} block lg" href="/api/account/start?method=${method}">${label}</a>`
-      : `<button class="${cls} block lg" disabled>${label}</button>`;
-    shell(`<h1>Sign in to Quote Desk</h1><p class="muted">Request a quote and follow your invoices.</p>
-      ${!configured ? '<p class="muted">Customer accounts are not configured yet. You can still request a quote as a guest.</p>' : note ? `<p class="notice">${esc(note)}</p>` : ''}
-      <div class="fields">${option('google', 'Continue with Google', 'primary')}
+    const option = (method, label, cls) => `<a class="${cls} block lg" href="/api/account/start?method=${method}">${label}</a>`;
+    const demo = `<a class="${configured ? 'btn' : 'primary'} block lg" href="/demo.html">Open prototype without signing in</a>`;
+    shell(`<h1>${configured ? 'Sign in to Quote Desk' : 'Try Quote Desk'}</h1>
+      <p class="muted">${configured ? 'Request a quote and follow your invoices.' : 'Explore sample quotes and payments without an account.'}</p>
+      ${configured && note ? `<p class="notice">${esc(note)}</p>` : ''}
+      <div class="fields">${configured ? `${option('google', 'Continue with Google', 'primary')}
       ${option('email', 'Sign in with email and password', 'btn')}
-      ${option('signup', 'Create an account', 'ghostbtn')}</div>
+      ${option('signup', 'Create an account', 'ghostbtn')}` : ''}${demo}</div>
       <div class="fields" style="margin-top:16px"><a class="btn block" href="/enquiry.html">Request a quote as a guest</a>
       <button type="button" class="ghostbtn block" data-direct-admin>Admin sign in</button></div>`);
     $('[data-direct-admin]', root).onclick = () => step1();
@@ -131,6 +131,6 @@ export function login(root, onDone) {
     if (!me.signedIn) return welcome(me.configured);
     return portal();
   }).catch(() => {
-    shell('<h1>Unable to connect</h1><p class="muted">Account status could not be checked.</p><a class="btn" href="/">Try again</a>');
+    shell('<h1>Unable to connect</h1><p class="muted">Account status could not be checked.</p><a class="btn" href="/">Try again</a> <a class="btn" href="/demo.html">Open prototype</a>');
   });
 }
