@@ -124,136 +124,28 @@ function adminCard(root, content) {
     </section>`;
 }
 
-// The Admin tab alone presents these fields. A standalone admin uses the same
-// administrator password and authenticator, without becoming a Google team member.
+// The server issues a session only after checking the administrator email and password.
 export function adminLogin(root, onDone, { direct = false } = {}) {
-  const authPath = direct ? '/api/auth/direct' : '/api/auth';
-  let ticket;
-  const shell = inner => adminCard(root, inner);
-  const err = msg => error(root, msg);
-  function step1() {
-    shell(`<p class="admin-step">Step 1 of 2</p><h2>Administrator sign-in</h2><p class="muted">Enter your admin email and password to manage payments and settings.</p>
-      <form data-f1 class="fields">
-        <label class="f"><span class="lbl">Admin email</span><input class="in" name="email" type="email" autocomplete="username" required></label>
-        <label class="f"><span class="lbl">Admin password</span><input class="in" name="password" type="password" autocomplete="current-password" required></label>
-        <div class="admin-form-actions"><button class="primary" type="submit">Continue</button>
-          <button class="ghostbtn" type="button" data-account>Cancel</button></div>
-      </form>`);
-    const f = $('[data-f1]', root);
-    $('[data-account]', root).onclick = () => { location.hash = 'overview'; };
-    f.email.focus();
-    f.onsubmit = async (e) => {
-      e.preventDefault(); err('');
-      const btn = f.querySelector('button'); btn.disabled = true;
-      try {
-        const r = await api(`${authPath}/login`, { method: 'POST', body: { email: f.email.value, password: f.password.value } });
-        ticket = r.ticket;
-        step2(r);
-      } catch (ex) { err(ex.message); btn.disabled = false; }
-    };
-  }
-
-  function step2(r) {
-    const enroll = r.step === 'enroll';
-    shell(`<p class="admin-step">Step 2 of 2</p><h2>${enroll ? 'Set up your authenticator' : 'Enter your authenticator code'}</h2>
-      ${enroll ? `<p class="muted">Open <b>Microsoft Authenticator</b> or <b>Google Authenticator</b> on your phone, tap <b>+</b> → add account → scan this QR code. You do this only once.</p>
-        <div class="login-qr">${r.qr}</div>`
-        : '<p class="muted">Open your authenticator app and type the 6-digit code shown for Quote Desk.</p>'}
-      <form data-f2 class="fields">
-        <label class="f"><span class="lbl">6-digit code</span><input class="in mono" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required style="font-size:20px;letter-spacing:.3em"></label>
-        <div class="admin-form-actions"><button class="primary" type="submit">${enroll ? 'Confirm and sign in' : 'Unlock Admin'}</button>
-          <button class="ghostbtn" type="button" data-back>Back</button></div>
-      </form>
-      ${enroll ? '' : `<div class="admin-replacement"><button class="btn" type="button" data-replace>Set up a new authenticator QR</button>
-        <p class="help">Changing phones? You will need your current code first.</p></div>`}`);
-    const f = $('[data-f2]', root);
-    f.code.focus();
-    $('[data-back]', root).onclick = () => step1();
-    if (!enroll) $('[data-replace]', root).onclick = () => replaceFactor(r);
-
-    f.onsubmit = async (e) => {
-      e.preventDefault(); err('');
-      const btn = f.querySelector('button[type=submit]'); btn.disabled = true;
-      try {
-        await api(`${authPath}/verify`, { method: 'POST', body: { ticket, code: f.code.value.trim() } });
-        root.innerHTML = '';
-        onDone();
-      } catch (ex) {
-        err(ex.message); btn.disabled = false; f.code.select();
-        if (/timed out/i.test(ex.message)) setTimeout(() => step1(), 1500);
-      }
-    };
-  }
-
-  // The replacement QR is fetched only after the existing factor has established an
-  // admin session AND the rotation endpoint has checked the password and current code.
-  function replaceFactor(originalStep) {
-    let verified = false;
-    shell(`<h2>Set up a new authenticator</h2><p class="muted">Verify your current authenticator first. Keep its entry until the new QR has been confirmed.</p>
-      <form class="fields" data-rotation-auth>
-        <label class="f"><span class="lbl">Current authenticator code</span><input class="in mono" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label>
-        <label class="f"><span class="lbl">Confirm admin password</span><input class="in" name="current" type="password" autocomplete="current-password" required></label>
-        <div class="admin-form-actions"><button class="primary" type="submit">Verify and show new QR</button>
-        <button class="ghostbtn" type="button" data-rotation-back>Back</button></div>
-      </form>`);
-    const form = $('[data-rotation-auth]', root);
-    const submit = form.querySelector('button[type=submit]');
-    const back = $('[data-rotation-back]', root);
-    back.onclick = () => verified ? onDone() : step2(originalStep);
-    form.code.focus();
-    form.onsubmit = async event => {
-      event.preventDefault();
-      if (submit.disabled) return;
-      err(''); submit.disabled = true; back.disabled = true;
-      const code = form.code.value.trim();
-      try {
-        if (!verified) {
-          await api(`${authPath}/verify`, { method: 'POST', body: { ticket, code } });
-          verified = true;
-          ticket = null;
-        }
-        const result = await api('/api/admin/2fa/start', { method: 'POST', keepSession: true, body: { current: form.current.value, code } });
-        form.current.value = ''; form.code.value = '';
-        if (root.isConnected !== false) scanReplacement(result.qr);
-      } catch (ex) {
-        if (root.isConnected === false) return;
-        if (ex.status === 401 && (verified || /timed out/i.test(ex.message))) {
-          step1(); err('Sign in again to continue.'); return;
-        }
-        err(ex.message); submit.disabled = false; back.disabled = false;
-      }
-    };
-  }
-
-  function scanReplacement(qr) {
-    shell(`<h2>Scan your new QR</h2><p class="muted">Scan with Google or Microsoft Authenticator. Enter the code from the <b>new entry</b> within five minutes. Your current entry stays active until you confirm.</p>
-      <div class="login-qr" aria-label="New authenticator setup QR">${qr}</div>
-      <form class="fields" data-rotation-confirm>
-        <label class="f"><span class="lbl">Code from new authenticator</span><input class="in mono" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label>
-        <div class="admin-form-actions"><button class="primary" type="submit">Confirm replacement</button>
-          <button class="ghostbtn" type="button" data-keep-current>Keep current authenticator</button></div>
-      </form>`);
-    const form = $('[data-rotation-confirm]', root);
-    const submit = form.querySelector('button[type=submit]');
-    const cancel = $('[data-keep-current]', root);
-    cancel.onclick = () => { root.replaceChildren(); onDone(); };
-    form.code.focus();
-    form.onsubmit = async event => {
-      event.preventDefault();
-      if (submit.disabled) return;
-      err(''); submit.disabled = true; cancel.disabled = true;
-      try {
-        await api('/api/admin/2fa/confirm', { method: 'POST', keepSession: true, body: { code: form.code.value.trim() } });
-        if (root.isConnected === false) return;
-        shell(`<h2>New authenticator is active</h2><p class="muted">The old authenticator no longer works. All admin sessions have been signed out. Use the next code from your new authenticator to sign in.</p>
-          <button class="primary" type="button" data-sign-in-again>Sign in again</button>`);
-        $('[data-sign-in-again]', root).onclick = step1;
-      } catch (ex) {
-        if (ex.status === 401) { step1(); err('Sign in again to continue.'); return; }
-        err(ex.message); submit.disabled = false; cancel.disabled = false;
-      }
-    };
-  }
-
-  step1();
+  const path = direct ? '/api/auth/direct/login' : '/api/auth/login';
+  adminCard(root, `<h2>Administrator sign-in</h2><p class="muted">Sign in to manage payments and settings.</p>
+    <form data-f1 class="fields">
+      <label class="f"><span class="lbl">Admin email</span><input class="in" name="email" type="email" autocomplete="username" required></label>
+      <label class="f"><span class="lbl">Admin password</span><input class="in" name="password" type="password" autocomplete="current-password" required></label>
+      <div class="admin-form-actions"><button class="primary" type="submit">Sign in</button>
+        <button class="ghostbtn" type="button" data-account>Cancel</button></div>
+    </form>`);
+  const f = $('[data-f1]', root);
+  $('[data-account]', root).onclick = () => { location.hash = 'overview'; };
+  f.email.focus();
+  f.onsubmit = async event => {
+    event.preventDefault(); error(root, '');
+    const submit = f.querySelector('button');
+    if (submit.disabled) return;
+    submit.disabled = true;
+    try {
+      const result = await api(path, { method: 'POST', body: { email: f.email.value, password: f.password.value } });
+      if (result.ok !== true) throw new Error('Sign-in was not completed. Refresh and try again.');
+      f.password.value = ''; root.innerHTML = ''; onDone();
+    } catch (ex) { error(root, ex.message); submit.disabled = false; }
+  };
 }

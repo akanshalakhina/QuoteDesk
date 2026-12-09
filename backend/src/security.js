@@ -1,4 +1,4 @@
-// Security helpers: input sanitization, admin login with 2FA (authenticator app), sessions and an audit log.
+// Security helpers: input sanitization, admin email/password login, sessions and an audit log.
 // No SQL database is used (data is JSON in Redis), so SQL injection cannot reach storage, but every input is
 // still cleaned here so scripts, control characters, spreadsheet formulas and oversized values never get stored.
 const crypto = require('crypto');
@@ -43,42 +43,6 @@ function csvCell(v) {
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-// ---------- TOTP (RFC 6238): works with Microsoft Authenticator, Google Authenticator, Authy ----------
-const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-function base32(buf) {
-  let bits = 0, val = 0, out = '';
-  for (const b of buf) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
-  if (bits) out += B32[(val << (5 - bits)) & 31];
-  return out;
-}
-function unbase32(s) {
-  let bits = 0, val = 0; const out = [];
-  for (const ch of s.replace(/=+$/, '').toUpperCase()) {
-    const i = B32.indexOf(ch); if (i < 0) continue;
-    val = (val << 5) | i; bits += 5;
-    if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; }
-  }
-  return Buffer.from(out);
-}
-function hotp(secret, counter) {
-  const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(counter));
-  const h = crypto.createHmac('sha1', unbase32(secret)).update(msg).digest();
-  const o = h[h.length - 1] & 15;
-  return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, '0');
-}
-const newSecret = () => base32(crypto.randomBytes(20));
-// Accepts the current 30-second code or one step either side (phone clock drift). Returns the step used.
-function checkTotp(secret, code, lastStep = -1) {
-  const c = String(code || '').replace(/\s/g, '');
-  if (!/^\d{6}$/.test(c)) return null;
-  const now = Math.floor(Date.now() / 30000);
-  for (const step of [now, now - 1, now + 1]) {
-    if (step <= lastStep) continue; // a code can be used only once
-    if (crypto.timingSafeEqual(Buffer.from(hotp(secret, step)), Buffer.from(c))) return step;
-  }
-  return null;
-}
-
 // ---------- Passwords ----------
 function hashPassword(pw) {
   const salt = crypto.randomBytes(16);
@@ -103,7 +67,7 @@ function audit(type, text, req) {
 }
 const clientIp = (req) => String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim().slice(0, 64);
 
-// ---------- Login: password, then a 6-digit code from the authenticator app ----------
+// ---------- Administrator password login ----------
 const SESSION_HOURS = 12;
 const MAX_FAILS = 5, LOCK_MIN = 15;
 const COOKIE = 'qd_session';
@@ -128,7 +92,7 @@ function fail(s, req, why) {
   const l = s.loginFails && Date.now() - s.loginFails.at < LOCK_MIN * 60000 ? s.loginFails : { count: 0 };
   s.loginFails = { count: l.count + 1, at: Date.now() };
   audit('login_failed', why, req);
-  return bad(s.loginFails.count >= MAX_FAILS ? `Too many wrong attempts. Try again in ${LOCK_MIN} minutes.` : 'Email, password or code is not correct', 401);
+  return bad(s.loginFails.count >= MAX_FAILS ? `Too many wrong attempts. Try again in ${LOCK_MIN} minutes.` : 'Email or password is not correct', 401);
 }
 
 // Google authenticates an identity; only the owner or explicitly approved staff
@@ -212,7 +176,7 @@ function setGoogleMembers(body, req) {
   if (!Array.isArray(body.members) || body.members.length > 50) throw bad('Up to 50 team emails are allowed');
   const members = [...new Set(body.members.map(v => String(v).trim().toLowerCase()).filter(v => v && v !== ownerMail()))];
   if (members.some(v => v.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(v))) throw bad('Enter valid team email addresses');
-  requireCode(body.code, req, 'change Google workspace access');
+  requirePassword(body.current, req, 'change Google workspace access');
   const store = db.load();
   store.settings.googleMembers = members;
   store.googleBindings = (store.googleBindings || []).filter(x => approved(x.email));
@@ -247,71 +211,39 @@ function matchesBinding(record, req) {
   return expected.accountSid ? !record.standaloneBinding && record.accountSid === expected.accountSid
     : !record.accountSid && record.standaloneBinding === expected.standaloneBinding;
 }
-const ticketKey = req => req.team ? 'loginTicket' : 'directAdminTicket';
 async function directBudget(req) {
   if (!await db.allowDirectAdmin(sha(clientIp(req)))) throw bad('Too many sign-in attempts. Try again in 15 minutes.', 429);
 }
 
-// Step 1: email + password. Returns a short-lived ticket for step 2.
+// Authenticate and issue the bound session in a single password-verified request.
 async function loginPassword(body, req, res) {
   const s = db.load();
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
-  const a = adminRecord();
-  if (!a) throw bad('Admin login is not set up yet. Add ADMIN_EMAIL and ADMIN_PASSWORD in Vercel and redeploy.', 401);
+  let a = adminRecord();
+  if (!a) throw bad('Admin sign-in is not configured. Contact the owner.', 401);
   const email = String(body.email || '').trim().toLowerCase();
   const pw = String(body.password || '');
   const ok = sameText(email, a.email) && (a.bootstrap ? sameText(pw, process.env.ADMIN_PASSWORD || '') : checkPassword(pw, a.passHash));
   if (!ok) {
-    if (req.team) throw fail(s, req, `Wrong email or password for ${email.slice(0, 60)}`);
+    if (req.team) throw fail(s, req, 'Incorrect administrator credentials');
     audit('login_failed', 'Incorrect standalone administrator credentials', req);
-    throw bad('Email, password or code is not correct', 401);
+    throw bad('Email or password is not correct', 401);
   }
-  if (!req.team) {
-    req.newAdminDevice = crypto.randomBytes(32).toString('hex');
-    setCookie(req, res, req.newAdminDevice, 5 * 60, 'qd_admin_device');
+  if (a.bootstrap) {
+    a = { email: a.email, passHash: hashPassword(pw), createdAt: new Date().toISOString() };
+    s.admin = a;
+    audit('admin_created', 'Administrator account initialized', req);
   }
-  const reset = /^(1|true|yes)$/i.test(process.env.ADMIN_RESET_2FA || '');
-  // Temporary operator-controlled recovery still requires team and administrator credentials.
-  const enroll = !a.totpSecret || (reset && req.team?.email === ownerMail());
-  const ticket = crypto.randomBytes(24).toString('hex');
-  const key = ticketKey(req);
-  s[key] = { ...binding(req), attempts: 0, hash: sha(ticket), until: Date.now() + 5 * 60000, enroll, secret: enroll ? newSecret() : null };
-  db.save();
-  if (!enroll) return { step: 'code', ticket };
-  const label = encodeURIComponent(`Quote Desk:${a.email}`);
-  const otpauth = `otpauth://totp/${label}?secret=${s[key].secret}&issuer=${encodeURIComponent('Quote Desk')}&algorithm=SHA1&digits=6&period=30`;
-  const QR = require('qrcode');
-  return { step: 'enroll', ticket, qr: await QR.toString(otpauth, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }) };
-}
-
-// Step 2: the 6-digit code. On success creates the session cookie.
-function loginCode(body, req, res) {
-  const s = db.load();
-  if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
-  const key = ticketKey(req);
-  const t = s[key];
-  const given = Buffer.from(sha(String(body.ticket || '')));
-  if (!t || !matchesBinding(t, req) || Date.now() > t.until || !crypto.timingSafeEqual(given, Buffer.from(t.hash))) throw bad('Login timed out. Enter your password again.', 401);
-  let a = adminRecord();
-  const secret = t.enroll ? t.secret : a.totpSecret;
-  const step = checkTotp(secret, body.code, t.enroll ? -1 : a.lastStep ?? -1);
-  if (step == null) {
-    if (req.team) throw fail(s, req, 'Wrong authenticator code');
-    t.attempts = (t.attempts || 0) + 1;
-    if (t.attempts >= MAX_FAILS) s[key] = null;
-    audit('login_failed', 'Incorrect standalone administrator authenticator code', req);
-    throw bad('Email, password or code is not correct', 401);
-  }
-  if (a.bootstrap) { a = { email: a.email, passHash: hashPassword(process.env.ADMIN_PASSWORD), createdAt: new Date().toISOString() }; audit('admin_created', `Admin account created for ${a.email}`, req); }
-  if (t.enroll) { s.sessions = []; a.totpSecret = secret; a.totpSince = new Date().toISOString(); audit('2fa_enrolled', 'Two-factor authentication turned on', req); }
-  a.lastStep = step;
-  s.admin = a;
+  if (!req.team) req.newAdminDevice = crypto.randomBytes(32).toString('hex');
+  s.loginFails = null;
+  // Old, uncompleted enrollment/recovery challenges cannot be resumed.
   s.loginTicket = null;
   s.directAdminTicket = null;
-  s.loginFails = null;
+  s.rotation = null;
   const token = crypto.randomBytes(32).toString('hex');
-  s.sessions = [...(s.sessions || []).filter((x) => x.until > Date.now()), { ...binding(req), hash: sha(token), until: Date.now() + SESSION_HOURS * 3600000, at: new Date().toISOString(), ip: clientIp(req) }].slice(-20);
-  audit('login', 'Signed in', req);
+  s.sessions = [...(s.sessions || []).filter(x => x.until > Date.now() && x.hash !== sha(cookieOf(req) || '')),
+    { ...binding(req), hash: sha(token), until: Date.now() + SESSION_HOURS * 3600000, at: new Date().toISOString(), ip: clientIp(req) }].slice(-20);
+  audit('login', 'Administrator signed in', req);
   db.save();
   setCookie(req, res, token, SESSION_HOURS * 3600);
   if (!req.team) setCookie(req, res, deviceToken(req), SESSION_HOURS * 3600, 'qd_admin_device');
@@ -359,26 +291,23 @@ function logout(req, res, all = false) {
   setCookie(req, res, '', 0, 'qd_admin_device');
 }
 
-// Sensitive changes (UPI ID, business details, password, permanent delete) need a fresh authenticator code
-function requireCode(code, req, what) {
+// Prevent a stale or unattended browser session from changing payment or account details.
+function requirePassword(password, req, what) {
   const s = db.load();
-  const a = s.admin;
-  // 400, not 401: a wrong code here must not sign the admin out of the app
-  if (!a?.totpSecret) throw bad('Two-factor authentication is not set up');
+  if (!sessionOf(req)) throw bad('Please sign in', 401);
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`);
-  // Inside a signed-in session the code just used to sign in may be reused, so the admin need not wait 30 seconds
-  const step = checkTotp(a.totpSecret, code, (a.lastStep ?? 0) - 1);
-  if (step == null) { const e = fail(s, req, `Wrong code while trying to ${what}`); db.save(); e.message = 'That authenticator code is not correct'; e.code = 400; throw e; }
-  a.lastStep = step;
-  db.save();
+  if (typeof password !== 'string' || !password) throw bad('Enter your current admin password');
+  if (!checkPassword(password, s.admin.passHash)) {
+    fail(s, req, `Incorrect password while trying to ${what}`);
+    throw bad('Current admin password is not correct');
+  }
 }
 
 function changePassword(body, req) {
   const a = db.load().admin;
-  if (!checkPassword(body.current, a.passHash)) throw bad('Current password is not correct');
+  requirePassword(body.current, req, 'change the password');
   const pw = String(body.next || '');
   if (pw.length < 10 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) throw bad('Use at least 10 characters with letters and numbers');
-  requireCode(body.code, req, 'change the password');
   a.passHash = hashPassword(pw);
   a.passChangedAt = new Date().toISOString();
   const s = db.load();
@@ -390,47 +319,12 @@ function changePassword(body, req) {
   db.save();
 }
 
-// Keep the existing factor active until the owner proves possession of the replacement.
-async function beginRotation(body, req) {
-  const s = db.load();
-  if (!checkPassword(body.current, s.admin.passHash)) throw bad('Current admin password is not correct');
-  requireCode(body.code, req, 'replace the authenticator');
-  const secret = newSecret();
-  s.rotation = { secret, session: sha(cookieOf(req)), ...binding(req), until: Date.now() + 300000 };
-  db.save();
-  const label = encodeURIComponent(`Quote Desk:${s.admin.email}`);
-  const uri = `otpauth://totp/${label}?secret=${secret}&issuer=Quote%20Desk&algorithm=SHA1&digits=6&period=30`;
-  return { qr: await require('qrcode').toString(uri, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' }) };
-}
-function completeRotation(body, req, res) {
-  const s = db.load(), pending = s.rotation;
-  if (!pending || pending.session !== sha(cookieOf(req)) || !matchesBinding(pending, req) || pending.until < Date.now()) {
-    throw bad('Replacement timed out. Start again.');
-  }
-  if (lockedOut(s)) throw bad('Too many attempts. Try again later.');
-  const step = checkTotp(pending.secret, body.code);
-  if (step == null) {
-    fail(s, req, 'Incorrect verification for replacement authenticator');
-    throw bad('Enter the code from the new authenticator entry');
-  }
-  s.admin.totpSecret = pending.secret;
-  s.admin.totpSince = new Date().toISOString();
-  s.admin.lastStep = step;
-  s.rotation = null;
-  s.loginTicket = null;
-  s.directAdminTicket = null;
-  s.loginFails = null;
-  audit('2fa_enrolled', 'Authenticator replaced; previous admin sessions revoked', req);
-  logout(req, res, true);
-}
-
 function changeEmail(body, req) {
   const s = db.load(), a = s.admin;
-  if (!checkPassword(body.current, a.passHash)) throw bad('Current admin password is not correct');
+  requirePassword(body.current, req, 'change the admin email');
   const next = String(body.next || '').trim().toLowerCase();
   if (next.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(next)) throw bad('Enter a valid admin email');
   if (next === req.team?.email) throw bad('Choose a different email from your normal account');
-  requireCode(body.code, req, 'change the admin email');
   a.email = next;
   const current = sha(cookieOf(req) || '');
   s.sessions = s.sessions.filter(session => session.hash === current);
@@ -445,6 +339,5 @@ const fromApp = (req) => req.method === 'GET' || req.headers['x-requested-with']
 
 module.exports = {
   sanitize, cleanLine, cleanText, csvCell, bad,
-  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, directBudget, teamOf, teamLogout, beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
-  _totp: { hotp, checkTotp, base32, unbase32 },
+  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, directBudget, teamOf, teamLogout, changeEmail, configured, loginPassword, sessionOf, endBrowserSession, logout, requirePassword, changePassword, audit, fromApp, clientIp,
 };

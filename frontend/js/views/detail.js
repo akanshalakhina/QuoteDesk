@@ -218,9 +218,9 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
         openDialog({
           title: `Delete ${q.number} permanently?`, danger: true, confirm: 'Delete forever',
           body: `<p>The quote${q.invoiceNumber ? `, tax invoice ${esc(q.invoiceNumber)}` : ''} and its payment records for ${esc(q.client.name)} are removed for good. This cannot be undone.</p>
-            <label class="f"><span class="lbl">Authenticator code</span><input class="in mono" name="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" required></label>`,
+            <label class="f"><span class="lbl">Confirm admin password</span><input class="in" name="current" type="password" autocomplete="current-password" required></label>`,
           onSubmit: async (fd) => {
-            await api(`/api/quotes/${q.id}/delete`, { method: 'POST', body: { code: String(fd.get('code')).trim() } });
+            await api(`/api/quotes/${q.id}/delete`, { method: 'POST', body: { current: String(fd.get('current') || '') } });
             toast(`${q.number} deleted`); refreshNav(); location.hash = 'quotes';
           },
         });

@@ -321,9 +321,9 @@ async function quoteAction(q, action, req, base) {
   } else if (action === 'verify-claim') {
     const b = await readBody(req);
     pay.verifyClaim(q, b);
-  } else if (action === 'delete') { // permanent: needs a fresh authenticator code
+  } else if (action === 'delete') { // permanent: needs the current admin password
     const b = await readBody(req);
-    sec.requireCode(b.code, req, `delete ${q.number}`);
+    sec.requirePassword(b.current, req, `delete ${q.number}`);
     const s = db.load();
     s.quotes = s.quotes.filter((x) => x.id !== q.id);
     forget(q.text);
@@ -457,7 +457,7 @@ async function payRoute(req, res, q, sub, url, base) {
   return true;
 }
 
-// ---------- Admin: login with 2FA, settings, history ----------
+// ---------- Admin: password sign-in, settings, history ----------
 const COMPANY_FIELDS = { name: 80, gstin: 15, email: 120, phone: 20, address: 200 };
 function adminView() {
   const s = db.load();
@@ -466,7 +466,7 @@ function adminView() {
     company: invoice.company(),
     payment: pay.settings(),
     google: sec.googleMembers(),
-    security: { email: a.email, twoFactorSince: a.totpSince || null, passwordChangedAt: a.passChangedAt || a.createdAt || null, activeSessions: (s.sessions || []).filter((x) => x.until > Date.now()).length },
+    security: { email: a.email, passwordChangedAt: a.passChangedAt || a.createdAt || null, activeSessions: (s.sessions || []).filter((x) => x.until > Date.now()).length },
     integrations: {
       email: invoice.emailMode === 'resend' ? `Resend, sending from ${process.env.EMAIL_FROM ? 'your domain' : 'onboarding@resend.dev (test mode, only to the Resend account owner)'}` : 'Not connected (RESEND_API_KEY missing)',
       inbound: process.env.RESEND_WEBHOOK_SECRET ? 'On' : 'Off (RESEND_WEBHOOK_SECRET missing)',
@@ -483,7 +483,7 @@ async function adminRoute(req, res, p) {
   if (p === '/api/admin/google-members' && req.method === 'PUT') { sec.setGoogleMembers(await readBody(req), req); await json(res, 200, adminView()); return true; }
   if (p === '/api/admin/company' && req.method === 'PUT') {
     const b = await readBody(req);
-    sec.requireCode(b.code, req, 'change business details');
+    sec.requirePassword(b.current, req, 'change business details');
     const c = {};
     for (const [k, max] of Object.entries(COMPANY_FIELDS)) c[k] = sec.cleanLine(b[k], max);
     if (!c.name) throw bad('Business name is required');
@@ -502,15 +502,13 @@ async function adminRoute(req, res, p) {
     if (upiId && !pay.UPI_ID.test(upiId)) throw bad('UPI ID should look like yourname@okhdfcbank');
     const qrMinutes = Math.round(Number(b.qrMinutes) || 10);
     if (qrMinutes < 2 || qrMinutes > 60) throw bad('QR validity should be between 2 and 60 minutes');
-    sec.requireCode(b.code, req, 'change the UPI ID');
+    sec.requirePassword(b.current, req, 'change the UPI ID');
     const before = pay.settings().upiId;
     db.load().settings.payment = { upiId, payeeName: sec.cleanLine(b.payeeName, 60), qrMinutes };
     sec.audit('upi', before !== upiId ? `UPI ID changed from ${before || 'none'} to ${upiId || 'none'}` : 'Payment settings changed', req);
     db.save();
     await json(res, 200, adminView()); return true;
   }
-  if (p === '/api/admin/2fa/start' && req.method === 'POST') { await json(res, 200, await sec.beginRotation(await readBody(req), req)); return true; }
-  if (p === '/api/admin/2fa/confirm' && req.method === 'POST') { sec.completeRotation(await readBody(req), req, res); await json(res, 200, { ok: true }); return true; }
   if (p === '/api/admin/email' && req.method === 'POST') { sec.changeEmail(await readBody(req), req); await json(res, 200, { ok: true }); return true; }
   if (p === '/api/admin/password' && req.method === 'POST') { sec.changePassword(await readBody(req), req); await json(res, 200, { ok: true }); return true; }
   if (p === '/api/admin/logout-all' && req.method === 'POST') { sec.logout(req, res, true); await json(res, 200, { ok: true }); return true; }
@@ -638,17 +636,16 @@ async function handler(req, res) {
         accounts.clear(res, base);
         return await json(res, 200, { ok: true });
       }
-      if (req.method === 'POST' && ['/api/auth/direct/login', '/api/auth/direct/verify'].includes(p)) {
+      if (req.method === 'POST' && p === '/api/auth/direct/login') {
         if (req.team) return await json(res, 400, { error: 'Use the team administrator sign-in form' });
         await sec.directBudget(req);
         const body = await readBody(req);
-        const result = p === '/api/auth/direct/login' ? await sec.loginPassword(body, req, res) : sec.loginCode(body, req, res);
+        const result = await sec.loginPassword(body, req, res);
         return await json(res, 200, result);
       }
       if (!req.team && !administrator) return await json(res, req.account ? 403 : 401, { error: 'Internal sign-in required' });
       if (p === '/api/auth/me') return await json(res, 200, { email: sec.sessionOf(req), configured: sec.configured() });
       if (req.team && p === '/api/auth/login' && req.method === 'POST') return await json(res, 200, await sec.loginPassword(await readBody(req), req, res));
-      if (req.team && p === '/api/auth/verify' && req.method === 'POST') return await json(res, 200, sec.loginCode(await readBody(req), req, res));
       if (p === '/api/auth/logout' && req.method === 'POST') {
         sec.endBrowserSession(req, res);
         return await json(res, 200, { ok: true });

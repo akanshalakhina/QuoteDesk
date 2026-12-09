@@ -67,7 +67,7 @@ after(async () => {
   await new Promise(resolve => server.close(resolve));
   fs.rmSync(scratch, { recursive: true, force: true });
 });
-let session, secret, quote, primary, rotatedPassword;
+let session, quote, primary, rotatedPassword;
 async function signIn(sub, email, verified = true, method = 'email') {
   const start = await httpCall('/api/account/start?method=' + method);
   assert.equal(start.status, 303);
@@ -105,7 +105,6 @@ async function teamSignIn() {
 }
 const primaryAuth = () => ({ cookie: primary, 'x-requested-with': 'quotedesk' });
 const auth = () => ({ cookie: `${primary}; ${session}`, 'x-requested-with': 'quotedesk' });
-const totp = () => sec._totp.hotp(secret, Math.floor(Date.now() / 30000));
 
 test('anonymous requests cannot read private routes; logout does not create anonymous audit rows', async () => {
   for (const route of ['quotes', 'stats', 'ratecard', 'history', 'history.csv', 'admin/settings']) {
@@ -125,52 +124,49 @@ test('team-bound admin login cannot be initiated without a provisioned internal 
   assert.equal(res.status, 401);
   assert.equal(res.headers.get('set-cookie'), null);
 });
-test('standalone Admin accepts bootstrap env credentials but only issues an enrollment challenge, not access', async () => {
+test('standalone bootstrap checks env credentials and creates a browser-bound password session', async () => {
   const attempt = await httpCall('/api/auth/direct/login', 'POST', {
     email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD,
   }, appHeaders);
   assert.equal(attempt.status, 200);
-  assert.equal(attempt.value.step, 'enroll');
-  assert.match(attempt.value.qr, /<svg/);
-  assert.ok(!Object.hasOwn(attempt.value, 'secret'));
-  assert.ok(!attempt.headers.getSetCookie().some(c => c.startsWith('qd_session=')));
-  const device = attempt.headers.getSetCookie().find(c => c.startsWith('qd_admin_device=')).split(';')[0];
+  assert.deepEqual(attempt.value, { ok: true, email: process.env.ADMIN_EMAIL });
+  const cookies = attempt.headers.getSetCookie().map(line => line.split(';')[0]);
+  const device = cookies.find(c => c.startsWith('qd_admin_device='));
   assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: device })).status, 401);
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: cookies.join('; ') })).status, 200);
 });
-test('team can read business records, but administrator password alone cannot unlock settings', async () => {
+
+test('team sign-in does not grant admin; verified admin email and password grant access in one step', async () => {
   primary = await teamSignIn();
-  const first = await httpCall('/api/auth/login', 'POST', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }, primaryAuth());
-  assert.equal(first.value.step, 'enroll');
-  assert.equal(first.headers.get('set-cookie'), null);
-  assert.equal(Object.hasOwn(first.value, 'secret'), false);
-  assert.match(first.value.qr, /<svg/);
-  secret = db.load().loginTicket.secret; // test-only data in disposable store
-  const second = await httpCall('/api/auth/verify', 'POST', { ticket: first.value.ticket, code: totp() }, primaryAuth());
-  assert.equal(second.status, 200);
-  const cookie = second.headers.get('set-cookie');
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, primaryAuth())).status, 403);
+  const result = await httpCall('/api/auth/login', 'POST', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }, primaryAuth());
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.value, { ok: true, email: process.env.ADMIN_EMAIL });
+  const cookie = result.headers.get('set-cookie');
   assert.match(cookie, /HttpOnly/);
   assert.match(cookie, /SameSite=Strict/);
   session = cookie.split(';')[0];
-  assert.equal((await httpCall('/api/quotes', 'GET', undefined, auth())).status, 200);
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, auth())).status, 200);
 });
+
 test('UPI settings need the app header and step-up authentication', async () => {
   const cfg = { upiId: 'merchant@bank', payeeName: 'Test', qrMinutes: 10 };
   assert.equal((await httpCall('/api/admin/payment', 'PUT', cfg, { cookie: `${primary}; ${session}` })).status, 403);
   assert.equal((await httpCall('/api/admin/payment', 'PUT', cfg, auth())).status, 400);
-  assert.equal((await httpCall('/api/admin/payment', 'PUT', { ...cfg, code: totp() }, auth())).status, 200);
+  assert.equal((await httpCall('/api/admin/payment', 'PUT', { ...cfg, current: process.env.ADMIN_PASSWORD }, auth())).status, 200);
 });
 test('admin approval grants Google users read-only access, and removing approval invalidates their sessions', async () => {
   const member = { email: 'fixture-member@gmail.com', sub: 'member-fixture' };
   const changes = { members: [member.email] };
   assert.equal((await httpCall('/api/admin/google-members', 'PUT', changes, primaryAuth())).status, 403);
   assert.equal((await httpCall('/api/admin/google-members', 'PUT', changes, auth())).status, 400);
-  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { ...changes, code: totp() }, auth())).status, 200);
+  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { ...changes, current: process.env.ADMIN_PASSWORD }, auth())).status, 200);
   const signed = await googleAttempt(member);
   assert.equal(signed.status, 200);
   const memberHeaders = { ...appHeaders, cookie: signed.headers.getSetCookie().find(c => c.startsWith('qd_team=')).split(';')[0] };
   assert.equal((await httpCall('/api/history', 'GET', undefined, memberHeaders)).status, 200);
   assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, memberHeaders)).status, 403);
-  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { members: [], code: totp() }, auth())).status, 200);
+  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { members: [], current: process.env.ADMIN_PASSWORD }, auth())).status, 200);
   assert.equal((await httpCall('/api/history', 'GET', undefined, memberHeaders)).status, 401);
 });
 test('dynamic templates cover the saved service catalogue and reprice without creating an enquiry', async () => {
@@ -225,11 +221,10 @@ test('a named template persists with scope only, stays team-only, and follows ch
 });
 test('password rotation invalidates other sessions and outstanding login tickets', async () => {
   const other = crypto.randomBytes(32).toString('hex');
-  db.load().sessions.push({ accountSid: db.load().sessions[0].accountSid, hash: crypto.createHash('sha256').update(other).digest('hex'), until: Date.now() + 60000 });
+  db.load().sessions.push({ accountSid: db.load().sessions.find(s => s.accountSid).accountSid, hash: crypto.createHash('sha256').update(other).digest('hex'), until: Date.now() + 60000 });
   const next = random() + 'a1';
   rotatedPassword = next;
-  await httpCall('/api/auth/login', 'POST', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }, primaryAuth());
-  const result = await httpCall('/api/admin/password', 'POST', { current: process.env.ADMIN_PASSWORD, next, code: totp() }, auth());
+  const result = await httpCall('/api/admin/password', 'POST', { current: process.env.ADMIN_PASSWORD, next }, auth());
   assert.equal(result.status, 200);
   assert.equal(db.load().loginTicket, null);
   assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: `${primary}; qd_session=${other}` })).status, 403);
@@ -422,15 +417,12 @@ test('invalid manual payment does not accept a sent quote or email an invoice', 
   assert.equal(q.status, 'sent');
   assert.equal(q.invoiceNumber, undefined);
 });
-test('expiry and replay checks apply to admin login tickets and authenticator codes', async () => {
-  const step = Math.floor(Date.now() / 30000);
-  assert.equal(sec._totp.checkTotp(secret, sec._totp.hotp(secret, step), step), null);
-  assert.equal(sec._totp.checkTotp(secret, sec._totp.hotp(secret, step - 3)), null);
-  const ticket = random();
-  db.load().loginTicket = { accountSid: db.load().sessions[0].accountSid, hash: crypto.createHash('sha256').update(ticket).digest('hex'), until: Date.now() - 1 };
-  const response = await httpCall('/api/auth/verify', 'POST', { ticket, code: totp() }, primaryAuth());
-  assert.equal(response.status, 401);
-  assert.equal(response.headers.get('set-cookie'), null);
+test('retired admin verification endpoints do not issue sessions', async () => {
+  for (const path of ['/api/auth/verify', '/api/auth/direct/verify']) {
+    const response = await httpCall(path, 'POST', { code: 'unused', ticket: random() }, auth());
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get('set-cookie'), null);
+  }
 });
 
 test('bundled auto-send cap still holds an above-limit quote for owner review', async () => {
@@ -554,11 +546,10 @@ test('admin session is bound to the specific internal team session', async () =>
     assert.equal((await httpCall(path, 'GET', undefined, auth())).status, 200);
   }
 });
-test('administrator email changes only after admin password and authenticator check', async () => {
-  const change = { next: 'separate-admin@desk.invalid', current: rotatedPassword };
-  const denied = await httpCall('/api/admin/email', 'POST', change, auth());
-  assert.equal(denied.status, 400);
-  const accepted = await httpCall('/api/admin/email', 'POST', { ...change, code: totp() }, auth());
+test('administrator email changes only after reconfirming the current password', async () => {
+  const change = { next: 'separate-admin@desk.invalid' };
+  assert.equal((await httpCall('/api/admin/email', 'POST', change, auth())).status, 400);
+  const accepted = await httpCall('/api/admin/email', 'POST', { ...change, current: rotatedPassword }, auth());
   assert.equal(accepted.status, 200);
   assert.equal(db.load().admin.email, change.next);
 });
@@ -573,24 +564,15 @@ test('team logout revokes both internal sessions', async () => {
   assert.equal((await httpCall('/api/quotes', 'GET', undefined, auth())).status, 401);
 });
 
-test('authenticator replacement is QR-only, requires confirmation, and revokes previous admin sessions', async () => {
+test('retired enrollment and rotation routes cannot change the account', async () => {
   primary = await teamSignIn();
-  // Select a later valid time step for this new disposable admin sign-in.
-  const code = sec._totp.hotp(secret, Math.floor(Date.now()/30000) + 1);
-  const first = await httpCall('/api/auth/login', 'POST', { email: db.load().admin.email, password: rotatedPassword }, primaryAuth());
-  const elevated = await httpCall('/api/auth/verify', 'POST', { ticket: first.value.ticket, code }, primaryAuth());
-  assert.equal(elevated.status, 200);
-  session = elevated.headers.get('set-cookie').split(';')[0];
-  const start = await httpCall('/api/admin/2fa/start', 'POST', { current: rotatedPassword, code }, auth());
-  assert.equal(start.status, 200);
-  assert.deepEqual(Object.keys(start.value), ['qr']);
-  assert.equal(db.load().admin.totpSecret, secret);
-  const replacement = db.load().rotation.secret;
-  assert.notEqual(replacement, secret);
-  const freshCode = sec._totp.hotp(replacement, Math.floor(Date.now()/30000));
-  assert.equal((await httpCall('/api/admin/2fa/confirm', 'POST', { code: freshCode }, auth())).status, 200);
-  assert.equal(db.load().admin.totpSecret, replacement);
-  assert.equal(db.load().sessions.length, 0);
+  const login = await httpCall('/api/auth/login', 'POST', { email: db.load().admin.email, password: rotatedPassword }, primaryAuth());
+  assert.equal(login.status, 200);
+  session = login.headers.get('set-cookie').split(';')[0];
+  for (const path of ['/api/admin/2fa/start', '/api/admin/2fa/confirm']) {
+    assert.equal((await httpCall(path, 'POST', {}, auth())).status, 404);
+  }
+  await httpCall('/api/auth/logout', 'POST', {}, auth());
   assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, auth())).status, 403);
 });
 
@@ -637,7 +619,7 @@ test('workspace cannot be opened if Google client ID is missing, without fallbac
     assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 401);
   } finally { process.env.GOOGLE_CLIENT_ID = original; }
 });
-test('the welcome screen uses the Google button, does not unlock on click alone, and admin still needs two credentials', async () => {
+test('the welcome screen uses the Google button, does not unlock on click alone, and Admin uses one email/password submission', async () => {
   const { login, adminLogin } = await import('../frontend/js/views/login.js');
   const originalFetch = global.fetch, originalWindow = global.window, originalLocation = global.location;
   let googleOptions, googleRendered = false, navigated = false;
@@ -659,8 +641,7 @@ test('the welcome screen uses the Google button, does not unlock on click alone,
     if (url === '/api/team/me') return Response.json({ email: null, admin: false });
     if (url === '/api/team/google/start') return Response.json({ configured: true, clientId: 'fixture', nonce: 'fixture-nonce' });
     if (url === '/api/team/google/verify') return Response.json({ email: 'fixture', admin: false });
-    if (url === '/api/auth/login') return Response.json({ step: 'code', ticket: 'fixture' });
-    if (url === '/api/auth/verify') return Response.json({ ok: true });
+    if (url === '/api/auth/login') return Response.json({ ok: true, email: 'fixture' });
     throw new Error('Unexpected route');
   };
   try {
@@ -674,8 +655,7 @@ test('the welcome screen uses the Google button, does not unlock on click alone,
     adminLogin(host, () => { elevated = true; });
     assert.match(host.innerHTML, /Admin email/); assert.match(host.innerHTML, /Admin password/);
     await form.onsubmit({ preventDefault() {} });
-    assert.equal(elevated, false); assert.match(host.innerHTML, /6-digit code/);
-    await controls.get('[data-f2]').onsubmit({ preventDefault() {} });
+    assert.doesNotMatch(host.innerHTML, /6-digit code/);
     assert.equal(elevated, true);
   } finally { global.fetch = originalFetch; global.window = originalWindow; global.location = originalLocation; }
 });
@@ -921,96 +901,50 @@ test('rate-card template picker renders catalogue rows and updates the visible e
   } finally { global.fetch = previous; }
 });
 
-test('standalone Admin authenticates without Google and binds both steps to the browser; logout revokes it', async () => {
-  const previous = process.env.GOOGLE_CLIENT_ID, reset = process.env.ADMIN_RESET_2FA;
+test('standalone password login works without Google, binds the session to the browser, and logout revokes access', async () => {
+  const previous = process.env.GOOGLE_CLIENT_ID;
   delete process.env.GOOGLE_CLIENT_ID;
-  process.env.ADMIN_RESET_2FA = '1'; // direct login cannot use recovery to replace an existing factor
   try {
     const credentials = { email: db.load().admin.email, password: rotatedPassword };
     const wrong = await httpCall('/api/auth/direct/login', 'POST', { ...credentials, password: 'not-the-admin-password' }, appHeaders);
     assert.equal(wrong.status, 401);
     assert.equal(wrong.headers.get('set-cookie'), null);
-    const step1 = await httpCall('/api/auth/direct/login', 'POST', credentials, appHeaders);
-    assert.equal(step1.status, 200);
-    assert.equal(step1.value.step, 'code');
-    const device = step1.headers.getSetCookie().find(c => /^qd_admin_device=[a-f0-9]{64};/.test(c)).split(';')[0];
-    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: device })).status, 401);
-    const step = Math.max(Math.floor(Date.now()/30000), db.load().admin.lastStep + 1);
-    const proof = { ticket: step1.value.ticket, code: sec._totp.hotp(db.load().admin.totpSecret, step) };
-    assert.equal((await httpCall('/api/auth/direct/verify', 'POST', proof, appHeaders)).status, 401);
-    const withDevice = { ...appHeaders, cookie: device };
-    assert.equal((await httpCall('/api/auth/direct/verify', 'POST', { ...proof, code: 'invalid' }, withDevice)).status, 401);
-    const step2 = await httpCall('/api/auth/direct/verify', 'POST', proof, withDevice);
-    assert.equal(step2.status, 200);
-    const sessionCookie = step2.headers.getSetCookie().find(c => /^qd_session=[a-f0-9]{64};/.test(c)).split(';')[0];
-    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: sessionCookie })).status, 401);
-    const signed = { ...appHeaders, cookie: `${sessionCookie}; ${device}` };
-    const me = (await httpCall('/api/team/me', 'GET', undefined, signed)).value;
-    assert.equal(me.workspace, 'team'); assert.equal(me.admin, true);
-    for (const endpoint of ['/api/admin/settings', '/api/history', '/api/quotes']) {
-      assert.equal((await httpCall(endpoint, 'GET', undefined, signed)).status, 200);
+    const correct = await httpCall('/api/auth/direct/login', 'POST', credentials, appHeaders);
+    assert.equal(correct.status, 200);
+    const cookies = correct.headers.getSetCookie().map(c => c.split(';')[0]);
+    assert.equal(cookies.length, 2);
+    for (const fragment of cookies) {
+      assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: fragment })).status, 401);
     }
-    assert.equal((await httpCall('/api/team/logout', 'POST', {}, signed)).status, 200);
-    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, signed)).status, 401);
+    const headers = { ...appHeaders, cookie: cookies.join('; ') };
+    assert.equal((await httpCall('/api/team/me', 'GET', undefined, headers)).value.admin, true);
+    assert.equal((await httpCall('/api/team/logout', 'POST', {}, headers)).status, 200);
+    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, headers)).status, 401);
   } finally {
-    if (previous === undefined) delete process.env.GOOGLE_CLIENT_ID; else process.env.GOOGLE_CLIENT_ID = previous;
-    if (reset === undefined) delete process.env.ADMIN_RESET_2FA; else process.env.ADMIN_RESET_2FA = reset;
+    if (previous !== undefined) process.env.GOOGLE_CLIENT_ID = previous;
   }
 });
 
-test('Admin step 2 offers a replacement QR only after existing-factor verification and explicit confirmation', async () => {
+test('Admin tab never opens without a successful password response or asks for a second factor', async () => {
   const { adminLogin } = await import('../frontend/js/views/login.js');
   const previous = global.fetch;
   const controls = new Map();
-  const field = value => ({ value, focus() {}, select() {} });
-  const form = fields => {
-    const button = { disabled: false };
-    return { ...fields, querySelector: () => button };
-  };
-  const root = { innerHTML: '', isConnected: true, querySelector(key) {
-    if (!controls.has(key)) controls.set(key, {});
-    return controls.get(key);
-  } };
-  const f1 = form({ email: field('owner@example.invalid'), password: field('fixture') });
-  const f2 = form({ code: field('') });
-  const replace = form({ code: field('not-valid'), current: field('fixture') });
-  const confirm = form({ code: field('new-code') });
-  controls.set('[data-f1]', f1);
-  controls.set('[data-f2]', f2);
-  controls.set('[data-rotation-auth]', replace);
-  controls.set('[data-rotation-confirm]', confirm);
-  const calls = [];
-  global.fetch = async (url, opts) => {
-    calls.push(url);
-    const data = JSON.parse(opts.body);
-    if (url === '/api/auth/direct/login') return Response.json({ step: 'code', ticket: 'fixture-ticket' });
-    if (url === '/api/auth/direct/verify') {
-      return data.code === 'current-code' ? Response.json({ ok: true }) : Response.json({ error: 'Wrong code' }, { status: 401 });
-    }
-    if (url === '/api/admin/2fa/start') {
-      assert.equal(data.current, 'fixture'); assert.equal(data.code, 'current-code');
-      return Response.json({ qr: '<svg data-fixture="replacement"></svg>' });
-    }
-    if (url === '/api/admin/2fa/confirm') return Response.json({ ok: true });
-    throw new Error('Unexpected endpoint');
-  };
-  const event = { preventDefault() {} };
+  const field = value => ({ value, focus() {} });
+  const button = {};
+  const form = { email: field('test'), password: field('test'), querySelector: () => button };
+  controls.set('[data-f1]', form);
+  const root = { innerHTML: '', querySelector(key) { if (!controls.has(key)) controls.set(key, {}); return controls.get(key); } };
+  let done = false;
+  const paths = [];
   try {
-    adminLogin(root, () => assert.fail('Replacement must not take user to the dashboard'), { direct: true });
-    await f1.onsubmit(event);
-    assert.match(root.innerHTML, /Set up a new authenticator QR/);
-    assert.doesNotMatch(root.innerHTML, /<svg/);
-    controls.get('[data-replace]').onclick();
-    await replace.onsubmit(event);
-    assert.doesNotMatch(root.innerHTML, /<svg/);
-    assert.ok(!calls.includes('/api/admin/2fa/start'));
-    replace.code.value = 'current-code';
-    await replace.onsubmit(event);
-    assert.match(root.innerHTML, /Scan your new QR/);
-    assert.match(root.innerHTML, /data-fixture="replacement"/);
-    assert.ok(!calls.includes('/api/admin/2fa/confirm'));
-    await confirm.onsubmit(event);
-    assert.match(root.innerHTML, /New authenticator is active/);
-    assert.doesNotMatch(root.innerHTML, /<svg/);
+    global.fetch = async url => { paths.push(url); return Response.json({ error: 'Incorrect password' }, { status: 401 }); };
+    adminLogin(root, () => { done = true; }, { direct: true });
+    assert.doesNotMatch(root.innerHTML, /authenticator|QR|one-time-code/i);
+    await form.onsubmit({ preventDefault() {} });
+    assert.equal(done, false);
+    global.fetch = async url => { paths.push(url); return Response.json({ ok: true }); };
+    await form.onsubmit({ preventDefault() {} });
+    assert.equal(done, true);
+    assert.deepEqual(paths, ['/api/auth/direct/login', '/api/auth/direct/login']);
   } finally { global.fetch = previous; }
 });

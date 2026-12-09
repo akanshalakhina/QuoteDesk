@@ -98,7 +98,7 @@ async function route(soft = false) {
   current = null;
   const y = window.scrollY;
   // Render the sign-in flow in its own tab mount. An in-flight verification cannot
-  // paint a password or TOTP form into a different tab after navigation.
+  // paint a password form into a different tab after navigation.
   if (name === 'admin' && !team?.admin) {
     const mount = document.createElement('div');
     view.replaceChildren(mount);
