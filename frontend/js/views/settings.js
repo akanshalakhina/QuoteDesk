@@ -53,7 +53,7 @@ export async function settings(view, { sub, setRateCard, canManage }) {
         ${field('gstPercent', 'GST', rc.gstPercent, '%')}</div></div>
       <div class="setsec"><div><h3>Auto-send rule</h3><p>Quotes that pass both checks go to the client without a human. Everything else waits on the Review desk.</p></div><div class="formgrid">
         ${field('autoSend.minConfidence', 'Minimum confidence', Math.round(rc.autoSend.minConfidence * 100), '%', 'How sure the system must be about the scope')}
-        ${field('autoSend.maxTotal', 'Maximum total', rc.autoSend.maxTotal, '₹', 'Bigger quotes always get a human look')}</div></div>
+        ${field('autoSend.maxTotal', 'Maximum total', rc.autoSend.maxTotal, '₹', 'You may set a stricter limit. Above ₹2,00,000, quotes always go to Archive.')}</div></div>
       <div class="savebar"><span class="muted" data-dirty>All changes saved</span><button type="button" class="btn" data-reset disabled>Undo changes</button><button class="primary" type="submit" data-save disabled>Save rate card</button></div>
     </form>`);
 

@@ -69,7 +69,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
         ${(q.schedule || []).length ? `<ol class="sched">${q.schedule.map((m) => `<li class="${m.status}"><span><b>${esc(m.label)} · ${m.pct}%</b><small>${esc(m.when)}</small></span><span class="mono">${inr(m.amount)}<small>Paid ${inr(m.paid)} · Pending ${inr(m.due)}</small><small>${m.status === 'paid' ? 'Paid in full' : m.status === 'due' ? 'Due now' : 'Upcoming'}</small></span></li>`).join('')}</ol>` : ''}
         ${(q.payments || []).length ? `<h3 style="margin:16px 0 4px;font-size:13px">Payments received</h3><dl class="kv">${q.payments.map((p) => `<dt>${esc(fmtDate(p.at))} · ${esc(p.mode || 'UPI')}${p.ref ? ` · <span class="mono">${esc(p.ref)}</span>` : ''}</dt><dd class="mono">${inr(p.amount)}</dd>`).join('')}</dl>` : ''}
       </div>` : '';
-    return `<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><h2>Status</h2>${status(q.status)}</div>${body}${pay}
+    return `<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><h2>Status</h2>${status(q.status)}</div>${q.reviewBucket === 'archive' ? `<div class="notice"><b>High-value Archive</b> · Suggested total ${inr(q.pricing.total)}. Automatic email is on hold.</div>` : ''}${body}${pay}
       <dl class="kv" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line)">
         <dt>Type</dt><dd>${KIND[q.kind] || '—'}</dd>
         <dt>Scope read by</dt><dd>${esc(LANE[e.source] || e.source)}${e.similarity && e.similarity < 1 ? `, ${Math.round(e.similarity * 100)}% match` : ''}</dd>

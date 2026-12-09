@@ -442,6 +442,65 @@ test('bundled auto-send cap still holds an above-limit quote for owner review', 
   assert.equal(res.value.status, 'needs_review');
   assert.equal(res.value.delivery, undefined);
 });
+test('cache-first enquiry: exactly ₹2 lakh sends, client acceptance emails the invoice once; ₹2,00,001 is archived even with a higher saved limit', async () => {
+  const original = db.getRateCard();
+  const outbox = path.join(scratch, 'outbox');
+  const messages = () => fs.readdirSync(outbox).length;
+  const brief = 'A distinctive quotation fixture for a single catalog website';
+  const client = { name: 'Flow fixture', email: 'flow@desk.invalid', text: brief };
+  try {
+    const rc = structuredClone(original);
+    rc.autoSend.maxTotal = 500000;
+    rc.gstPercent = 0;
+    for (const k of Object.keys(rc.overheads)) rc.overheads[k] = 0;
+    rc.catalog.find(c => c.id === 'web_pages').hours = { dev: 1 };
+    rc.rates.dev = 200000;
+    rc.complexityMultiplier.low = 1;
+    db.saveRateCard(rc);
+    learn(brief, [{ id: 'web_pages', qty: 1 }], 'low', 'normal');
+    const before = messages();
+    const send = await httpCall('/api/public/enquiry', 'POST', client);
+    assert.equal(send.status, 201);
+    const first = db.load().quotes.find(q => q.number === send.value.number);
+    assert.equal(first.extraction.source, 'cache-exact');
+    assert.equal(first.pricing.total, 200000);
+    assert.equal(first.status, 'sent');
+    assert.equal(first.delivery.to, client.email);
+    assert.equal(messages(), before + 1);
+    const link = `/api/public/accept/${first.id}?t=${first.token}`;
+    await httpCall(link);
+    assert.equal(first.invoiceNumber, undefined);
+    assert.equal((await httpCall(link, 'POST', {})).status, 200);
+    assert.equal(first.acceptedBy, 'client');
+    assert.ok(first.invoiceNumber);
+    assert.equal(first.invoiceDelivery.to, client.email);
+    assert.equal(messages(), before + 2);
+    await httpCall(link, 'POST', {});
+    assert.equal(messages(), before + 2);
+
+    rc.rates.dev = 200001;
+    db.saveRateCard(rc);
+    const held = await httpCall('/api/public/enquiry', 'POST', client);
+    assert.equal(held.status, 201);
+    const second = db.load().quotes.find(q => q.number === held.value.number);
+    assert.equal(second.extraction.source, 'cache-exact');
+    const url = `/api/quotes/${second.id}`;
+    const draft = (await httpCall(url, 'GET', undefined, primaryAuth())).value;
+    assert.equal(draft.pricing.total, 200001);
+    assert.equal(draft.status, 'needs_review');
+    assert.equal(draft.reviewBucket, 'archive');
+    assert.equal(draft.sentAt, undefined);
+    assert.equal(draft.invoiceNumber, undefined);
+    assert.equal(messages(), before + 2);
+    assert.equal((await httpCall(url + '/approve', 'POST', {}, primaryAuth())).status, 403);
+    const approved = await httpCall(url + '/approve', 'POST', {}, auth());
+    assert.equal(approved.value.status, 'sent');
+    assert.equal(approved.value.reviewBucket, null);
+    assert.equal(approved.value.sentBy, 'reviewer');
+    assert.equal(approved.value.invoiceNumber, undefined);
+    assert.equal(messages(), before + 3);
+  } finally { db.saveRateCard(original); }
+});
 test('plain UPI QR created offline binds expected amount to first milestone', () => {
   const code = `
     const assert = require('node:assert/strict');

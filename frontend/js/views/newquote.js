@@ -75,7 +75,7 @@ export function newQuote(view, { rateCard }) {
         <div class="divider"></div>
         <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
           <button class="primary lg" type="submit" data-go>${I.send}<span>Create quote</span></button>
-          <span class="muted" style="font-size:13px;flex:1;min-width:200px">Goes out on its own when confidence is ${fmtPct(rc.autoSend.minConfidence)} or more, the total is ${inr(rc.autoSend.maxTotal)} or less and an email is given. Anything else waits on the Review desk.</span>
+          <span class="muted" style="font-size:13px;flex:1;min-width:200px">Goes out on its own when confidence is ${fmtPct(rc.autoSend.minConfidence)} or more, the total is ${inr(Math.min(200000, rc.autoSend.maxTotal))} or less and an email is given. Above ₹2,00,000 goes to Archive; other held drafts go to Review desk.</span>
         </div>
       </form>
 
@@ -101,12 +101,12 @@ export function newQuote(view, { rateCard }) {
       <div class="lanes-ex">
         <div class="l"><b>1</b><span>Exact cache<small>Has this exact brief been quoted before</small></span><span class="c">₹0</span></div>
         <div class="l"><b>2</b><span>Similar past quote<small>82% or closer match, quantities re-read from this message</small></span><span class="c">₹0</span></div>
-        <div class="l"><b>3</b><span>Keyword rules<small>English and Hinglish words, counts, rush words</small></span><span class="c">₹0</span></div>
-        <div class="l paid"><b>4</b><span>AI, only if still unsure<small>Picks catalog items only, never prices</small></span><span class="c">about ₹0.03</span></div>
+        <div class="l paid"><b>3</b><span>AI on a cache miss<small>Reads the brief against the catalog; never sets prices</small></span><span class="c">If connected</span></div>
+        <div class="l"><b>4</b><span>Keyword rules<small>Fallback when AI is unavailable</small></span><span class="c">₹0</span></div>
       </div>
       <div class="gate"><b style="color:var(--ink);font-weight:500">Then the price engine and the safety check</b>
         <ul><li>Hours × role rate × complexity, plus PM, QA, buffer and ${rc.gstPercent}% GST</li>
-        <li>Confident, ${inr(rc.autoSend.maxTotal)} or less and email given: sent in seconds</li>
+        <li>Confident, ${inr(Math.min(200000, rc.autoSend.maxTotal))} or less and email given: sent in seconds</li>
         <li>Otherwise: a draft on the Review desk with a 60 minute countdown</li></ul></div>
     </section>`;
 
@@ -124,7 +124,7 @@ export function newQuote(view, { rateCard }) {
       const p = await api('/api/price', { method: 'POST', body: { items, complexity: form.complexity.value, urgency: form.urgency.value, returning: form.returning.checked } });
       if (seq !== estSeq) return;
       side.innerHTML = `<div class="est"><div class="sheet"><div class="sheet-head" style="padding-bottom:16px"><div class="doc"><b>Live estimate</b>Not saved until you press Create quote</div></div>${lineRows(p)}${totalBlock(p)}
-        ${p.total > rc.autoSend.maxTotal ? `<div class="notice">Above ${inr(rc.autoSend.maxTotal)}, so this goes to the Review desk instead of sending on its own.</div>` : ''}</div></div>`;
+        ${p.total > 200000 ? '<div class="notice">Above ₹2,00,000: this quote goes to Archive for manual approval.</div>' : p.total > rc.autoSend.maxTotal ? `<div class="notice">Above ${inr(Math.min(200000, rc.autoSend.maxTotal))}, so this goes to the Review desk instead of sending on its own.</div>` : ''}</div></div>`;
     } catch (e) { side.innerHTML = `<div class="card"><span class="ferr">${esc(e.message)}</span></div>`; }
   }
   const queueEstimate = () => { clearTimeout(estTimer); estTimer = setTimeout(estimate, 150); };

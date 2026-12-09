@@ -16,8 +16,8 @@ let team = null;
 let current = null; // view handle with optional tick()
 
 // ---------- static chrome ----------
-const NAV = { overview: [I.overview, 'Overview'], review: [I.inbox, 'Review desk'], quotes: [I.file, 'Quotes'], history: [I.clock, 'History'], settings: [I.sliders, 'Rate card'], admin: [I.shield, 'Admin'] };
-$$('.nav a').forEach((a) => { const [ic, label] = NAV[a.dataset.nav]; a.innerHTML = `${ic}<span>${label}</span>${a.dataset.nav === 'review' ? '<span class="count" data-count></span>' : ''}`; });
+const NAV = { overview: [I.overview, 'Overview'], review: [I.inbox, 'Review desk'], archive: [I.inbox, 'Archive'], quotes: [I.file, 'Quotes'], history: [I.clock, 'History'], settings: [I.sliders, 'Rate card'], admin: [I.shield, 'Admin'] };
+$$('.nav a').forEach((a) => { const [ic, label] = NAV[a.dataset.nav]; a.innerHTML = `${ic}<span>${label}</span>${a.dataset.nav === 'review' ? '<span class="count" data-count></span>' : a.dataset.nav === 'archive' ? '<span class="count" data-archive-count></span>' : ''}`; });
 $('.newbtn').innerHTML = `${I.plus}New quote`;
 $('#openNav').innerHTML = I.menu;
 $('#closeNav').innerHTML = I.x;
@@ -58,7 +58,8 @@ async function refreshNav() {
   if (team?.workspace !== 'team') return;
   try {
     const qs = await api('/api/quotes');
-    const open = qs.filter(isDraft);
+    const open = qs.filter(q => isDraft(q) && q.reviewBucket !== 'archive');
+    $('[data-archive-count]').textContent = qs.filter(q => q.reviewBucket === 'archive').length || '';
     const risk = open.some((q) => stageOf(q) !== 'on_track');
     const c = $('[data-count]');
     c.textContent = open.length || '';
@@ -71,6 +72,7 @@ async function refreshNav() {
 // never imply that an unverified total is zero, and never mint a session here.
 function guestView(name) {
   const pages = {
+    archive: ['Archive', 'High-value enquiries awaiting manual approval are visible to the verified team.'],
     review: ['Review desk', 'Review reasons and suggested costs are private to the team.'],
     quotes: ['Quotes', 'Quotations and invoices are private. Sign in to view the records you can access.'],
     quote: ['Quote details', 'Use the link in your invoice email, or verify your account to view this record.'],
@@ -146,14 +148,14 @@ async function route(soft = false) {
       return;
     }
     if (name === 'new') newQuote(view, ctx);
-    else if (name === 'review') await review(view, ctx);
+    else if (name === 'review' || name === 'archive') await review(view, { ...ctx, archive: name === 'archive' });
     else if (name === 'quotes') await quotes(view, ctx);
     else if (name === 'quote' && sub) current = await detail(view, ctx);
     else if (name === 'settings') await settings(view, ctx);
     else if (name === 'history') await history(view, ctx);
     else if (name === 'admin') await admin(view, ctx);
     else await overview(view, ctx);
-    document.title = `${{ new: 'New quote', review: 'Review desk', quotes: 'Quotes', quote: 'Quote', history: 'History', settings: 'Rate card', admin: 'Admin' }[name] || 'Overview'} · Quote Desk`;
+    document.title = `${{ new: 'New quote', review: 'Review desk', archive: 'Archive', quotes: 'Quotes', quote: 'Quote', history: 'History', settings: 'Rate card', admin: 'Admin' }[name] || 'Overview'} · Quote Desk`;
   } catch (e) {
     view.innerHTML = `<div class="card"><div class="empty"><b>Could not load this page</b><span>${esc(e.message)}</span><button class="btn" data-retry style="margin-top:8px">Try again</button></div></div>`;
     $('[data-retry]', view)?.addEventListener('click', route);
@@ -182,7 +184,10 @@ function syncRole() {
   const guest = team.workspace === 'guest';
   $('[data-who]').textContent = guest ? 'Guest workspace' : `${team.email} · ${team.admin ? 'Admin' : team.workspace === 'team' ? 'Team' : 'My account'}`;
   $('[data-signout]').innerHTML = `${I.logout}${guest ? 'Exit' : 'Sign out'}`;
-  if (guest) $('[data-count]').textContent = '';
+  if (guest) {
+    $('[data-count]').textContent = '';
+    $('[data-archive-count]').textContent = '';
+  }
 }
 function unlocked(me) {
   team = me;
@@ -199,7 +204,7 @@ setInterval(() => {
   if (locked.on || team?.workspace !== 'team') return;
   current?.tick?.();
   const name = (location.hash || '#overview').slice(1).split('-')[0];
-  if (['overview', 'review', 'quotes', ''].includes(name) && !document.querySelector('input:focus') && !$('#dlg').open) route(true);
+  if (['overview', 'review', 'archive', 'quotes', ''].includes(name) && !document.querySelector('input:focus') && !$('#dlg').open) route(true);
   else refreshNav();
 }, 60000);
 

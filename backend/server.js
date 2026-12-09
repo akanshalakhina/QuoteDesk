@@ -88,7 +88,16 @@ const LANE = { 'cache-exact': 'exact cache', 'cache-similar': 'similar past quot
 // Standard = registered catalog picks or a repeat of a past quote. Dynamic = scope read from a free-text message.
 const kindOf = (src) => (src === 'catalog' || src === 'cache-exact' || src === 'cache-similar' ? 'standard' : 'dynamic');
 
+// A high-value enquiry stays editable and reviewable; archiving is not deletion.
+// This ceiling also protects deployments with an older, higher saved rate-card limit.
+const HIGH_VALUE_CEILING = 200000;
+const aboveCeiling = q => q.pricing.total > HIGH_VALUE_CEILING;
+const archiveReason = 'Above ₹2,00,000: held in Archive for manual approval';
+const reviewBucket = q => ['needs_review', 'ready'].includes(q.status)
+  ? (aboveCeiling(q) ? 'archive' : 'review') : null;
+
 function decide(q, rc) {
+  if (aboveCeiling(q)) return { status: 'needs_review', reason: archiveReason };
   const lowConf = q.extraction.confidence < rc.autoSend.minConfidence || q.extraction.source === 'rules-lowconf';
   const big = q.pricing.total > rc.autoSend.maxTotal;
   const empty = !q.pricing.lines.some((l) => !l.overhead);
@@ -102,6 +111,7 @@ function decide(q, rc) {
 }
 
 async function sendQuote(q, by, base) {
+  if (by === 'auto' && aboveCeiling(q)) throw bad(archiveReason);
   const chk = await checkEmail(q.client.email);
   if (!chk.ok) throw bad(chk.reason);
   q.sendCount = (q.sendCount || 0) + 1;
@@ -187,7 +197,7 @@ function slaOf(q) {
 }
 const withSla = (q) => {
   pay.refresh(q);
-  const out = { ...q, kind: q.kind || kindOf(q.extraction.source), sla: slaOf(q) };
+  const out = { ...q, reviewBucket: reviewBucket(q), kind: q.kind || kindOf(q.extraction.source), sla: slaOf(q) };
   delete out.token; // the client link token stays on the server
   if (q.invoiceNumber) { out.schedule = pay.schedule(q); out.balance = pay.balanceOf(q); out.toVerify = (q.payRequests || []).filter((r) => r.status === 'claimed'); }
   return out;
@@ -693,7 +703,17 @@ async function handler(req, res) {
           if (e) { const chk = await checkEmail(e); if (!chk.ok) throw bad(chk.reason); }
           q.client = { ...q.client, name: sec.cleanLine(b.client.name ?? q.client.name, 80) || q.client.name, company: sec.cleanLine(b.client.company ?? q.client.company, 120), returning: b.client.returning ?? q.client.returning, email: e };
         }
+        const previousBucket = reviewBucket(q);
         reprice(q);
+        if (aboveCeiling(q)) {
+          q.status = 'needs_review'; q.reason = archiveReason;
+          if (previousBucket !== 'archive') log(q, 'held', archiveReason);
+        } else if (previousBucket === 'archive') {
+          const decision = decide(q, rc);
+          q.status = 'needs_review';
+          q.reason = decision.status === 'ready' ? 'Repriced below the archive ceiling; waiting for manual approval' : decision.reason;
+          log(q, 'held', 'Repriced and moved from Archive to Review desk; no email sent');
+        }
         q.edited = true;
         const last = q.events?.[q.events.length - 1];
         if (!last || last.type !== 'edited') log(q, 'edited', 'Edited by reviewer');
