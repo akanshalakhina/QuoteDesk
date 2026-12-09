@@ -182,7 +182,6 @@ function syncRole() {
   const guest = team.workspace === 'guest';
   $('[data-who]').textContent = guest ? 'Guest workspace' : `${team.email} · ${team.admin ? 'Admin' : team.workspace === 'team' ? 'Team' : 'My account'}`;
   $('[data-signout]').innerHTML = `${I.logout}${guest ? 'Exit' : 'Sign out'}`;
-  $('[data-team-access]').hidden = !guest;
   if (guest) $('[data-count]').textContent = '';
 }
 function unlocked(me) {

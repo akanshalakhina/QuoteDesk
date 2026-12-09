@@ -15,7 +15,7 @@ Open **Admin** in the sidebar. Guests, customers and team members see the admini
 
 ## Published pricing and financial records
 
-Guest and personal Rate card views show the saved hourly billing rates, service names, units, base prices and GST. Guest Overview summarizes these prices rather than showing placeholder financial balances. Internal pricing rules, quote activity, receipts, client details and payment history are not included in the published catalogue. Use the sidebar's **Team workspace sign-in** for the full business Overview; the Google provider and workspace membership must be configured. Local automated test records are disposable and are not proof that particular records exist on a production database.
+Guest and personal Rate card views show the saved hourly billing rates, service names, units, base prices and GST. Guest Overview summarizes these prices rather than showing placeholder financial balances. Internal pricing rules, quote activity, receipts, client details and payment history are not included in the published catalogue. Use the private account entry (`/?access=account`) for the full business Overview; the Google provider and workspace membership must be configured. Local automated test records are disposable and are not proof that particular records exist on a production database.
 
 ## Dynamic templates
 
