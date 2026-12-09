@@ -4,7 +4,7 @@ import { newQuote } from './views/newquote.js';
 import { review } from './views/review.js';
 import { quotes } from './views/quotes.js';
 import { detail } from './views/detail.js';
-import { settings } from './views/settings.js';
+import { settings, publicPricing } from './views/settings.js';
 import { history } from './views/history.js';
 import { admin } from './views/admin.js';
 import { login, adminIdentity, adminLogin, personalPortal } from './views/login.js';
@@ -70,18 +70,14 @@ async function refreshNav() {
 // never imply that an unverified total is zero, and never mint a session here.
 function guestView(name) {
   const pages = {
-    overview: ['Overview', 'Workspace totals and activity are visible to signed-in team members.'],
     review: ['Review desk', 'Review reasons and suggested costs are private to the team.'],
     quotes: ['Quotes', 'Quotations and invoices are private. Sign in to view the records you can access.'],
     quote: ['Quote details', 'Use the link in your invoice email, or verify your account to view this record.'],
     history: ['History', 'Sales history, payments and transaction references are private.'],
-    settings: ['Rate card', 'The service catalogue and pricing settings are available to verified team members.'],
     new: ['New quote', 'You can send an enquiry without an account. Creating team quotes requires admin access.'],
   };
-  const [title, description] = pages[name] || pages.overview;
-  const metrics = ['Total quoted', 'Waiting for review', 'Payments received', 'Pending payments'];
-  const summary = name === 'overview' ? `<section class="stats" aria-label="Private overview totals">${metrics.map(label => `<div class="stat"><span class="k">${label}</span><span class="v" aria-hidden="true">—</span><span class="d">Private</span></div>`).join('')}</section>` : '';
-  view.innerHTML = `<div class="head"><div><h1>${title}</h1><p>Guest workspace</p></div></div>${summary}
+  const [title, description] = pages[name] || ['Workspace', 'Choose a section in the sidebar.'];
+  view.innerHTML = `<div class="head"><div><h1>${title}</h1><p>Guest workspace</p></div></div>
     <p class="muted">${description}</p>`;
   document.title = `${title} · Quote Desk`;
 }
@@ -109,6 +105,14 @@ async function route(soft = false) {
     } else {
       await adminIdentity(mount, team?.workspace);
     }
+    return;
+  }
+  if ((name === 'settings' && ['guest', 'personal'].includes(team?.workspace)) || (name === 'overview' && team?.workspace === 'guest')) {
+    // Isolate a slow pricing request from navigation to the next tab.
+    const mount = document.createElement('div');
+    view.replaceChildren(mount);
+    document.title = `${name === 'overview' ? 'Overview' : 'Rate card'} · Quote Desk`;
+    await publicPricing(mount, { sub, overview: name === 'overview' });
     return;
   }
   if (team?.workspace === 'guest') {
@@ -174,6 +178,7 @@ function syncRole() {
   const guest = team.workspace === 'guest';
   $('[data-who]').textContent = guest ? 'Guest workspace' : `${team.email} · ${team.admin ? 'Admin' : team.workspace === 'team' ? 'Team' : 'My account'}`;
   $('[data-signout]').innerHTML = `${I.logout}${guest ? 'Exit' : 'Sign out'}`;
+  $('[data-team-access]').hidden = !guest;
   if (guest) $('[data-count]').textContent = '';
 }
 function unlocked(me) {

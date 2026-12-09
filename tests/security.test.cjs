@@ -690,18 +690,29 @@ test('guest verification card is exclusive to Admin; switching tabs removes it a
     calls.push(url);
     if (url === '/api/team/me') return Response.json({ email: null, workspace: null, admin: false });
     if (url === '/api/team/google/start') return Response.json({ configured: false });
+    if (url === '/api/public/ratecard') return Response.json({ currency: 'INR', gstPercent: 18,
+      hourly: [{ label: 'Developer', amount: 1234 }], services: [{ name: 'Fixture design', unit: 'page', basePrice: 3456 }] });
     throw new Error('Unexpected private API request');
   };
   try {
     await import('../frontend/js/main.js');
     await new Promise(resolve => setImmediate(resolve));
     const view = global.document.querySelector('#view');
-    for (const tab of ['overview', 'review', 'quotes', 'history', 'settings', 'new']) {
+    for (const tab of ['overview', 'review', 'quotes', 'history', 'settings', 'settings-catalog', 'new']) {
       global.location.hash = tab;
       handlers.get('hashchange')();
+      await new Promise(resolve => setImmediate(resolve));
+      if (tab === 'overview' || tab === 'settings') {
+        assert.match(view.children[0].innerHTML, /₹1,234/);
+        assert.doesNotMatch(view.children[0].innerHTML, />Private</);
+      }
+      if (tab === 'settings-catalog') {
+        assert.match(view.children[0].innerHTML, /Fixture design/);
+        assert.match(view.children[0].innerHTML, /₹3,456/);
+      }
       assert.doesNotMatch(view.innerHTML, /admin-access|Verify account|Request a quotation|data-f1|data-google/);
     }
-    assert.deepEqual(calls, ['/api/team/me']);
+    assert.deepEqual(calls.filter(url => url !== '/api/public/ratecard'), ['/api/team/me']);
     global.location.hash = 'admin';
     handlers.get('hashchange')();
     await new Promise(resolve => setImmediate(resolve));
@@ -713,6 +724,38 @@ test('guest verification card is exclusive to Admin; switching tabs removes it a
     handlers.get('hashchange')();
     assert.match(view.innerHTML, /<h1>History/);
     assert.doesNotMatch(view.innerHTML, /admin-access|Verify account|data-f1/);
-    assert.deepEqual(calls, ['/api/team/me', '/api/team/google/start']);
+    assert.deepEqual(calls.filter(url => url !== '/api/public/ratecard'), ['/api/team/me', '/api/team/google/start']);
   } finally { Object.assign(global, prev); }
+});
+
+test('published catalogue follows the saved card, exposes only customer pricing, and is read-only', async () => {
+  const saved = db.getRateCard();
+  try {
+    const changed = structuredClone(saved);
+    changed.rates.dev = 1731;
+    changed.catalog[0].name = 'Updated published service';
+    db.saveRateCard(changed);
+    const res = await httpCall('/api/public/ratecard');
+    assert.equal(res.status, 200);
+    assert.deepEqual(Object.keys(res.value).sort(), ['currency', 'gstPercent', 'hourly', 'services']);
+    assert.equal(res.value.hourly.find(r => r.label === 'Developer').amount, 1731);
+    const first = changed.catalog[0], published = res.value.services[0];
+    assert.deepEqual(Object.keys(published).sort(), ['basePrice','name','unit']);
+    assert.equal(published.name, first.name);
+    assert.equal(published.basePrice, Math.round((first.hours.dev || 0) * 1731 + (first.hours.design || 0) * changed.rates.design));
+    assert.notEqual((await httpCall('/api/public/ratecard', 'PUT', { rates: { dev: 0 } }, appHeaders)).status, 200);
+    assert.equal(db.getRateCard().rates.dev, 1731);
+    assert.equal((await httpCall('/api/ratecard')).status, 401);
+  } finally { db.saveRateCard(saved); }
+});
+test('verified team Overview retains saved invoice and payment totals while guest cannot read those records', async () => {
+  const teamCookie = await teamSignIn();
+  const headers = { cookie: teamCookie };
+  const stats = await httpCall('/api/stats', 'GET', undefined, headers);
+  const list = await httpCall('/api/quotes', 'GET', undefined, headers);
+  assert.equal(stats.status, 200); assert.equal(list.status, 200);
+  assert.ok(list.value.some(row => row.invoiceNumber && row.paidAmount > 0));
+  assert.equal(stats.value.value.paid, list.value.reduce((sum, row) => sum + (row.paidAmount || 0), 0));
+  assert.equal(stats.value.value.pending, list.value.reduce((sum, row) => sum + (row.invoiceNumber ? row.balance : 0), 0));
+  assert.equal((await httpCall('/api/stats')).status, 401);
 });

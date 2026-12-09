@@ -546,6 +546,17 @@ async function handler(req, res) {
     const url = new URL(req.url, 'http://x');
     const p = url.pathname;
     const base = baseUrl();
+    if (p === '/api/public/ratecard' && req.method === 'GET') {
+      const rc = await db.readCatalogCard();
+      // Explicit customer-facing fields only. Never serialize the entire settings object.
+      const labels = [['dev', 'Developer'], ['design', 'Designer'], ['pm', 'Project manager'], ['qa', 'QA tester']];
+      return await json(res, 200, {
+        currency: rc.currency, gstPercent: rc.gstPercent,
+        hourly: labels.map(([role, label]) => ({ label, amount: rc.rates[role] })),
+        services: rc.catalog.map(c => ({ name: c.name, unit: c.unit,
+          basePrice: Math.round((c.hours.dev || 0) * rc.rates.dev + (c.hours.design || 0) * rc.rates.design) })),
+      });
+    }
     if (p.startsWith('/api/')) { await db.init(); invoice.applySettings(db.load().settings.company); }
     if (await publicRoute(req, res, p, url, base)) return;
     if (await intakeRoute(req, res, p, url, base)) return;

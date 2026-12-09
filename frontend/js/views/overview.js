@@ -12,11 +12,17 @@ export async function overview(view, { canManage }) {
     <div class="head"><div><h1>Overview</h1><p>${esc(today)}. Every inquiry should reach the client as a priced quotation within ${s.slaMinutes} minutes.</p></div>
       ${canManage ? `<a class="primary" href="#new">${I.plus}New quote</a>` : ''}</div>
 
-    <section class="stats" aria-label="Key figures">
+    <section class="stats" aria-label="Business totals">
+      <div class="stat"><span class="k">Total quoted</span><span class="v">${inr(s.value.quoted)}</span><span class="d">Non-discarded quotations</span></div>
+      <div class="stat"><span class="k">Total invoiced</span><span class="v">${inr(s.value.accepted)}</span><span class="d">Accepted quotations</span></div>
+      <div class="stat"><span class="k">Payments received</span><span class="v">${inr(s.value.paid)}</span><span class="d">Recorded payments</span></div>
+      <div class="stat"><span class="k">Pending payments</span><span class="v">${inr(s.value.pending)}</span><span class="d">${s.payments.pendingInvoices} pending invoice${s.payments.pendingInvoices === 1 ? '' : 's'}</span></div>
+    </section>
+    <section class="stats" aria-label="Quotation performance">
       <div class="stat"><span class="k">Sent within ${s.slaMinutes} min</span><span class="v">${s.sent ? pct(s.withinSla, s.sent) + '%' : '—'}</span><span class="d">${s.withinSla} of ${s.sent} sent quotes</span></div>
       <div class="stat"><span class="k">Average time to send</span><span class="v">${esc(fmtMin(s.avgMinutesToSend))}</span><span class="d">From inquiry to client inbox</span></div>
       <div class="stat"><span class="k">Waiting for review</span><span class="v">${s.pending}</span><span class="d${s.atRisk ? ' bad' : ''}">${s.atRisk ? `${s.atRisk} past the 40 min alert` : 'None at risk'}</span></div>
-      <div class="stat"><span class="k">Pending payments</span><span class="v">${inr(s.value.pending)}</span><span class="d${s.payments.toVerify ? ' bad' : ''}">${s.payments.pendingInvoices} pending invoice${s.payments.pendingInvoices === 1 ? '' : 's'} · ${s.payments.toVerify ? `${s.payments.toVerify} to verify` : `${inr(s.value.paid)} received so far`}</span></div>
+      <div class="stat"><span class="k">Awaiting verification</span><span class="v">${s.payments.toVerify}</span><span class="d">Reported payment claims</span></div>
     </section>
 
       <section class="card">

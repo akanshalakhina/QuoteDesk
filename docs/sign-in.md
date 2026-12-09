@@ -13,6 +13,10 @@ The default **Sign in** link opens Overview in the normal dashboard shell, with 
 
 Open **Admin** in the sidebar. Guests verify their team identity in that tab and return to `#admin`; approved team sessions go straight to the compact admin email/password form, then the authenticator step. No other tab presents the admin sign-in panel. The public enquiry form remains available from the sidebar. Private API permissions have not changed.
 
+## Published pricing and financial records
+
+Guest and personal Rate card views show the saved hourly billing rates, service names, units, base prices and GST. Guest Overview summarizes these prices rather than showing placeholder financial balances. Internal pricing rules, quote activity, receipts, client details and payment history are not included in the published catalogue. Use the sidebar's **Team workspace sign-in** for the full business Overview; the Google provider and workspace membership must be configured. Local automated test records are disposable and are not proof that particular records exist on a production database.
+
 ## Permissions
 
 - Normal Google sign-in: submit an enquiry, follow its quote/invoice and open its Accept or Pay link. Historical or external records are not automatically assigned by email. Normal users cannot view team data or unlock Admin. No `TEAM_EMAIL` or `TEAM_PASSWORD` needed.

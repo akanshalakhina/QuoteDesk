@@ -97,6 +97,12 @@ function getRateCard() {
   if (useRedis) return JSON.parse(JSON.stringify(state().rateCard || bundledRateCard()));
   return JSON.parse(fs.readFileSync(RATECARD_FILE, 'utf8'));
 }
+// The public catalogue needs only the pricing key, never the client database.
+async function readCatalogCard() {
+  if (!useRedis) return getRateCard();
+  const value = await redis(['GET', `${PREFIX}:ratecard`]);
+  return value ? JSON.parse(value) : bundledRateCard();
+}
 function saveRateCard(rc) {
   if (useRedis) { state().rateCard = rc; state().dirtyRc = true; return; }
   atomicJson(RATECARD_FILE, rc);
@@ -155,4 +161,4 @@ async function dropCustomer(hash) {
   else customerSessions.delete(key);
 }
 
-module.exports = { putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };
+module.exports = { putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };

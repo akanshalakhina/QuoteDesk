@@ -1,5 +1,32 @@
 import { api, esc, inr, I, toast, openDialog, $, $$ } from '../ui.js';
 
+// Shared by guest and client accounts. Always display saved public prices, not
+// fictitious totals or a static duplicate of the pricing configuration.
+export async function publicPricing(view, { sub = '', overview = false } = {}) {
+  const catalog = sub === 'catalog';
+  try {
+    const data = await api('/api/public/ratecard', { keepSession: true });
+    const serviceRows = data.services.map(s => `<tr><td>${esc(s.name)}</td><td>${esc(s.unit)}</td><td class="n mono">${inr(s.basePrice)}</td></tr>`).join('');
+    const cards = data.hourly.map(r => `<div class="stat"><span class="k">${esc(r.label)}</span><span class="v">${inr(r.amount)}</span><span class="d">per hour</span></div>`).join('');
+    const tabs = `<nav class="tabs" aria-label="Rate card sections"><a href="#settings" class="${catalog ? '' : 'on'}">Hourly rates</a>
+      <a href="#settings-catalog" class="${catalog ? 'on' : ''}">Service catalog <span class="muted mono">${data.services.length}</span></a></nav>`;
+    const catalogTable = `<section class="card tablecard"><div class="scroll"><table class="list" aria-label="Service prices">
+      <thead><tr><th>Service</th><th>Unit</th><th class="n">Base price per unit</th></tr></thead>
+      <tbody>${serviceRows || '<tr><td colspan="3">No services are listed yet.</td></tr>'}</tbody></table></div></section>
+      <p class="muted" style="font-size:13px">Base prices exclude complexity adjustments, overheads and GST.</p>`;
+    view.innerHTML = `<header class="head"><div><h1>${overview ? 'Overview' : 'Rate card'}</h1>
+      <p>${overview ? 'Published pricing at a glance.' : 'Current hourly rates and service prices.'}</p></div>
+      ${overview ? '<a class="btn" href="#settings-catalog">See service catalog</a>' : ''}</header>
+      ${overview ? '' : tabs}
+      ${overview || !catalog ? `<section class="stats" aria-label="Hourly rates">${cards}</section><section class="card"><h2>Pricing details</h2>
+      <dl class="kv"><dt>Services in the catalog</dt><dd>${data.services.length}</dd><dt>GST on quotes</dt><dd>${esc(data.gstPercent)}%</dd></dl></section>` : catalogTable}
+      ${overview ? '<p class="muted">Quote activity, payments received and pending balances appear in the verified team Overview.</p>' : ''}`;
+  } catch (ex) {
+    view.innerHTML = `<section class="card"><h2>Could not load the current rates</h2><p class="muted">${esc(ex.message)}</p><button class="btn" type="button" data-price-retry>Try again</button></section>`;
+    $('[data-price-retry]', view)?.addEventListener('click', () => publicPricing(view, { sub, overview }));
+  }
+}
+
 export async function settings(view, { sub, setRateCard, canManage }) {
   let rc = await api('/api/ratecard');
   const tab = sub === 'catalog' ? 'catalog' : 'rates';
