@@ -415,3 +415,6 @@ dialog[open]{animation:dlg .2s var(--ease)}
 .admin-access .fields{display:grid;gap:16px}
 .admin-form-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .admin-access .ferr{margin:12px 0 0}
+
+.admin-replacement{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}
+.admin-replacement .help{margin:6px 0 0}

@@ -898,3 +898,60 @@ test('standalone Admin authenticates without Google and binds both steps to the 
     if (reset === undefined) delete process.env.ADMIN_RESET_2FA; else process.env.ADMIN_RESET_2FA = reset;
   }
 });
+
+test('Admin step 2 offers a replacement QR only after existing-factor verification and explicit confirmation', async () => {
+  const { adminLogin } = await import('../frontend/js/views/login.js');
+  const previous = global.fetch;
+  const controls = new Map();
+  const field = value => ({ value, focus() {}, select() {} });
+  const form = fields => {
+    const button = { disabled: false };
+    return { ...fields, querySelector: () => button };
+  };
+  const root = { innerHTML: '', isConnected: true, querySelector(key) {
+    if (!controls.has(key)) controls.set(key, {});
+    return controls.get(key);
+  } };
+  const f1 = form({ email: field('owner@example.invalid'), password: field('fixture') });
+  const f2 = form({ code: field('') });
+  const replace = form({ code: field('not-valid'), current: field('fixture') });
+  const confirm = form({ code: field('new-code') });
+  controls.set('[data-f1]', f1);
+  controls.set('[data-f2]', f2);
+  controls.set('[data-rotation-auth]', replace);
+  controls.set('[data-rotation-confirm]', confirm);
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    calls.push(url);
+    const data = JSON.parse(opts.body);
+    if (url === '/api/auth/direct/login') return Response.json({ step: 'code', ticket: 'fixture-ticket' });
+    if (url === '/api/auth/direct/verify') {
+      return data.code === 'current-code' ? Response.json({ ok: true }) : Response.json({ error: 'Wrong code' }, { status: 401 });
+    }
+    if (url === '/api/admin/2fa/start') {
+      assert.equal(data.current, 'fixture'); assert.equal(data.code, 'current-code');
+      return Response.json({ qr: '<svg data-fixture="replacement"></svg>' });
+    }
+    if (url === '/api/admin/2fa/confirm') return Response.json({ ok: true });
+    throw new Error('Unexpected endpoint');
+  };
+  const event = { preventDefault() {} };
+  try {
+    adminLogin(root, () => assert.fail('Replacement must not take user to the dashboard'), { direct: true });
+    await f1.onsubmit(event);
+    assert.match(root.innerHTML, /Set up a new authenticator QR/);
+    assert.doesNotMatch(root.innerHTML, /<svg/);
+    controls.get('[data-replace]').onclick();
+    await replace.onsubmit(event);
+    assert.doesNotMatch(root.innerHTML, /<svg/);
+    assert.ok(!calls.includes('/api/admin/2fa/start'));
+    replace.code.value = 'current-code';
+    await replace.onsubmit(event);
+    assert.match(root.innerHTML, /Scan your new QR/);
+    assert.match(root.innerHTML, /data-fixture="replacement"/);
+    assert.ok(!calls.includes('/api/admin/2fa/confirm'));
+    await confirm.onsubmit(event);
+    assert.match(root.innerHTML, /New authenticator is active/);
+    assert.doesNotMatch(root.innerHTML, /<svg/);
+  } finally { global.fetch = previous; }
+});
