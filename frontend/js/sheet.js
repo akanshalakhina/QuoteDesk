@@ -28,10 +28,10 @@ export function totalBlock(p) {
   return `<div class="total"><span class="lbl">Total payable<br>${p.totalHours} hours, about ${p.timelineWeeks} ${p.timelineWeeks === 1 ? 'week' : 'weeks'}</span><span class="fig">${inr(p.total)}</span></div>`;
 }
 
-export function sheet(q, rateCard, { animate = false } = {}) {
+export function sheet(q, rateCard, { animate = false, readOnly = false } = {}) {
   const p = q.pricing;
   const e = q.extraction;
-  const editable = isDraft(q);
+  const editable = !readOnly && isDraft(q);
   const used = new Set(e.items.map((i) => i.id));
   const addOpts = rateCard.catalog.filter((c) => !used.has(c.id)).map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');
   const stamp = q.invoiceNumber

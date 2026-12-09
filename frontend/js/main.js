@@ -7,10 +7,11 @@ import { detail } from './views/detail.js';
 import { settings } from './views/settings.js';
 import { history } from './views/history.js';
 import { admin } from './views/admin.js';
-import { login } from './views/login.js';
+import { login, adminLogin } from './views/login.js';
 
 const view = $('#view');
 let rateCard = null;
+let team = null;
 let current = null; // view handle with optional tick()
 
 // ---------- static chrome ----------
@@ -21,7 +22,7 @@ $('#openNav').innerHTML = I.menu;
 $('#closeNav').innerHTML = I.x;
 $('#mNew').innerHTML = I.plus;
 $('[data-signout]').innerHTML = `${I.logout}Sign out`;
-$('[data-signout]').addEventListener('click', async () => { try { await api('/api/account/logout', { method: 'POST' }); location.replace('/'); } catch (ex) { toast(ex.message, 'err'); } });
+$('[data-signout]').addEventListener('click', async () => { try { await api('/api/team/logout', { method: 'POST' }); location.replace('/'); } catch (ex) { toast(ex.message, 'err'); } });
 
 const side = $('#side'), scrim = $('#scrim');
 const setNav = (open) => { side.classList.toggle('open', open); scrim.hidden = !open; };
@@ -79,8 +80,13 @@ async function route(soft = false) {
   if (!soft) view.innerHTML = '<div class="skel" style="width:30%;height:28px"></div><div class="skel" style="width:60%"></div>';
   try {
     if (!rateCard) rateCard = await api('/api/ratecard');
-    const ctx = { sub, id: sub, rateCard, refreshNav, setRateCard: (rc) => { rateCard = rc; } };
+    const ctx = { canManage: team?.admin === true, sub, id: sub, rateCard, refreshNav, setRateCard: (rc) => { rateCard = rc; } };
     if (locked.on) return;
+    if ((name === 'admin' || name === 'new') && !ctx.canManage) {
+      document.title = 'Admin sign in · Quote Desk';
+      adminLogin(view, () => { team.admin = true; syncRole(); route(); });
+      return;
+    }
     if (name === 'new') newQuote(view, ctx);
     else if (name === 'review') await review(view, ctx);
     else if (name === 'quotes') await quotes(view, ctx);
@@ -104,6 +110,7 @@ window.addEventListener('hashchange', () => { if (!locked.on) route(); });
 function locked() {
   if (locked.on) return;
   locked.on = true;
+  team = null;
   rateCard = null;
   current = null;
   view.replaceChildren();
@@ -111,10 +118,16 @@ function locked() {
   $('#dlg').open && $('#dlg').close();
   login($('#login'), unlocked);
 }
-function unlocked() {
+function syncRole() {
+  $('.newbtn').hidden = !team?.admin;
+  $('#mNew').hidden = !team?.admin;
+  $('[data-who]').textContent = `${team.email} · ${team.admin ? 'Admin' : 'Team'}`;
+}
+function unlocked(me) {
+  team = me;
   locked.on = false;
   $('#shell').hidden = false;
-  api('/api/auth/me').then((me) => { $('[data-who]').textContent = me.email || ''; }).catch(() => {});
+  syncRole();
   route();
 }
 onSignedOut(locked);
@@ -131,7 +144,7 @@ setInterval(() => {
 
 // keyboard: N for new quote when not typing
 document.addEventListener('keydown', (e) => {
-  if (e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.closest('input,textarea,select,[contenteditable]') && !$('#dlg').open) {
+  if (team?.admin && e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.closest('input,textarea,select,[contenteditable]') && !$('#dlg').open) {
     location.hash = 'new';
   }
 });

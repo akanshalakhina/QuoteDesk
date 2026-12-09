@@ -1,6 +1,6 @@
 import { api, esc, inr, pct, I, clock, ago, fmtMin, isDraft, STAGE, stageOf } from '../ui.js';
 
-export async function overview(view) {
+export async function overview(view, { canManage }) {
   const [s, quotes] = await Promise.all([api('/api/stats'), api('/api/quotes')]);
   const open = quotes.filter(isDraft).sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
   const events = quotes.flatMap((q) => (q.events || []).map((e) => ({ ...e, q }))).sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, 8);
@@ -10,13 +10,13 @@ export async function overview(view) {
 
   view.innerHTML = `
     <div class="head"><div><h1>Overview</h1><p>${esc(today)}. Every inquiry should reach the client as a priced quotation within ${s.slaMinutes} minutes.</p></div>
-      <a class="primary" href="#new">${I.plus}New quote</a></div>
+      ${canManage ? `<a class="primary" href="#new">${I.plus}New quote</a>` : ''}</div>
 
     <section class="stats" aria-label="Key figures">
       <div class="stat"><span class="k">Sent within ${s.slaMinutes} min</span><span class="v">${s.sent ? pct(s.withinSla, s.sent) + '%' : '—'}</span><span class="d">${s.withinSla} of ${s.sent} sent quotes</span></div>
       <div class="stat"><span class="k">Average time to send</span><span class="v">${esc(fmtMin(s.avgMinutesToSend))}</span><span class="d">From inquiry to client inbox</span></div>
       <div class="stat"><span class="k">Waiting for review</span><span class="v">${s.pending}</span><span class="d${s.atRisk ? ' bad' : ''}">${s.atRisk ? `${s.atRisk} past the 40 min alert` : 'None at risk'}</span></div>
-      <div class="stat"><span class="k">Pending payments</span><span class="v">${inr(s.value.pending)}</span><span class="d${s.payments.toVerify ? ' bad' : ''}">${s.payments.toVerify ? `${s.payments.toVerify} to verify` : `${inr(s.value.paid)} received so far`}</span></div>
+      <div class="stat"><span class="k">Pending payments</span><span class="v">${inr(s.value.pending)}</span><span class="d${s.payments.toVerify ? ' bad' : ''}">${s.payments.pendingInvoices} pending invoice${s.payments.pendingInvoices === 1 ? '' : 's'} · ${s.payments.toVerify ? `${s.payments.toVerify} to verify` : `${inr(s.value.paid)} received so far`}</span></div>
     </section>
 
       <section class="card">

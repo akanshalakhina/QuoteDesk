@@ -1,6 +1,6 @@
 import { api, esc, inr, I, toast, openDialog, $, $$ } from '../ui.js';
 
-export async function settings(view, { sub, setRateCard }) {
+export async function settings(view, { sub, setRateCard, canManage }) {
   let rc = await api('/api/ratecard');
   const tab = sub === 'catalog' ? 'catalog' : 'rates';
 
@@ -31,6 +31,12 @@ export async function settings(view, { sub, setRateCard }) {
     </form>`);
 
     const form = $('[data-rates]', view);
+    if (!canManage) {
+      $$('[data-k]', form).forEach(input => { input.readOnly = true; });
+      $('.savebar', form).replaceChildren(document.createTextNode('View only · Unlock Admin to change pricing.'));
+      form.onsubmit = e => e.preventDefault();
+      return;
+    }
     const initial = Object.fromEntries($$('[data-k]', form).map((i) => [i.dataset.k, i.value]));
     const dirty = () => $$('[data-k]', form).some((i) => i.value !== initial[i.dataset.k]);
     const sync = () => { const d = dirty(); $('[data-save]', form).disabled = !d; $('[data-reset]', form).disabled = !d; $('[data-dirty]', form).textContent = d ? 'Unsaved changes' : 'All changes saved'; };
@@ -78,6 +84,11 @@ export async function settings(view, { sub, setRateCard }) {
         }).join('')}</tbody></table></div></div>
       <p class="muted" style="font-size:12px;margin-top:12px">Price per unit is before complexity, overheads and GST.</p>`);
 
+    if (!canManage) {
+      $('[data-add]', view).remove();
+      $$('[data-edit]', view).forEach(row => { row.removeAttribute('data-edit'); row.removeAttribute('tabindex'); });
+      return;
+    }
     $('[data-add]', view).addEventListener('click', () => edit(-1));
     $$('[data-edit]', view).forEach((tr) => {
       tr.addEventListener('click', () => edit(Number(tr.dataset.edit)));

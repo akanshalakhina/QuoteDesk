@@ -557,8 +557,8 @@ async function handler(req, res) {
     if (p.startsWith('/api/')) req.account = await accounts.current(req);
     if (p === '/api/account/me' && req.method === 'GET') {
       return await json(res, 200, { configured: accounts.configured(), signedIn: !!req.account,
-        email: req.account?.email || null, canOpenAdmin: accounts.owner(req.account),
-        adminOpen: (!req.account || accounts.owner(req.account)) && !!sec.sessionOf(req) });
+        email: req.account?.email || null, canOpenAdmin: false,
+        adminOpen: false });
     }
     if (p === '/api/account/logout' && req.method === 'POST' && sec.fromApp(req)) {
       sec.endBrowserSession(req, res);
@@ -585,21 +585,26 @@ async function handler(req, res) {
       return await json(res, 201, { number: q.number });
     }
     if (p.startsWith('/api/')) {
-      // A customer login is not an administrator identity. Direct admin login is
-      // independent of Auth0, but all private routes still require a verified admin session.
-      if (req.account && !accounts.owner(req.account)) return await json(res, 403, { error: 'Administrator access required' });
+      req.team = sec.teamOf(req);
       if (!sec.fromApp(req)) return await json(res, 403, { error: 'Request blocked' });
-    }
-    if (p === '/api/auth/me') { const who = sec.sessionOf(req); return await json(res, who ? 200 : 401, { email: who, configured: sec.configured() }); }
-    if (p === '/api/auth/login' && req.method === 'POST') return await json(res, 200, await sec.loginPassword(await readBody(req), req));
-    if (p === '/api/auth/verify' && req.method === 'POST') return await json(res, 200, sec.loginCode(await readBody(req), req, res));
-    if (p === '/api/auth/logout' && req.method === 'POST' && sec.fromApp(req)) {
-      if (sec.sessionOf(req)) sec.logout(req, res);
-      return await json(res, 200, { ok: true });
-    }
-    if (p.startsWith('/api/')) {
-      if (!sec.sessionOf(req)) return await json(res, 401, { error: 'Please sign in' });
-      if (!sec.fromApp(req)) return await json(res, 403, { error: 'Request blocked' });
+      if (p === '/api/team/login' && req.method === 'POST') return await json(res, 200, sec.teamLogin(await readBody(req), req, res));
+      if (p === '/api/team/me' && req.method === 'GET') return await json(res, 200, { email: req.team?.email || null, admin: !!sec.sessionOf(req) });
+      if (p === '/api/team/logout' && req.method === 'POST') {
+        sec.teamLogout(req, res);
+        accounts.clear(res, base);
+        return await json(res, 200, { ok: true });
+      }
+      if (!req.team) return await json(res, req.account ? 403 : 401, { error: 'Internal team sign-in required' });
+      if (p === '/api/auth/me') return await json(res, 200, { email: sec.sessionOf(req), configured: sec.configured() });
+      if (p === '/api/auth/login' && req.method === 'POST') return await json(res, 200, await sec.loginPassword(await readBody(req), req));
+      if (p === '/api/auth/verify' && req.method === 'POST') return await json(res, 200, sec.loginCode(await readBody(req), req, res));
+      if (p === '/api/auth/logout' && req.method === 'POST') {
+        sec.endBrowserSession(req, res);
+        return await json(res, 200, { ok: true });
+      }
+      const canRead = req.method === 'GET' && (['/api/stats', '/api/quotes', '/api/history', '/api/ratecard'].includes(p) ||
+        /^\/api\/quotes\/\w+(?:\/invoice)?$/.test(p));
+      if (!canRead && !sec.sessionOf(req)) return await json(res, 403, { error: 'Unlock the Admin tab to perform this action.' });
     }
     if (await adminRoute(req, res, p)) return;
     if (p === '/api/history' && req.method === 'GET') return await json(res, 200, history());

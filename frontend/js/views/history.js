@@ -12,7 +12,7 @@ const RANGES = [['30', 'Last 30 days'], ['90', 'Last 90 days'], ['month', 'This 
 const LABEL = { enquiry: 'Enquiry', quote: 'Quotation', invoice: 'Tax invoice', payment: 'Payment', discarded: 'Discarded' };
 let state = { type: 'all', range: 'all', q: '' };
 
-export async function history(view) {
+export async function history(view, { canManage }) {
   const [rows, quotes] = await Promise.all([api('/api/history'), api('/api/quotes')]);
 
   const inRange = (iso) => {
@@ -33,7 +33,7 @@ export async function history(view) {
 
     view.innerHTML = `
       <div class="head"><div><h1>History</h1><p>Every quotation sent, tax invoice raised and payment received, with date and time.</p></div>
-        <a class="btn" href="/api/history.csv" download>${I.download}Export CSV</a></div>
+        ${canManage ? `<a class="btn" href="/api/history.csv" download>${I.download}Export CSV</a>` : ''}</div>
       <section class="stats" aria-label="Totals">
         <div class="stat"><span class="k">Quoted</span><span class="v">${inr(quoted)}</span><span class="d">${inPeriod.filter((r) => r.type === 'quote').length} quotations sent</span></div>
         <div class="stat"><span class="k">Sales (invoiced)</span><span class="v">${inr(sales)}</span><span class="d">${inPeriod.filter((r) => r.type === 'invoice').length} tax invoices</span></div>

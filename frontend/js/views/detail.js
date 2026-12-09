@@ -1,7 +1,7 @@
 import { api, esc, inr, I, clock, status, fmtDate, fmtTime, fmtDateTime, toast, openDialog, isDraft, LANE, KIND, SOURCE, STAGE, MODES, stageOf, setErr, $, $$ } from '../ui.js';
 import { sheet } from '../sheet.js';
 
-export async function detail(view, { id, rateCard, refreshNav }) {
+export async function detail(view, { id, rateCard, refreshNav, canManage }) {
   let q;
   try { q = await api(`/api/quotes/${encodeURIComponent(id)}`); }
   catch (e) {
@@ -32,7 +32,9 @@ export async function detail(view, { id, rateCard, refreshNav }) {
     const e = q.extraction;
     const balance = q.pricing.total - (q.paidAmount || 0);
     let body = '';
-    if (isDraft(q)) {
+    if (!canManage) {
+      body = isDraft(q) ? `<p class="muted">${esc(q.reason || 'Waiting for review')}</p>` : '';
+    } else if (isDraft(q)) {
       const blocked = !q.client.email ? 'Add the client email to send this quote.' : !q.pricing.lines.some((l) => !l.overhead) ? 'Add at least one item to send this quote.' : '';
       body = `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px">${clock(q, true)}<span class="stage ${stageOf(q)}">${STAGE[stageOf(q)]}</span></div>
         <div class="notice">${q.reason ? `<b style="font-weight:500">Held because</b> ${esc(q.reason.charAt(0).toLowerCase() + q.reason.slice(1))}. Check the scope, then send.` : 'Waiting for review'}</div>
@@ -57,14 +59,14 @@ export async function detail(view, { id, rateCard, refreshNav }) {
     }
     const verify = (q.toVerify || []).map((r) => `<div class="verify">
         <div><b>Client says they paid ${inr(r.amount)}</b><span class="muted">UPI Txn <span class="mono">${esc(r.utr)}</span> · ${esc(fmtDateTime(r.claimedAt))}. Check this ID in your bank or UPI app.</span></div>
-        <div class="verify-b"><button class="primary sm" data-verify="${esc(r.id)}" data-ok="1">${I.check}Found it, record</button><button class="btn sm" data-verify="${esc(r.id)}">Not found</button></div></div>`).join('');
+        ${canManage ? `<div class="verify-b"><button class="primary sm" data-verify="${esc(r.id)}" data-ok="1">${I.check}Found it, record</button><button class="btn sm" data-verify="${esc(r.id)}">Not found</button></div>` : ''}</div>`).join('');
     const pay = (q.status === 'accepted' || q.status === 'paid' || q.paidAmount) ? `
       <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line)">
         <div style="display:flex;justify-content:space-between;font-size:13px"><span class="ink2">Received</span><span class="mono">${inr(q.paidAmount || 0)} of ${inr(q.pricing.total)}</span></div>
         <div class="bar"><i style="width:${Math.min(100, ((q.paidAmount || 0) / q.pricing.total) * 100)}%"></i></div>
         ${balance > 0 ? `<span class="muted" style="font-size:12px">Pending ${inr(balance)}</span>` : ''}
         ${verify}
-        ${(q.schedule || []).length ? `<ol class="sched">${q.schedule.map((m) => `<li class="${m.status}"><span><b>${esc(m.label)} · ${m.pct}%</b><small>${esc(m.when)}</small></span><span class="mono">${inr(m.amount)}<small>${m.status === 'paid' ? 'Paid' : m.status === 'due' ? (m.paid ? `${inr(m.due)} pending` : 'Due now') : 'Later'}</small></span></li>`).join('')}</ol>` : ''}
+        ${(q.schedule || []).length ? `<ol class="sched">${q.schedule.map((m) => `<li class="${m.status}"><span><b>${esc(m.label)} · ${m.pct}%</b><small>${esc(m.when)}</small></span><span class="mono">${inr(m.amount)}<small>Paid ${inr(m.paid)} · Pending ${inr(m.due)}</small><small>${m.status === 'paid' ? 'Paid in full' : m.status === 'due' ? 'Due now' : 'Upcoming'}</small></span></li>`).join('')}</ol>` : ''}
         ${(q.payments || []).length ? `<h3 style="margin:16px 0 4px;font-size:13px">Payments received</h3><dl class="kv">${q.payments.map((p) => `<dt>${esc(fmtDate(p.at))} · ${esc(p.mode || 'UPI')}${p.ref ? ` · <span class="mono">${esc(p.ref)}</span>` : ''}</dt><dd class="mono">${inr(p.amount)}</dd>`).join('')}</dl>` : ''}
       </div>` : '';
     return `<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><h2>Status</h2>${status(q.status)}</div>${body}${pay}
@@ -83,7 +85,7 @@ export async function detail(view, { id, rateCard, refreshNav }) {
       <label class="f"><span class="lbl">Email</span><input class="in" name="email" type="email" value="${esc(c.email)}"></label>
       <label class="f"><span class="lbl">Company <span class="opt">optional</span></span><input class="in" name="company" value="${esc(c.company)}"></label>
       <div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="btn sm" data-cancelclient>Cancel</button><button class="primary sm" type="submit">Save client</button></div></form></section>`;
-    return `<section class="card"><div style="display:flex;justify-content:space-between;align-items:center"><h2>Client</h2>${isDraft(q) ? `<button class="edit-link" data-editclient>Edit</button>` : ''}</div>
+    return `<section class="card"><div style="display:flex;justify-content:space-between;align-items:center"><h2>Client</h2>${canManage && isDraft(q) ? `<button class="edit-link" data-editclient>Edit</button>` : ''}</div>
       <dl class="kv"><dt>Name</dt><dd>${esc(c.name)}</dd><dt>Email</dt><dd>${c.email ? esc(c.email) : `<span style="color:var(--warn)">Missing</span>`}</dd>${c.company ? `<dt>Company</dt><dd>${esc(c.company)}</dd>` : ''}<dt>Returning</dt><dd>${c.returning ? 'Yes, loyalty discount applied' : 'No'}</dd></dl></section>`;
   }
 
@@ -91,7 +93,7 @@ export async function detail(view, { id, rateCard, refreshNav }) {
     return `<section class="card"><h2>Documents</h2><div class="links">
       <a href="/api/quotes/${esc(q.id)}/invoice" target="_blank" rel="noopener">${I.file}${q.invoiceNumber ? 'Tax invoice' : 'Quotation'}, print or save as PDF<span class="ext">${I.ext}</span></a>
       ${q.delivery ? `<span class="muted" style="font-size:12px;padding:0 8px">Last sent to ${esc(q.delivery.to)} via ${esc(q.delivery.channel)}</span>` : ''}
-    </div><button class="ghostbtn sm" data-act="delete" style="margin-top:12px;color:var(--neg)">${I.trash}Delete permanently</button></section>`;
+    </div>${canManage ? `<button class="ghostbtn sm" data-act="delete" style="margin-top:12px;color:var(--neg)">${I.trash}Delete permanently</button>` : ''}</section>`;
   }
 
   function messageCard() {
@@ -108,13 +110,13 @@ export async function detail(view, { id, rateCard, refreshNav }) {
     view.innerHTML = `
       <a class="crumb" href="#quotes">${I.back}Quotes</a>
       <div class="head" style="margin-bottom:20px"><div><h1>${esc(q.client.name)}</h1><p><span class="mono">${esc(q.number)}</span>${q.invoiceNumber ? ` · tax invoice <span class="mono">${esc(q.invoiceNumber)}</span>` : ''} · created ${esc(fmtDate(q.createdAt))}, ${esc(fmtTime(q.createdAt))}</p></div>
-        <a class="btn" href="#new">${I.plus}New quote</a></div>
+        ${canManage ? `<a class="btn" href="#new">${I.plus}New quote</a>` : ''}</div>
       <div class="grid cols-main">
-        <div data-sheet>${sheet(q, rateCard, { animate: first })}</div>
+        <div data-sheet>${sheet(q, rateCard, { animate: first, readOnly: !canManage })}</div>
         <div class="aside">${actionCard()}${clientCard()}${docsCard()}${messageCard()}${timelineCard()}</div>
       </div>`;
     first = false;
-    bind();
+    if (canManage) bind();
   }
 
   function bind() {

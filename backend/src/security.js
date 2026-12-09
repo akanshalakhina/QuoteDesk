@@ -131,12 +131,57 @@ function fail(s, req, why) {
   return bad(s.loginFails.count >= MAX_FAILS ? `Too many wrong attempts. Try again in ${LOCK_MIN} minutes.` : 'Email, password or code is not correct', 401);
 }
 
-// Direct admin sessions are minted only after admin password and TOTP. An owner-account
-// session cannot become a direct session just because its normal login expired.
-const binding = req => req.account?.sid ? { accountSid: req.account.sid } : { directAdmin: true };
-const matchesBinding = (record, req) => req.account?.sid
-  ? !record.directAdmin && record.accountSid === req.account.sid
-  : record.directAdmin === true && !record.accountSid;
+// Internal staff is provisioned by the operator, never by public signup. Changing
+// either TEAM credential invalidates every existing team and associated admin session.
+function teamConfig() {
+  const email = (process.env.TEAM_EMAIL || '').trim().toLowerCase();
+  const password = process.env.TEAM_PASSWORD || '';
+  if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email) || password.length < 12 ||
+      password === process.env.ADMIN_PASSWORD || email === adminRecord()?.email) return null;
+  return { email, password };
+}
+const teamToken = req => String(req.headers.cookie || '').match(/(?:^|;\s*)qd_team=([a-f0-9]{64})(?:;|$)/)?.[1];
+const teamDigest = (cfg, token) => crypto.createHmac('sha256', cfg.password).update(`team:${cfg.email}:${token}`).digest('hex');
+function teamOf(req) {
+  const cfg = teamConfig(), token = teamToken(req);
+  if (!cfg || !token) return null;
+  const digest = teamDigest(cfg, token);
+  const found = (db.load().teamSessions || []).some(x => x.hash === digest && x.until > Date.now());
+  return found ? { email: cfg.email, sid: digest } : null;
+}
+function teamLogin(body, req, res) {
+  const cfg = teamConfig();
+  if (!cfg) throw bad('Team sign-in has not been configured. Contact the owner.', 400);
+  const store = db.load(), now = Date.now();
+  const recent = store.teamFailures && now - store.teamFailures.at < 15 * 60000 ? store.teamFailures : { count: 0, at: now };
+  if (recent.count >= 10) throw bad('Too many sign-in attempts. Try again later.', 429);
+  const emailOk = sameText(String(body.email || '').trim().toLowerCase(), cfg.email);
+  const passwordOk = sameText(String(body.password || ''), cfg.password);
+  if (!emailOk || !passwordOk) {
+    store.teamFailures = { count: recent.count + 1, at: recent.at };
+    audit('login_failed', 'Team sign-in failed', req);
+    throw bad('Incorrect email or password', 401);
+  }
+  endBrowserSession(req, res);
+  const old = teamToken(req), token = crypto.randomBytes(32).toString('hex');
+  store.teamSessions = [...(store.teamSessions || []).filter(x => x.until > now && (!old || x.hash !== teamDigest(cfg, old))),
+    { hash: teamDigest(cfg, token), until: now + 8 * 3600000 }].slice(-50);
+  store.teamFailures = null;
+  audit('login', 'Team signed in', req);
+  setCookie(req, res, token, 8 * 3600, 'qd_team');
+  return { email: cfg.email, admin: false };
+}
+function teamLogout(req, res) {
+  const cfg = teamConfig(), token = teamToken(req), store = db.load();
+  endBrowserSession(req, res);
+  if (cfg && token) {
+    store.teamSessions = (store.teamSessions || []).filter(x => x.hash !== teamDigest(cfg, token));
+    db.save();
+  }
+  setCookie(req, res, '', 0, 'qd_team');
+}
+const binding = req => ({ accountSid: req.team.sid });
+const matchesBinding = (record, req) => !!req.team?.sid && !record.directAdmin && record.accountSid === req.team.sid;
 
 // Step 1: email + password. Returns a short-lived ticket for step 2.
 async function loginPassword(body, req) {
@@ -144,15 +189,14 @@ async function loginPassword(body, req) {
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
   const a = adminRecord();
   if (!a) throw bad('Admin login is not set up yet. Add ADMIN_EMAIL and ADMIN_PASSWORD in Vercel and redeploy.', 401);
-  if (a.bootstrap && a.email === req.account?.email) throw bad('Configure a different administrator email from your normal owner account.');
+  if (a.bootstrap && a.email === req.team?.email) throw bad('Configure a different administrator email from your normal owner account.');
   const email = String(body.email || '').trim().toLowerCase();
   const pw = String(body.password || '');
   const ok = sameText(email, a.email) && (a.bootstrap ? sameText(pw, process.env.ADMIN_PASSWORD || '') : checkPassword(pw, a.passHash));
   if (!ok) throw fail(s, req, `Wrong email or password for ${email.slice(0, 60)}`);
   const reset = /^(1|true|yes)$/i.test(process.env.ADMIN_RESET_2FA || '');
-  // Recovery of an already enrolled admin requires the allowlisted owner account;
-  // the direct path must still verify the existing factor even if recovery is enabled.
-  const enroll = !a.totpSecret || (reset && !!req.account?.sid);
+  // Temporary operator-controlled recovery still requires team and administrator credentials.
+  const enroll = !a.totpSecret || (reset && !!req.team?.sid);
   const ticket = crypto.randomBytes(24).toString('hex');
   s.loginTicket = { ...binding(req), hash: sha(ticket), until: Date.now() + 5 * 60000, enroll, secret: enroll ? newSecret() : null };
   db.save();
@@ -188,9 +232,9 @@ function loginCode(body, req, res) {
   return { ok: true, email: a.email };
 }
 
-function setCookie(req, res, value, maxAge) {
+function setCookie(req, res, value, maxAge, name = COOKIE) {
   const secure = (process.env.VERCEL || req.socket?.encrypted || String(req.headers['x-forwarded-proto'] || '') === 'https') ? '; Secure' : '';
-  res.appendHeader('Set-Cookie', `${COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
+  res.appendHeader('Set-Cookie', `${name}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
 }
 const cookieOf = (req) => (String(req.headers.cookie || '').match(new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`)) || [])[1];
 
@@ -238,6 +282,7 @@ function changePassword(body, req) {
   const a = db.load().admin;
   if (!checkPassword(body.current, a.passHash)) throw bad('Current password is not correct');
   const pw = String(body.next || '');
+  if (pw === process.env.TEAM_PASSWORD) throw bad('Use a different password for the administrator.');
   if (pw.length < 10 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) throw bad('Use at least 10 characters with letters and numbers');
   requireCode(body.code, req, 'change the password');
   a.passHash = hashPassword(pw);
@@ -288,7 +333,7 @@ function changeEmail(body, req) {
   if (!checkPassword(body.current, a.passHash)) throw bad('Current admin password is not correct');
   const next = String(body.next || '').trim().toLowerCase();
   if (next.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(next)) throw bad('Enter a valid admin email');
-  if (next === req.account?.email) throw bad('Choose a different email from your normal account');
+  if (next === req.team?.email) throw bad('Choose a different email from your normal account');
   requireCode(body.code, req, 'change the admin email');
   a.email = next;
   const current = sha(cookieOf(req) || '');
@@ -303,6 +348,6 @@ const fromApp = (req) => req.method === 'GET' || req.headers['x-requested-with']
 
 module.exports = {
   sanitize, cleanLine, cleanText, csvCell, bad,
-  beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
+  teamLogin, teamOf, teamLogout, beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
   _totp: { hotp, checkTotp, base32, unbase32 },
 };

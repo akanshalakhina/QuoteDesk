@@ -10,12 +10,12 @@ const FILTERS = [
 ];
 let query = '';
 
-export async function quotes(view, { sub }) {
+export async function quotes(view, { sub, canManage }) {
   const all = await api('/api/quotes');
   const active = FILTERS.find((f) => f[0] === sub) || FILTERS[0];
 
   view.innerHTML = `
-    <div class="head"><div><h1>Quotes</h1><p>Every quotation and tax invoice, newest first.</p></div><a class="primary" href="#new">${I.plus}New quote</a></div>
+    <div class="head"><div><h1>Quotes</h1><p>Every quotation and tax invoice, newest first.</p></div>${canManage ? `<a class="primary" href="#new">${I.plus}New quote</a>` : ''}</div>
     <div class="toolbar">
       <div class="seg" role="group" aria-label="Filter by status">${FILTERS.map(([k, label, fn]) => `<button type="button" data-f="${k}" aria-pressed="${k === active[0]}">${label}<span class="n">${all.filter(fn).length}</span></button>`).join('')}</div>
       <div class="search">${I.search}<input class="in" type="search" placeholder="Search client, company or number" aria-label="Search quotes" value="${esc(query)}" data-q></div>
@@ -36,7 +36,7 @@ export async function quotes(view, { sub }) {
         <td class="c-time">${clock(q)}</td>
         <td class="c-hide muted">${esc(fmtDate(q.createdAt))}</td>
         <td class="n c-total">${inr(q.pricing.total)}</td></tr>`).join('')}</tbody></table></div>`
-      : `<div class="empty">${I.search}<b>${all.length ? 'No quotes match' : 'No quotes yet'}</b><span>${all.length ? 'Try another filter or search.' : 'Create the first one from a client message.'}</span>${all.length ? '' : `<a class="btn" href="#new" style="margin-top:8px">${I.plus}New quote</a>`}</div>`;
+      : `<div class="empty">${I.search}<b>${all.length ? 'No quotes match' : 'No quotes yet'}</b><span>${all.length ? 'Try another filter or search.' : 'Create the first one from a client message.'}</span>${all.length || !canManage ? '' : `<a class="btn" href="#new" style="margin-top:8px">${I.plus}New quote</a>`}</div>`;
   }
   draw();
 

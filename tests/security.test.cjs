@@ -10,13 +10,14 @@ const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const scratch = fs.mkdtempSync(path.join(root, '.audit-test-'));
 for (const key of Object.keys(process.env)) {
-  if (/^(VERCEL|AUTH0_|ADMIN_|UPSTASH_|KV_REST_|REDIS_|RESEND_|RAZORPAY_|OPENROUTER_|ANTHROPIC_|COMPANY_|UPI_|EMAIL_|INTAKE_SECRET|PUBLIC_URL)/i.test(key)) delete process.env[key];
+  if (/^(VERCEL|TEAM_|AUTH0_|ADMIN_|UPSTASH_|KV_REST_|REDIS_|RESEND_|RAZORPAY_|OPENROUTER_|ANTHROPIC_|COMPANY_|UPI_|EMAIL_|INTAKE_SECRET|PUBLIC_URL)/i.test(key)) delete process.env[key];
 }
 const random = () => crypto.randomBytes(24).toString('hex');
 Object.assign(process.env, {
   DATA_DIR: scratch, PUBLIC_URL: 'https://desk.invalid', ADMIN_EMAIL: 'admin@desk.invalid',
   AUTH0_DOMAIN: 'accounts.desk.invalid', AUTH0_CLIENT_ID: 'fixture-app', AUTH0_CLIENT_SECRET: random(),
   ADMIN_ACCOUNT_SUB: 'auth0|owner-fixture',
+  TEAM_EMAIL: 'team@desk.invalid', TEAM_PASSWORD: random(),
   ADMIN_PASSWORD: random(), RAZORPAY_WEBHOOK_SECRET: random(), RAZORPAY_KEY_ID: random(),
   RAZORPAY_KEY_SECRET: random(), RESEND_WEBHOOK_SECRET: 'whsec_' + crypto.randomBytes(32).toString('base64'),
 });
@@ -87,6 +88,12 @@ async function signIn(sub, email, verified = true, method = 'email') {
   assert.equal(callback.headers.get('location'), '/');
   return callback.headers.getSetCookie().find(x => x.startsWith('qd_account=')).split(';')[0];
 }
+const appHeaders = { 'x-requested-with': 'quotedesk' };
+async function teamSignIn() {
+  const response = await httpCall('/api/team/login', 'POST', { email: process.env.TEAM_EMAIL, password: process.env.TEAM_PASSWORD }, appHeaders);
+  assert.equal(response.status, 200);
+  return response.headers.getSetCookie().find(c => c.startsWith('qd_team=')).split(';')[0];
+}
 const primaryAuth = () => ({ cookie: primary, 'x-requested-with': 'quotedesk' });
 const auth = () => ({ cookie: `${primary}; ${session}`, 'x-requested-with': 'quotedesk' });
 const totp = () => sec._totp.hotp(secret, Math.floor(Date.now() / 30000));
@@ -104,18 +111,13 @@ test('bounded request reader supports JSON and rejects wrong shape or oversized 
   assert.equal((await httpCall('/api/public/enquiry', 'POST', 'x'.repeat(1000001))).status, 413);
   assert.equal((await httpCall('/api/public/enquiry', 'POST', { website: 'bot' })).status, 200);
 });
-test('direct first-time admin uses bootstrap credentials but does not unlock data before QR verification', async () => {
-  const publicHeaders = { 'x-requested-with': 'quotedesk' };
-  const credentials = { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD };
-  const start = await httpCall('/api/auth/login', 'POST', credentials, publicHeaders);
-  assert.equal(start.status, 200);
-  assert.equal(start.value.step, 'enroll');
-  assert.equal(start.headers.get('set-cookie'), null);
-  assert.equal((await httpCall('/api/admin/settings')).status, 401);
-  assert.equal((await httpCall('/api/history')).status, 401);
+test('admin login cannot be initiated without a provisioned internal team session', async () => {
+  const res = await httpCall('/api/auth/login', 'POST', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }, appHeaders);
+  assert.equal(res.status, 401);
+  assert.equal(res.headers.get('set-cookie'), null);
 });
-test('password alone cannot access records; TOTP creates an HttpOnly strict session', async () => {
-  primary = await signIn(process.env.ADMIN_ACCOUNT_SUB, 'owner-normal@desk.invalid');
+test('team can read business records, but administrator password alone cannot unlock settings', async () => {
+  primary = await teamSignIn();
   const first = await httpCall('/api/auth/login', 'POST', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }, primaryAuth());
   assert.equal(first.value.step, 'enroll');
   assert.equal(first.headers.get('set-cookie'), null);
@@ -145,7 +147,7 @@ test('password rotation invalidates other sessions and outstanding login tickets
   const result = await httpCall('/api/admin/password', 'POST', { current: process.env.ADMIN_PASSWORD, next, code: totp() }, auth());
   assert.equal(result.status, 200);
   assert.equal(db.load().loginTicket, null);
-  assert.equal((await httpCall('/api/quotes', 'GET', undefined, { cookie: `${primary}; qd_session=${other}` })).status, 401);
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: `${primary}; qd_session=${other}` })).status, 403);
   assert.equal((await httpCall('/api/quotes', 'GET', undefined, auth())).status, 200);
 });
 test('accepted local quote survives on disk; document links use the canonical origin', async () => {
@@ -399,11 +401,11 @@ test('unverified email and incomplete callback cannot create a normal account se
   assert.equal(incomplete.headers.get('location'), '/?signin=retry');
   assert.ok(!incomplete.headers.getSetCookie().some(x => x.startsWith('qd_account=')));
 });
-test('owner needs independent admin session; old admin cookie does not unlock another primary login', async () => {
-  const signedAgain = await signIn(process.env.ADMIN_ACCOUNT_SUB, 'owner-normal@desk.invalid');
+test('admin session is bound to the specific internal team session', async () => {
+  const signedAgain = await teamSignIn();
   const second = { cookie: `${signedAgain}; ${session}`, 'x-requested-with': 'quotedesk' };
-  assert.equal((await httpCall('/api/account/me', 'GET', undefined, second)).value.canOpenAdmin, true);
-  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, second)).status, 401);
+  assert.equal((await httpCall('/api/team/me', 'GET', undefined, second)).value.admin, false);
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, second)).status, 403);
   for (const path of ['/api/admin/settings', '/api/history', '/api/stats', '/api/quotes', '/api/ratecard']) {
     assert.equal((await httpCall(path, 'GET', undefined, auth())).status, 200);
   }
@@ -417,17 +419,18 @@ test('administrator email changes only after admin password and authenticator ch
   assert.equal(db.load().admin.email, change.next);
 });
 
-test('account logout clears both layers of the elevated browser session' , async () => {
-  const response = await httpCall('/api/account/logout', 'POST', {}, auth());
+test('team logout revokes both internal sessions', async () => {
+  const response = await httpCall('/api/team/logout', 'POST', {}, auth());
   assert.equal(response.status, 200);
   const cleared = response.headers.getSetCookie();
-  for (const name of ['qd_session', 'qd_account', 'qd_login_tx']) {
+  for (const name of ['qd_session', 'qd_team']) {
     assert.ok(cleared.some(c => c.startsWith(name + '=;') && c.includes('Max-Age=0')));
   }
   assert.equal((await httpCall('/api/quotes', 'GET', undefined, auth())).status, 401);
 });
 
 test('authenticator replacement is QR-only, requires confirmation, and revokes previous admin sessions', async () => {
+  primary = await teamSignIn();
   // Select a later valid time step for this new disposable admin sign-in.
   const code = sec._totp.hotp(secret, Math.floor(Date.now()/30000) + 1);
   const first = await httpCall('/api/auth/login', 'POST', { email: db.load().admin.email, password: rotatedPassword }, primaryAuth());
@@ -444,41 +447,76 @@ test('authenticator replacement is QR-only, requires confirmation, and revokes p
   assert.equal((await httpCall('/api/admin/2fa/confirm', 'POST', { code: freshCode }, auth())).status, 200);
   assert.equal(db.load().admin.totpSecret, replacement);
   assert.equal(db.load().sessions.length, 0);
-  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, auth())).status, 401);
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, auth())).status, 403);
 });
 
-test('direct admin works without Auth0 and still requires the current password, TOTP and a live session', async () => {
-  const savedDomain = process.env.AUTH0_DOMAIN;
-  delete process.env.AUTH0_DOMAIN;
-  const head = { 'x-requested-with': 'quotedesk' };
-  try {
-    assert.equal((await httpCall('/api/account/me')).value.configured, false);
-    assert.equal((await httpCall('/enquiry.html')).status, 200);
-    assert.equal((await httpCall('/api/history')).status, 401);
-    const credentials = { email: db.load().admin.email, password: rotatedPassword };
-    const stalePassword = await httpCall('/api/auth/login', 'POST', { ...credentials, password: process.env.ADMIN_PASSWORD }, head);
-    assert.equal(stalePassword.status, 401);
-    const first = await httpCall('/api/auth/login', 'POST', credentials, head);
-    assert.equal(first.value.step, 'code');
-    assert.equal(first.headers.get('set-cookie'), null);
-    const denied = await httpCall('/api/auth/verify', 'POST', { ticket: first.value.ticket, code: 'invalid' }, head);
-    assert.equal(denied.status, 401);
-    assert.equal((await httpCall('/api/quotes')).status, 401);
-    const step = Math.max(Math.floor(Date.now()/30000), db.load().admin.lastStep + 1);
-    const code = sec._totp.hotp(db.load().admin.totpSecret, step);
-    const success = await httpCall('/api/auth/verify', 'POST', { ticket: first.value.ticket, code }, head);
-    assert.equal(success.status, 200);
-    const cookie = success.headers.get('set-cookie').split(';')[0];
-    const headers = { ...head, cookie };
-    const state = (await httpCall('/api/account/me', 'GET', undefined, headers)).value;
-    assert.equal(state.signedIn, false);
-    assert.equal(state.adminOpen, true);
-    for (const path of ['/api/admin/settings', '/api/history', '/api/quotes', '/api/stats', '/api/ratecard']) {
-      assert.equal((await httpCall(path, 'GET', undefined, headers)).status, 200);
-    }
-    await httpCall('/api/account/logout', 'POST', {}, headers);
-    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, headers)).status, 401);
-  } finally {
-    process.env.AUTH0_DOMAIN = savedDomain;
+test('all team records are readable without elevation; administrative mutations and exports are denied', async () => {
+  const headers = primaryAuth();
+  assert.equal((await httpCall('/api/team/me', 'GET', undefined, headers)).value.admin, false);
+  const list = await httpCall('/api/quotes', 'GET', undefined, headers);
+  assert.equal(list.status, 200);
+  assert.ok(list.value.length >= 2);
+  assert.ok(list.value.every(q => !Object.hasOwn(q, 'token')));
+  for (const p of ['/api/stats', '/api/history', '/api/ratecard', `/api/quotes/${quote.id}`, `/api/quotes/${quote.id}/invoice`]) {
+    assert.equal((await httpCall(p, 'GET', undefined, headers)).status, 200);
   }
+  const q = list.value.find(row => row.id === quote.id);
+  assert.equal(q.paidAmount, 1100);
+  assert.deepEqual(q.schedule.map(part => part.pct), [40, 40, 20]);
+  assert.equal(q.balance, q.pricing.total - q.paidAmount);
+  for (const [method, p] of [['GET','/api/admin/settings'],['GET','/api/history.csv'],['PUT','/api/admin/payment'],
+    ['PUT','/api/ratecard'],['POST','/api/inquiries'],['PUT',`/api/quotes/${q.id}`],['POST',`/api/quotes/${q.id}/pay`],
+    ['POST',`/api/quotes/${q.id}/verify-claim`],['POST',`/api/quotes/${q.id}/delete`]]) {
+    assert.equal((await httpCall(p, method, method === 'GET' ? undefined : {}, headers)).status, 403);
+  }
+});
+test('team provisioning fails closed; changing team credentials invalidates sessions', async () => {
+  const original = process.env.TEAM_PASSWORD;
+  try {
+    delete process.env.TEAM_PASSWORD;
+    assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 401);
+    assert.equal((await httpCall('/api/team/login', 'POST', {}, appHeaders)).status, 400);
+    process.env.TEAM_PASSWORD = random();
+    assert.equal((await httpCall('/api/team/me', 'GET', undefined, primaryAuth())).value.email, null);
+    assert.equal((await httpCall('/api/team/login', 'POST', { email: process.env.TEAM_EMAIL, password: original }, appHeaders)).status, 401);
+  } finally { process.env.TEAM_PASSWORD = original; }
+});
+
+test('first screen is only team sign-in; separate Admin form requests admin credentials then TOTP', async () => {
+  const { login, adminLogin } = await import('../frontend/js/views/login.js');
+  const originalFetch = global.fetch;
+  const controls = new Map();
+  const host = { innerHTML: '', replaceChildren() { this.innerHTML = ''; }, querySelector(k) {
+    if (!controls.has(k)) controls.set(k, {});
+    return controls.get(k);
+  } };
+  function field(value) { return { value, focus() {}, select() {} }; }
+  const form = { email: field('fixture'), password: field('fixture'), querySelector() { return {}; } };
+  controls.set('[data-team]', form); controls.set('[data-f1]', form);
+  controls.set('[data-f2]', { code: field('fixture'), querySelector() { return {}; } });
+  const routes = [];
+  global.fetch = async url => {
+    routes.push(url);
+    if (url === '/api/team/me') return Response.json({ email: null, admin: false });
+    if (url === '/api/team/login') return Response.json({ email: 'fixture', admin: false });
+    if (url === '/api/auth/login') return Response.json({ step: 'code', ticket: 'fixture' });
+    if (url === '/api/auth/verify') return Response.json({ ok: true });
+    throw new Error('Unexpected route');
+  };
+  try {
+    let unlocked = false;
+    await login(host, me => { assert.equal(me.admin, false); unlocked = true; });
+    assert.match(host.innerHTML, /Sign in to Quote Desk/);
+    assert.doesNotMatch(host.innerHTML, /Google|sign up|Create an account|guest|Admin sign in/i);
+    await form.onsubmit({ preventDefault() {} });
+    assert.equal(unlocked, true);
+    let elevated = false;
+    adminLogin(host, () => { elevated = true; });
+    assert.match(host.innerHTML, /Admin email/); assert.match(host.innerHTML, /Admin password/);
+    await form.onsubmit({ preventDefault() {} });
+    assert.equal(elevated, false); assert.match(host.innerHTML, /6-digit code/);
+    await controls.get('[data-f2]').onsubmit({ preventDefault() {} });
+    assert.equal(elevated, true);
+    assert.deepEqual(routes, ['/api/team/me', '/api/team/login', '/api/auth/login', '/api/auth/verify']);
+  } finally { global.fetch = originalFetch; }
 });
