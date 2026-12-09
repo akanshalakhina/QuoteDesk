@@ -131,54 +131,90 @@ function fail(s, req, why) {
   return bad(s.loginFails.count >= MAX_FAILS ? `Too many wrong attempts. Try again in ${LOCK_MIN} minutes.` : 'Email, password or code is not correct', 401);
 }
 
-// Internal staff is provisioned by the operator, never by public signup. Changing
-// either TEAM credential invalidates every existing team and associated admin session.
-function teamConfig() {
-  const email = (process.env.TEAM_EMAIL || '').trim().toLowerCase();
-  const password = process.env.TEAM_PASSWORD || '';
-  if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email) || password.length < 12 ||
-      password === process.env.ADMIN_PASSWORD || email === adminRecord()?.email) return null;
-  return { email, password };
+// Google authenticates an identity; only the owner or explicitly approved staff
+// can open the shared workspace. The token audience is the operator's web client ID.
+function googleClientId() {
+  const id = (process.env.GOOGLE_CLIENT_ID || '').trim();
+  return /^[a-zA-Z0-9-]+\.apps\.googleusercontent\.com$/.test(id) ? id : null;
 }
-const teamToken = req => String(req.headers.cookie || '').match(/(?:^|;\s*)qd_team=([a-f0-9]{64})(?:;|$)/)?.[1];
-const teamDigest = (cfg, token) => crypto.createHmac('sha256', cfg.password).update(`team:${cfg.email}:${token}`).digest('hex');
+const ownerMail = () => String(process.env.GOOGLE_OWNER_EMAIL || process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+const approved = email => email === ownerMail() || (db.load().settings.googleMembers || []).includes(email);
+const cookieToken = (req, name) => (String(req.headers.cookie || '').match(new RegExp(`(?:^|;\\s*)${name}=([a-f0-9]{64})(?:;|$)`)) || [])[1];
+const teamToken = req => cookieToken(req, 'qd_team');
 function teamOf(req) {
-  const cfg = teamConfig(), token = teamToken(req);
-  if (!cfg || !token) return null;
-  const digest = teamDigest(cfg, token);
-  const found = (db.load().teamSessions || []).some(x => x.hash === digest && x.until > Date.now());
-  return found ? { email: cfg.email, sid: digest } : null;
+  const token = teamToken(req);
+  if (!token || !googleClientId()) return null;
+  const digest = sha(token);
+  const found = (db.load().teamSessions || []).find(x => x.hash === digest && x.until > Date.now() && x.googleSub && x.aud === googleClientId());
+  return found && approved(found.email) ? { email: found.email, sid: digest } : null;
 }
-function teamLogin(body, req, res) {
-  const cfg = teamConfig();
-  if (!cfg) throw bad('Team sign-in has not been configured. Contact the owner.', 400);
-  const store = db.load(), now = Date.now();
-  const recent = store.teamFailures && now - store.teamFailures.at < 15 * 60000 ? store.teamFailures : { count: 0, at: now };
-  if (recent.count >= 10) throw bad('Too many sign-in attempts. Try again later.', 429);
-  const emailOk = sameText(String(body.email || '').trim().toLowerCase(), cfg.email);
-  const passwordOk = sameText(String(body.password || ''), cfg.password);
-  if (!emailOk || !passwordOk) {
-    store.teamFailures = { count: recent.count + 1, at: recent.at };
-    audit('login_failed', 'Team sign-in failed', req);
-    throw bad('Incorrect email or password', 401);
+function googleChallenge(req, res) {
+  const clientId = googleClientId();
+  if (!clientId) return { configured: false };
+  const secret = crypto.randomBytes(32).toString('hex');
+  setCookie(req, res, secret, 600, 'qd_google_challenge');
+  return { configured: true, clientId, nonce: sha(secret) };
+}
+let googleKeys;
+async function teamGoogle(body, req, res) {
+  const aud = googleClientId(), challenge = cookieToken(req, 'qd_google_challenge');
+  if (!aud || !challenge || typeof body.credential !== 'string' || body.credential.length > 10000) {
+    throw bad('Start Google sign-in again.', 401);
   }
+  const lib = await import('jose');
+  googleKeys ||= lib.createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'), {
+    timeoutDuration: 5000, [lib.customFetch]: (...args) => fetch(...args),
+  });
+  let claims;
+  try {
+    const verified = await lib.jwtVerify(body.credential, googleKeys, {
+      algorithms: ['RS256'], issuer: ['accounts.google.com', 'https://accounts.google.com'], audience: aud,
+      requiredClaims: ['exp', 'iat', 'sub', 'nonce', 'email'], maxTokenAge: '10m', clockTolerance: 5,
+    });
+    claims = verified.payload;
+  } catch { throw bad('Google sign-in could not be verified. Please try again.', 401); }
+  if (claims.aud !== aud || (claims.azp && claims.azp !== aud) || claims.nonce !== sha(challenge) ||
+      typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 255 || typeof claims.email !== 'string' ||
+      claims.email_verified !== true) throw bad('Google sign-in could not be verified.', 401);
+  const email = claims.email.toLowerCase();
+  // For email-based enrollment Google must be authoritative (Gmail or Workspace).
+  if ((!email.endsWith('@gmail.com') && !(typeof claims.hd === 'string' && claims.hd.length > 0)) || !approved(email)) {
+    throw bad('This Google account does not have workspace access. Contact the administrator.', 403);
+  }
+  const store = db.load(), pins = (store.googleBindings ||= []);
+  const pin = pins.find(entry => entry.email === email);
+  if (pin && pin.sub !== claims.sub) throw bad('Account identity changed. Contact the administrator.', 403);
+  if (!pin) pins.push({ email, sub: claims.sub });
+  const old = teamToken(req), token = crypto.randomBytes(32).toString('hex'), now = Date.now();
   endBrowserSession(req, res);
-  const old = teamToken(req), token = crypto.randomBytes(32).toString('hex');
-  store.teamSessions = [...(store.teamSessions || []).filter(x => x.until > now && (!old || x.hash !== teamDigest(cfg, old))),
-    { hash: teamDigest(cfg, token), until: now + 8 * 3600000 }].slice(-50);
-  store.teamFailures = null;
-  audit('login', 'Team signed in', req);
+  store.teamSessions = [...(store.teamSessions || []).filter(x => x.until > now && x.googleSub && (!old || x.hash !== sha(old))),
+    { hash: sha(token), email, googleSub: claims.sub, aud, until: now + 8 * 3600000 }].slice(-50);
+  audit('login', 'Approved Google account signed in', req);
+  setCookie(req, res, '', 0, 'qd_google_challenge');
   setCookie(req, res, token, 8 * 3600, 'qd_team');
-  return { email: cfg.email, admin: false };
+  return { email, admin: false };
+}
+function googleMembers() { return { owner: ownerMail(), members: db.load().settings.googleMembers || [] }; }
+function setGoogleMembers(body, req) {
+  if (!Array.isArray(body.members) || body.members.length > 50) throw bad('Up to 50 team emails are allowed');
+  const members = [...new Set(body.members.map(v => String(v).trim().toLowerCase()).filter(v => v && v !== ownerMail()))];
+  if (members.some(v => v.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(v))) throw bad('Enter valid team email addresses');
+  requireCode(body.code, req, 'change Google workspace access');
+  const store = db.load();
+  store.settings.googleMembers = members;
+  store.googleBindings = (store.googleBindings || []).filter(x => approved(x.email));
+  store.teamSessions = (store.teamSessions || []).filter(x => approved(x.email));
+  audit('settings', 'Google workspace access list updated', req);
 }
 function teamLogout(req, res) {
-  const cfg = teamConfig(), token = teamToken(req), store = db.load();
+  const token = teamToken(req), store = db.load();
   endBrowserSession(req, res);
-  if (cfg && token) {
-    store.teamSessions = (store.teamSessions || []).filter(x => x.hash !== teamDigest(cfg, token));
+  if (token) {
+    store.teamSessions = (store.teamSessions || []).filter(x => x.hash !== sha(token));
     db.save();
   }
   setCookie(req, res, '', 0, 'qd_team');
+  setCookie(req, res, '', 0, 'qd_google_challenge');
 }
 const binding = req => ({ accountSid: req.team.sid });
 const matchesBinding = (record, req) => !!req.team?.sid && !record.directAdmin && record.accountSid === req.team.sid;
@@ -189,14 +225,13 @@ async function loginPassword(body, req) {
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
   const a = adminRecord();
   if (!a) throw bad('Admin login is not set up yet. Add ADMIN_EMAIL and ADMIN_PASSWORD in Vercel and redeploy.', 401);
-  if (a.bootstrap && a.email === req.team?.email) throw bad('Configure a different administrator email from your normal owner account.');
   const email = String(body.email || '').trim().toLowerCase();
   const pw = String(body.password || '');
   const ok = sameText(email, a.email) && (a.bootstrap ? sameText(pw, process.env.ADMIN_PASSWORD || '') : checkPassword(pw, a.passHash));
   if (!ok) throw fail(s, req, `Wrong email or password for ${email.slice(0, 60)}`);
   const reset = /^(1|true|yes)$/i.test(process.env.ADMIN_RESET_2FA || '');
   // Temporary operator-controlled recovery still requires team and administrator credentials.
-  const enroll = !a.totpSecret || (reset && !!req.team?.sid);
+  const enroll = !a.totpSecret || (reset && req.team?.email === ownerMail());
   const ticket = crypto.randomBytes(24).toString('hex');
   s.loginTicket = { ...binding(req), hash: sha(ticket), until: Date.now() + 5 * 60000, enroll, secret: enroll ? newSecret() : null };
   db.save();
@@ -282,7 +317,6 @@ function changePassword(body, req) {
   const a = db.load().admin;
   if (!checkPassword(body.current, a.passHash)) throw bad('Current password is not correct');
   const pw = String(body.next || '');
-  if (pw === process.env.TEAM_PASSWORD) throw bad('Use a different password for the administrator.');
   if (pw.length < 10 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) throw bad('Use at least 10 characters with letters and numbers');
   requireCode(body.code, req, 'change the password');
   a.passHash = hashPassword(pw);
@@ -348,6 +382,6 @@ const fromApp = (req) => req.method === 'GET' || req.headers['x-requested-with']
 
 module.exports = {
   sanitize, cleanLine, cleanText, csvCell, bad,
-  teamLogin, teamOf, teamLogout, beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
+  googleChallenge, teamGoogle, googleMembers, setGoogleMembers, teamOf, teamLogout, beginRotation, completeRotation, changeEmail, configured, loginPassword, loginCode, sessionOf, endBrowserSession, logout, requireCode, changePassword, audit, fromApp, clientIp,
   _totp: { hotp, checkTotp, base32, unbase32 },
 };

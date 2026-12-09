@@ -454,6 +454,7 @@ function adminView() {
   return {
     company: invoice.company(),
     payment: pay.settings(),
+    google: sec.googleMembers(),
     security: { email: a.email, twoFactorSince: a.totpSince || null, passwordChangedAt: a.passChangedAt || a.createdAt || null, activeSessions: (s.sessions || []).filter((x) => x.until > Date.now()).length },
     integrations: {
       email: invoice.emailMode === 'resend' ? `Resend, sending from ${process.env.EMAIL_FROM ? 'your domain' : 'onboarding@resend.dev (test mode, only to the Resend account owner)'}` : 'Not connected (RESEND_API_KEY missing)',
@@ -468,6 +469,7 @@ function adminView() {
 
 async function adminRoute(req, res, p) {
   if (p === '/api/admin/settings' && req.method === 'GET') { await json(res, 200, adminView()); return true; }
+  if (p === '/api/admin/google-members' && req.method === 'PUT') { sec.setGoogleMembers(await readBody(req), req); await json(res, 200, adminView()); return true; }
   if (p === '/api/admin/company' && req.method === 'PUT') {
     const b = await readBody(req);
     sec.requireCode(b.code, req, 'change business details');
@@ -587,7 +589,8 @@ async function handler(req, res) {
     if (p.startsWith('/api/')) {
       req.team = sec.teamOf(req);
       if (!sec.fromApp(req)) return await json(res, 403, { error: 'Request blocked' });
-      if (p === '/api/team/login' && req.method === 'POST') return await json(res, 200, sec.teamLogin(await readBody(req), req, res));
+      if (p === '/api/team/google/start' && req.method === 'POST') return await json(res, 200, sec.googleChallenge(req, res));
+      if (p === '/api/team/google/verify' && req.method === 'POST') return await json(res, 200, await sec.teamGoogle(await readBody(req), req, res));
       if (p === '/api/team/me' && req.method === 'GET') return await json(res, 200, { email: req.team?.email || null, admin: !!sec.sessionOf(req) });
       if (p === '/api/team/logout' && req.method === 'POST') {
         sec.teamLogout(req, res);

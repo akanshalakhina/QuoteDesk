@@ -10,14 +10,14 @@ const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const scratch = fs.mkdtempSync(path.join(root, '.audit-test-'));
 for (const key of Object.keys(process.env)) {
-  if (/^(VERCEL|TEAM_|AUTH0_|ADMIN_|UPSTASH_|KV_REST_|REDIS_|RESEND_|RAZORPAY_|OPENROUTER_|ANTHROPIC_|COMPANY_|UPI_|EMAIL_|INTAKE_SECRET|PUBLIC_URL)/i.test(key)) delete process.env[key];
+  if (/^(VERCEL|GOOGLE_|TEAM_|AUTH0_|ADMIN_|UPSTASH_|KV_REST_|REDIS_|RESEND_|RAZORPAY_|OPENROUTER_|ANTHROPIC_|COMPANY_|UPI_|EMAIL_|INTAKE_SECRET|PUBLIC_URL)/i.test(key)) delete process.env[key];
 }
 const random = () => crypto.randomBytes(24).toString('hex');
 Object.assign(process.env, {
   DATA_DIR: scratch, PUBLIC_URL: 'https://desk.invalid', ADMIN_EMAIL: 'admin@desk.invalid',
   AUTH0_DOMAIN: 'accounts.desk.invalid', AUTH0_CLIENT_ID: 'fixture-app', AUTH0_CLIENT_SECRET: random(),
   ADMIN_ACCOUNT_SUB: 'auth0|owner-fixture',
-  TEAM_EMAIL: 'team@desk.invalid', TEAM_PASSWORD: random(),
+  GOOGLE_CLIENT_ID: 'fixture.apps.googleusercontent.com', GOOGLE_OWNER_EMAIL: 'fixtureowner@gmail.com',
   ADMIN_PASSWORD: random(), RAZORPAY_WEBHOOK_SECRET: random(), RAZORPAY_KEY_ID: random(),
   RAZORPAY_KEY_SECRET: random(), RESEND_WEBHOOK_SECRET: 'whsec_' + crypto.randomBytes(32).toString('base64'),
 });
@@ -28,7 +28,7 @@ let identity;
 let pkceChallenge;
 const signKeys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 global.fetch = async (url, opts) => {
-  if (String(url) === 'https://accounts.desk.invalid/.well-known/jwks.json') {
+  if (['https://accounts.desk.invalid/.well-known/jwks.json', 'https://www.googleapis.com/oauth2/v3/certs'].includes(String(url))) {
     return Response.json({ keys: [{ ...signKeys.publicKey.export({ format: 'jwk' }), kid: 'fixture', alg: 'RS256' }] });
   }
   if (String(url) === 'https://accounts.desk.invalid/oauth/token') {
@@ -89,8 +89,17 @@ async function signIn(sub, email, verified = true, method = 'email') {
   return callback.headers.getSetCookie().find(x => x.startsWith('qd_account=')).split(';')[0];
 }
 const appHeaders = { 'x-requested-with': 'quotedesk' };
+async function googleAttempt(claims = {}, browserCookie = true) {
+  const begin = await httpCall('/api/team/google/start', 'POST', {}, appHeaders);
+  const challenge = begin.headers.getSetCookie()[0].split(';')[0];
+  const { SignJWT } = await import('jose');
+  const credential = await new SignJWT({ email: process.env.GOOGLE_OWNER_EMAIL, email_verified: true, sub: 'owner-fixture',
+    nonce: begin.value.nonce, ...claims }).setProtectedHeader({ alg: 'RS256', kid: 'fixture' })
+    .setIssuer('https://accounts.google.com').setAudience(process.env.GOOGLE_CLIENT_ID).setIssuedAt().setExpirationTime('5m').sign(signKeys.privateKey);
+  return httpCall('/api/team/google/verify', 'POST', { credential }, { ...appHeaders, cookie: browserCookie ? challenge : '' });
+}
 async function teamSignIn() {
-  const response = await httpCall('/api/team/login', 'POST', { email: process.env.TEAM_EMAIL, password: process.env.TEAM_PASSWORD }, appHeaders);
+  const response = await googleAttempt();
   assert.equal(response.status, 200);
   return response.headers.getSetCookie().find(c => c.startsWith('qd_team=')).split(';')[0];
 }
@@ -137,6 +146,20 @@ test('UPI settings need the app header and step-up authentication', async () => 
   assert.equal((await httpCall('/api/admin/payment', 'PUT', cfg, { cookie: `${primary}; ${session}` })).status, 403);
   assert.equal((await httpCall('/api/admin/payment', 'PUT', cfg, auth())).status, 400);
   assert.equal((await httpCall('/api/admin/payment', 'PUT', { ...cfg, code: totp() }, auth())).status, 200);
+});
+test('admin approval grants Google users read-only access, and removing approval invalidates their sessions', async () => {
+  const member = { email: 'fixture-member@gmail.com', sub: 'member-fixture' };
+  const changes = { members: [member.email] };
+  assert.equal((await httpCall('/api/admin/google-members', 'PUT', changes, primaryAuth())).status, 403);
+  assert.equal((await httpCall('/api/admin/google-members', 'PUT', changes, auth())).status, 400);
+  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { ...changes, code: totp() }, auth())).status, 200);
+  const signed = await googleAttempt(member);
+  assert.equal(signed.status, 200);
+  const memberHeaders = { ...appHeaders, cookie: signed.headers.getSetCookie().find(c => c.startsWith('qd_team=')).split(';')[0] };
+  assert.equal((await httpCall('/api/history', 'GET', undefined, memberHeaders)).status, 200);
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, memberHeaders)).status, 403);
+  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { members: [], code: totp() }, auth())).status, 200);
+  assert.equal((await httpCall('/api/history', 'GET', undefined, memberHeaders)).status, 401);
 });
 test('password rotation invalidates other sessions and outstanding login tickets', async () => {
   const other = crypto.randomBytes(32).toString('hex');
@@ -470,21 +493,38 @@ test('all team records are readable without elevation; administrative mutations 
     assert.equal((await httpCall(p, method, method === 'GET' ? undefined : {}, headers)).status, 403);
   }
 });
-test('team provisioning fails closed; changing team credentials invalidates sessions', async () => {
-  const original = process.env.TEAM_PASSWORD;
+test('Google login requires a verified, approved, authoritative account and a matching browser challenge', async () => {
+  assert.equal((await googleAttempt({ email_verified: false })).status, 401);
+  assert.equal((await googleAttempt({ nonce: 'different' })).status, 401);
+  assert.equal((await googleAttempt({}, false)).status, 401);
+  assert.equal((await googleAttempt({ email: 'another@gmail.com', sub: 'another' })).status, 403);
+  assert.equal((await googleAttempt({ sub: 'reassigned-mailbox' })).status, 403);
+  const owner = process.env.GOOGLE_OWNER_EMAIL;
   try {
-    delete process.env.TEAM_PASSWORD;
+    process.env.GOOGLE_OWNER_EMAIL = 'owner@external.invalid';
+    assert.equal((await googleAttempt({ email: 'owner@external.invalid' })).status, 403);
     assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 401);
-    assert.equal((await httpCall('/api/team/login', 'POST', {}, appHeaders)).status, 400);
-    process.env.TEAM_PASSWORD = random();
-    assert.equal((await httpCall('/api/team/me', 'GET', undefined, primaryAuth())).value.email, null);
-    assert.equal((await httpCall('/api/team/login', 'POST', { email: process.env.TEAM_EMAIL, password: original }, appHeaders)).status, 401);
-  } finally { process.env.TEAM_PASSWORD = original; }
+  } finally { process.env.GOOGLE_OWNER_EMAIL = owner; }
 });
-
-test('first screen is only team sign-in; separate Admin form requests admin credentials then TOTP', async () => {
+test('workspace cannot be opened if Google client ID is missing, without fallback to team passwords', async () => {
+  const original = process.env.GOOGLE_CLIENT_ID;
+  try {
+    delete process.env.GOOGLE_CLIENT_ID;
+    const start = await httpCall('/api/team/google/start', 'POST', {}, appHeaders);
+    assert.equal(start.value.configured, false);
+    assert.equal(start.headers.get('set-cookie'), null);
+    assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 401);
+  } finally { process.env.GOOGLE_CLIENT_ID = original; }
+});
+test('the welcome screen uses the Google button, does not unlock on click alone, and admin still needs two credentials', async () => {
   const { login, adminLogin } = await import('../frontend/js/views/login.js');
-  const originalFetch = global.fetch;
+  const originalFetch = global.fetch, originalWindow = global.window, originalLocation = global.location;
+  let googleOptions, googleRendered = false, navigated = false;
+  global.window = { google: { accounts: { id: {
+    initialize(options) { googleOptions = options; },
+    renderButton(element, options) { googleRendered = !!element && options.text === 'continue_with'; },
+  } } } };
+  global.location = { replace(path) { navigated = path === '/'; } };
   const controls = new Map();
   const host = { innerHTML: '', replaceChildren() { this.innerHTML = ''; }, querySelector(k) {
     if (!controls.has(k)) controls.set(k, {});
@@ -492,24 +532,23 @@ test('first screen is only team sign-in; separate Admin form requests admin cred
   } };
   function field(value) { return { value, focus() {}, select() {} }; }
   const form = { email: field('fixture'), password: field('fixture'), querySelector() { return {}; } };
-  controls.set('[data-team]', form); controls.set('[data-f1]', form);
+  controls.set('[data-f1]', form);
   controls.set('[data-f2]', { code: field('fixture'), querySelector() { return {}; } });
-  const routes = [];
   global.fetch = async url => {
-    routes.push(url);
     if (url === '/api/team/me') return Response.json({ email: null, admin: false });
-    if (url === '/api/team/login') return Response.json({ email: 'fixture', admin: false });
+    if (url === '/api/team/google/start') return Response.json({ configured: true, clientId: 'fixture', nonce: 'fixture-nonce' });
+    if (url === '/api/team/google/verify') return Response.json({ email: 'fixture', admin: false });
     if (url === '/api/auth/login') return Response.json({ step: 'code', ticket: 'fixture' });
     if (url === '/api/auth/verify') return Response.json({ ok: true });
     throw new Error('Unexpected route');
   };
   try {
-    let unlocked = false;
-    await login(host, me => { assert.equal(me.admin, false); unlocked = true; });
-    assert.match(host.innerHTML, /Sign in to Quote Desk/);
-    assert.doesNotMatch(host.innerHTML, /Google|sign up|Create an account|guest|Admin sign in/i);
-    await form.onsubmit({ preventDefault() {} });
-    assert.equal(unlocked, true);
+    await login(host, () => assert.fail('No session before provider verification'));
+    assert.ok(googleRendered);
+    assert.equal(googleOptions.nonce, 'fixture-nonce');
+    assert.equal(navigated, false);
+    await googleOptions.callback({ credential: 'fixture' });
+    assert.equal(navigated, true);
     let elevated = false;
     adminLogin(host, () => { elevated = true; });
     assert.match(host.innerHTML, /Admin email/); assert.match(host.innerHTML, /Admin password/);
@@ -517,6 +556,15 @@ test('first screen is only team sign-in; separate Admin form requests admin cred
     assert.equal(elevated, false); assert.match(host.innerHTML, /6-digit code/);
     await controls.get('[data-f2]').onsubmit({ preventDefault() {} });
     assert.equal(elevated, true);
-    assert.deepEqual(routes, ['/api/team/me', '/api/team/login', '/api/auth/login', '/api/auth/verify']);
-  } finally { global.fetch = originalFetch; }
+  } finally { global.fetch = originalFetch; global.window = originalWindow; global.location = originalLocation; }
+});
+
+test('owner can use the existing admin email with verified Workspace, without an extra owner or team setting', async () => {
+  const previous = process.env.GOOGLE_OWNER_EMAIL;
+  try {
+    delete process.env.GOOGLE_OWNER_EMAIL;
+    const response = await googleAttempt({ email: process.env.ADMIN_EMAIL, hd: 'desk.invalid', sub: 'workspace-owner' });
+    assert.equal(response.status, 200);
+    assert.equal(response.value.admin, false);
+  } finally { process.env.GOOGLE_OWNER_EMAIL = previous; }
 });

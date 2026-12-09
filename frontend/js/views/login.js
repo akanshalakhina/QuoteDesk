@@ -9,27 +9,39 @@ function error(root, message) {
   if (el) { el.textContent = message; el.hidden = !message; }
 }
 
+async function googleButtonSdk() {
+  if (window.google?.accounts?.id) return window.google.accounts.id;
+  await new Promise((ok, fail) => {
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.onload = ok;
+    script.onerror = () => fail(new Error('Google sign-in could not load. Please refresh.'));
+    document.head.appendChild(script);
+  });
+  return window.google.accounts.id;
+}
+
 export async function login(root, onDone) {
-  const finish = status => { root.replaceChildren(); onDone(status); };
+  renderForm(root, `<h1>Sign in to Quote Desk</h1><p class="muted">Continue with your approved Google account.</p>
+    <div data-google aria-label="Google sign-in"></div>`);
   try {
     const me = await api('/api/team/me', { keepSession: true });
-    if (me.email) { finish(me); return; }
-  } catch { /* display the form; report connection errors on submit */ }
-  renderForm(root, `<h1>Sign in to Quote Desk</h1><p class="muted">Sign in to your team's workspace.</p>
-    <form class="fields" data-team>
-      <label class="f"><span class="lbl">Email</span><input class="in" name="email" type="email" autocomplete="username" required></label>
-      <label class="f"><span class="lbl">Password</span><input class="in" name="password" type="password" autocomplete="current-password" required></label>
-      <button class="primary block lg" type="submit">Sign in</button>
-    </form>`);
-  const form = $('[data-team]', root);
-  form.email.focus();
-  form.onsubmit = async e => {
-    e.preventDefault();
-    error(root, '');
-    const btn = form.querySelector('button'); btn.disabled = true;
-    try { finish(await api('/api/team/login', { method: 'POST', keepSession: true, body: { email: form.email.value, password: form.password.value } })); }
-    catch (ex) { error(root, ex.message); btn.disabled = false; }
-  };
+    if (me.email) { root.replaceChildren(); onDone(me); return; }
+    const config = await api('/api/team/google/start', { method: 'POST', keepSession: true });
+    if (!config.configured) { error(root, 'Google sign-in is not configured yet. Please contact the owner.'); return; }
+    const sdk = await googleButtonSdk();
+    sdk.initialize({ client_id: config.clientId, nonce: config.nonce, ux_mode: 'popup', auto_select: false,
+      callback: async result => {
+        try {
+          await api('/api/team/google/verify', { method: 'POST', keepSession: true, body: { credential: result.credential } });
+          // Drop the identity-provider SDK before rendering private workspace data.
+          location.replace('/');
+        } catch (ex) { error(root, ex.message); }
+      },
+    });
+    sdk.renderButton($('[data-google]', root), { type: 'standard', theme: 'outline', size: 'large', text: 'continue_with' });
+  } catch (ex) { error(root, ex.message); }
 }
 
 export function adminLogin(root, onDone) {

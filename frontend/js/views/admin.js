@@ -50,6 +50,11 @@ export async function admin(view, { sub }) {
           <dt>Password changed</dt><dd>${s.passwordChangedAt ? esc(fmtDateTime(s.passwordChangedAt)) : '—'}</dd><dt>Signed-in devices</dt><dd>${s.activeSessions}</dd></dl>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px"><button class="btn" data-rotate>Replace authenticator</button><button class="btn" data-email>Change admin email</button><button class="btn" data-pw>Change password</button><button class="btn" data-all>${I.logout}Sign out everywhere</button></div></div></div>
         </section>
+        <section class="card" style="margin-top:16px"><h2>Google workspace access</h2>
+          <p class="muted">Approved accounts can read all invoices and payments. They cannot make changes without the administrator password and authenticator code.</p>
+          <p>Owner: ${esc(a.google.owner)}</p>
+          <label class="f">Additional approved emails (one per line)<textarea class="in" data-members rows="3">${esc(a.google.members.join('\n'))}</textarea></label>
+          <button class="btn" type="button" data-members-save>Save team access</button></section>
         <section class="card" style="margin-top:16px"><h2>Security log</h2>${a.audit.length ? `<div class="scroll"><table class="list"><thead><tr><th>When</th><th>Event</th><th>Details</th><th>IP</th></tr></thead><tbody>
           ${a.audit.map((x) => `<tr><td class="mono" style="white-space:nowrap">${esc(fmtDateTime(x.at))}</td><td>${x.type === 'login_failed' ? `<span style="color:var(--neg)">${esc(AUDIT[x.type])}</span>` : esc(AUDIT[x.type] || x.type)}</td><td class="muted">${esc(x.text)}</td><td class="mono muted">${esc(x.ip)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nothing yet.</p>'}</section>`;
     }
@@ -59,6 +64,13 @@ export async function admin(view, { sub }) {
   }
 
   function bind() {
+    $('[data-members-save]', view)?.addEventListener('click', () => {
+      const members = $('[data-members]', view).value.split(/[\n,]/).map(v => v.trim()).filter(Boolean);
+      withCode('Change Google workspace access?', async code => {
+        a = await api('/api/admin/google-members', { method: 'PUT', body: { members, code } });
+        draw(); toast('Team access updated');
+      });
+    });
     const form = $('[data-form]', view);
     if (form) form.addEventListener('submit', (e) => {
       e.preventDefault();

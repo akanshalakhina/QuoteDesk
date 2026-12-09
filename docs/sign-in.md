@@ -1,19 +1,22 @@
-# QuoteDesk internal workspace
+# QuoteDesk: Continue with Google
 
-The first screen contains only Email, Password and Sign in. It is an internal team login, not client signup. Never give the normal team password to clients: it grants read access to **all clients** in this deployment.
+One action on the welcome screen: **Continue with Google**. Google verifies the account; QuoteDesk separately checks workspace membership. An approved user goes straight to the read-only dashboard without a team password or signup form. An unknown Gmail account cannot see client records. **Admin** still requires the separate administrator credentials and TOTP.
 
-## Configure before rollout
+## Deployment
 
-In the target Vercel environment set `TEAM_EMAIL` and `TEAM_PASSWORD` for one operator-provisioned internal account. Use a unique password at least 12 characters long. Both email and password must differ from the admin credentials. No Auth0/Google key is required for this workspace. For preview, use its own Redis database and test credentials. Do not deploy to production before provisioning this pair: it is the required first gate. No client records need to be migrated.
-
-`ADMIN_EMAIL` and `ADMIN_PASSWORD` bootstrap the separate administrator. If the administrator has already enrolled and changed credentials, the saved administrator login is authoritative. Leave recovery flags off except during managed recovery.
+1. In Google Cloud / Google Auth Platform configure the OAuth consent screen (and test users if it is in Testing), then create a **Web application** OAuth client. Register the exact public origin, e.g. `https://invoice-one-ruby.vercel.app`, under **Authorized JavaScript origins**. For staging/local tests add the exact staging origin or `http://localhost:4000`. The button uses Google Identity Services popup mode, not a server redirect flow.
+2. Set **`GOOGLE_CLIENT_ID`** in the corresponding Vercel environment to the web client ID ending in `.apps.googleusercontent.com`. No Google client secret, Auth0 credentials, `TEAM_EMAIL` or `TEAM_PASSWORD` are needed for this flow. Leave the existing Redis, `ADMIN_EMAIL`, `ADMIN_PASSWORD` and payment/email configuration intact.
+3. The initial allowed Google address defaults to `ADMIN_EMAIL`. If the owner uses a different Gmail/Workspace address, set **`GOOGLE_OWNER_EMAIL`** to that address. Additional approved accounts are managed by the administrator in **Admin → Security → Google workspace access** (TOTP required). Email-based enrollment accepts Gmail or verified Google Workspace accounts; a third-party email attached to a Google account without Workspace proof is not trusted. Subsequent sign-ins are pinned to the verified Google account's immutable subject. Never share the administrator password with team members.
+4. Test the real button, popup, approved account, rejected nonmember, logout and Admin unlock on the registered staging origin before deploying to production. Never accept a client-supplied email instead of the signed Google ID token. Rotating to a different client ID invalidates existing workspace sessions. If sign-in configuration is missing, access stays closed.
 
 ## Permissions
 
-- Team: read Overview, Review desk and suggested totals, all quotes/invoices, payment schedule and balances, payments and dated sales History, and rate card/catalog. No admin settings, mutations or bulk CSV export.
-- Click Admin within the dashboard: enter the independent admin email and password, then the authenticator code. This unlocks all workspace actions for that team session: send/edit quotes and custom items, record/verify payments, generate payment requests, export history, edit pricing, business and UPI settings, and delete. UPI changes and other sensitive actions still require a current TOTP code.
-- Team logout revokes both browser sessions. Changing the team credentials invalidates team cookies and their linked admin sessions. One shared team account is supported; per-person provisioning and attribution are not implemented.
-- Clients: existing public enquiry form and token-protected quote/accept/pay links still work. Any legacy customer login remains limited to that customer's scoped enquiry endpoints. It is never accepted as a team login or a substitute for admin step-up.
+- Approved Google sign-in: Overview, Review desk, quotes, invoices, per-milestone paid/pending amounts, payment and sales History, and rate card/catalog. No private data without a verified session; no mutations or bulk exports with a read-only session.
+- Admin tab: a separate password plus authenticator code opens payment verification/entry, UPI and business settings, staff approval, rate changes, quote approval/deletion and CSV export. The privileged session is bound to the exact Google workspace session. Removing approval blocks previously issued sessions. Team logout revokes both layers.
+- Existing public enquiry forms and emailed client links are separate. Optional legacy customer accounts do not automatically grant internal workspace access.
+
+Google setup: https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid
+Google token verification: https://developers.google.com/identity/gsi/web/guides/verify-google-id-token
 
 ## Meeting checklist and limits
 
