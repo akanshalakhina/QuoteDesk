@@ -89,13 +89,13 @@ async function signIn(sub, email, verified = true, method = 'email') {
   return callback.headers.getSetCookie().find(x => x.startsWith('qd_account=')).split(';')[0];
 }
 const appHeaders = { 'x-requested-with': 'quotedesk' };
-async function googleAttempt(claims = {}, browserCookie = true) {
+async function googleAttempt(claims = {}, browserCookie = true, tokenOptions = {}) {
   const begin = await httpCall('/api/team/google/start', 'POST', {}, appHeaders);
   const challenge = begin.headers.getSetCookie()[0].split(';')[0];
   const { SignJWT } = await import('jose');
   const credential = await new SignJWT({ email: process.env.GOOGLE_OWNER_EMAIL, email_verified: true, sub: 'owner-fixture',
     nonce: begin.value.nonce, ...claims }).setProtectedHeader({ alg: 'RS256', kid: 'fixture' })
-    .setIssuer('https://accounts.google.com').setAudience(process.env.GOOGLE_CLIENT_ID).setIssuedAt().setExpirationTime('5m').sign(signKeys.privateKey);
+    .setIssuer(tokenOptions.issuer || 'https://accounts.google.com').setAudience(tokenOptions.audience || process.env.GOOGLE_CLIENT_ID).setIssuedAt().setExpirationTime(tokenOptions.expires || '5m').sign(signKeys.privateKey);
   return httpCall('/api/team/google/verify', 'POST', { credential }, { ...appHeaders, cookie: browserCookie ? challenge : '' });
 }
 async function teamSignIn() {
@@ -609,6 +609,13 @@ test('Google verifies every login; only approved authoritative identities get th
     assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 401);
   } finally { process.env.GOOGLE_OWNER_EMAIL = owner; }
 });
+test('Google rejects a different application, issuer, or expired credential without creating an admin session', async () => {
+  for (const tokenOptions of [{ audience: 'different-fixture-app' }, { issuer: 'https://other-issuer.invalid' }, { expires: '-1h' }]) {
+    const response = await googleAttempt({}, true, tokenOptions);
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get('set-cookie'), null);
+  }
+});
 test('workspace cannot be opened if Google client ID is missing, without fallback to team passwords', async () => {
   const original = process.env.GOOGLE_CLIENT_ID;
   try {
@@ -723,7 +730,7 @@ test('personal Google session renders the customer portal rather than the intern
   } finally { global.fetch = original; }
 });
 
-test('default Sign in opens the full navigation at Overview without granting a private session', async () => {
+test('welcome screen separates verified Google sign-in from guest entry without granting a private session', async () => {
   const { login } = await import('../frontend/js/views/login.js');
   const priorFetch = global.fetch;
   const root = { innerHTML: '' };
@@ -734,8 +741,9 @@ test('default Sign in opens the full navigation at Overview without granting a p
       return Response.json({ email: null, workspace: null, admin: false });
     };
     await login(root, () => assert.fail('Guest cannot unlock private workspace'));
-    assert.match(root.innerHTML, /href="\/\?view=dashboard#overview">Sign in<\/a>/);
-    assert.equal((root.innerHTML.match(/<(?:button|a)\b/g) || []).length, 1);
+    assert.match(root.innerHTML, /href="\/\?view=dashboard#overview">Open guest workspace<\/a>/);
+    assert.match(root.innerHTML, /href="\/\?access=account">Sign in with Google<\/a>/);
+    assert.equal((root.innerHTML.match(/<(?:button|a)\b/g) || []).length, 2);
     assert.doesNotMatch(root.innerHTML, /Google sign-in is not configured|data-google/);
     assert.deepEqual(calls, ['/api/team/me']);
     const landing = await httpCall('/enquiry.html');

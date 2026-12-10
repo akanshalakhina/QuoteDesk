@@ -1,8 +1,11 @@
 import { api, $, esc, inr } from '../ui.js';
 
 function renderForm(root, inner) {
-  root.innerHTML = `<div class="login"><div class="login-card"><div class="brand" style="margin-bottom:20px">Quote Desk</div>
-    ${inner}<p class="ferr" role="alert" data-err hidden></p></div></div>`;
+  root.innerHTML = `<div class="login"><div class="login-layout"><aside class="entry-story" aria-label="About QuoteDesk"><span class="brand"><b class="brand-icon" aria-hidden="true">Q</b>QuoteDesk</span>
+      <div><p class="eyebrow">Quotations &amp; billing</p><h2>From enquiry<br>to final payment.</h2><p>Keep your scope, pricing and payment milestones together.</p></div>
+      <ol class="entry-steps"><li>Quotation</li><li>Invoice</li><li>Payment</li></ol></aside>
+      <div class="login-card"><p class="eyebrow">Your workspace</p>
+    ${inner}<p class="ferr" role="alert" data-err hidden></p></div></div></div>`;
 }
 function error(root, message) {
   const el = $('[data-err]', root);
@@ -67,9 +70,10 @@ export async function personalPortal(root, account, page = 'quotes') {
     };
   }
 
-function guestEntry(root, note = 'Open the Quote Desk dashboard.') {
-  renderForm(root, `<h1>Quote Desk</h1><p class="muted">${esc(note)}</p>
-    <a class="primary block lg" href="/?view=dashboard#overview">Sign in</a>`);
+function guestEntry(root, note = 'Sign in to view your records, or explore published pricing as a guest.', unavailable = false) {
+  renderForm(root, `<h1>Welcome to QuoteDesk</h1><p class="muted">${esc(note)}</p>
+    ${unavailable ? '' : '<a class="primary block lg" href="/?access=account">Sign in with Google</a>'}
+    <a class="${unavailable ? 'primary' : 'btn'} block lg guest-link" href="/?view=dashboard#overview">Open guest workspace</a>`);
 }
 
 export async function login(root, onDone) {
@@ -89,7 +93,7 @@ export async function login(root, onDone) {
     if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); return; }
     if (!privateEntry) return;
     const configured = await showGoogleButton(root, '/');
-    if (!configured) guestEntry(root, 'Private account access is unavailable. You can still open the dashboard.');
+    if (!configured) guestEntry(root, 'Google sign-in is not configured on this deployment. Guest access is still available.', true);
   } catch (ex) {
     if (privateEntry) error(root, ex.message);
     else if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); }

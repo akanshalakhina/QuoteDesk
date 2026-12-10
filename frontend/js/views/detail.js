@@ -66,7 +66,6 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
         <div class="bar"><i style="width:${Math.min(100, ((q.paidAmount || 0) / q.pricing.total) * 100)}%"></i></div>
         ${balance > 0 ? `<span class="muted" style="font-size:12px">Pending ${inr(balance)}</span>` : ''}
         ${verify}
-        ${(q.schedule || []).length ? `<ol class="sched">${q.schedule.map((m) => `<li class="${m.status}"><span><b>${esc(m.label)} · ${m.pct}%</b><small>${esc(m.when)}</small></span><span class="mono">${inr(m.amount)}<small>Paid ${inr(m.paid)} · Pending ${inr(m.due)}</small><small>${m.status === 'paid' ? 'Paid in full' : m.status === 'due' ? 'Due now' : 'Upcoming'}</small></span></li>`).join('')}</ol>` : ''}
         ${(q.payments || []).length ? `<h3 style="margin:16px 0 4px;font-size:13px">Payments received</h3><dl class="kv">${q.payments.map((p) => `<dt>${esc(fmtDate(p.at))} · ${esc(p.mode || 'UPI')}${p.ref ? ` · <span class="mono">${esc(p.ref)}</span>` : ''}</dt><dd class="mono">${inr(p.amount)}</dd>`).join('')}</dl>` : ''}
       </div>` : '';
     return `<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><h2>Status</h2>${status(q.status)}</div>${q.reviewBucket === 'archive' ? `<div class="notice"><b>High-value Archive</b> · Suggested total ${inr(q.pricing.total)}. Automatic email is on hold.</div>` : ''}${body}${pay}
@@ -106,14 +105,25 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
     return `<section class="card"><h2>Timeline</h2><ol class="tl">${ev.map((e) => `<li><i class="${esc(e.type)}"></i><span>${esc(e.text)}<time datetime="${esc(e.at)}">${esc(fmtDate(e.at))}, ${esc(fmtTime(e.at))}</time></span></li>`).join('')}</ol></section>`;
   }
 
+  function balancePanel() {
+    if (!q.invoiceNumber) return '';
+    const total = q.pricing.total, paid = q.paidAmount || 0, pending = Math.max(0, total - paid);
+    return `<section class="balance-panel card" aria-label="Invoice balances and payment schedule">
+      <div class="balance-head"><div><span class="eyebrow">Payment overview</span><h2>${esc(q.invoiceNumber)}</h2></div>${status(q.status)}</div>
+      <dl class="balance-values"><div><dt>Invoice total</dt><dd>${inr(total)}</dd></div><div><dt>Received</dt><dd class="received">${inr(paid)}</dd></div><div><dt>Pending</dt><dd>${inr(pending)}</dd></div></dl>
+      <ol class="milestones">${(q.schedule || []).map(m => `<li class="milestone-${esc(m.status)}"><div class="milestone-top"><b>${esc(m.label)} · ${esc(m.pct)}%</b><span class="tag">${m.status === 'paid' ? 'Paid' : m.status === 'due' ? 'Due now' : 'Upcoming'}</span></div>
+        <strong>${inr(m.amount)}</strong><small>Paid ${inr(m.paid)} · Pending ${inr(m.due)}</small></li>`).join('')}</ol>
+      ${q.toVerify?.length ? '<p class="claim-note">A client has reported a payment. It is not included in the received total until verified.</p>' : ''}</section>`;
+  }
+
   function render() {
     view.innerHTML = `
       <a class="crumb" href="#quotes">${I.back}Quotes</a>
       <div class="head" style="margin-bottom:20px"><div><h1>${esc(q.client.name)}</h1><p><span class="mono">${esc(q.number)}</span>${q.invoiceNumber ? ` · tax invoice <span class="mono">${esc(q.invoiceNumber)}</span>` : ''} · created ${esc(fmtDate(q.createdAt))}, ${esc(fmtTime(q.createdAt))}</p></div>
         ${canManage ? `<a class="btn" href="#new">${I.plus}New quote</a>` : ''}</div>
-      <div class="grid cols-main">
-        <div data-sheet>${sheet(q, rateCard, { animate: first, readOnly: !canManage })}</div>
-        <div class="aside">${actionCard()}${clientCard()}${docsCard()}${messageCard()}${timelineCard()}</div>
+      <div class="record-workspace">
+        <div class="record-context">${clientCard()}${actionCard()}${docsCard()}</div>
+        <div class="record-document">${balancePanel()}<div data-sheet>${sheet(q, rateCard, { animate: first, readOnly: !canManage })}</div>${messageCard()}${timelineCard()}</div>
       </div>`;
     first = false;
     if (canManage) bind();

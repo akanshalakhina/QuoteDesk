@@ -13,16 +13,18 @@
   <aside class="side" id="side">
     <div class="brand">
       <svg class="mark" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 10V4.5A5.5 5.5 0 0 1 15.5 10Z" fill="currentColor"/></svg>
-      <span>Quote Desk</span>
+      <span>Quote<span class="brand-accent">Desk</span></span>
       <button class="iconbtn only-mobile" id="closeNav" aria-label="Close menu"></button>
     </div>
     <a class="primary newbtn" href="#new" data-nav="new"></a>
     <nav class="nav" aria-label="Main">
+      <span class="nav-label">Workspace</span>
       <a href="#overview" data-nav="overview"></a>
       <a href="#review" data-nav="review"></a>
       <a href="#archive" data-nav="archive"></a>
       <a href="#quotes" data-nav="quotes"></a>
       <a href="#history" data-nav="history"></a>
+      <span class="nav-label nav-group">Management</span>
       <a href="#settings" data-nav="settings"></a>
       <a href="#admin" data-nav="admin"></a>
     </nav>
@@ -32,6 +34,7 @@
   <div class="scrim" id="scrim" hidden></div>
 
   <div class="main">
+    <div class="deskbar"><span>Workspace <span aria-hidden="true">/</span> <strong data-page-name>Overview</strong></span><span class="workspace-badge" data-role-label>QuoteDesk</span></div>
     <header class="mobilebar only-mobile">
       <button class="iconbtn" id="openNav" aria-label="Open menu"></button>
       <span class="brand-sm">Quote Desk</span>

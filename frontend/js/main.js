@@ -94,6 +94,8 @@ async function route(soft = false) {
   const sub = rest.join('-');
   const key = name === 'quote' ? 'quotes' : name === 'new' ? 'new' : name;
   $$('.nav a, .newbtn').forEach((a) => a.classList.toggle('on', a.dataset.nav === key));
+  const label = NAV[key]?.[1] || (name === 'new' ? 'New quote' : 'Overview');
+  $('[data-page-name]').textContent = name === 'quote' ? 'Quote detail' : label;
   setNav(false);
   current = null;
   const y = window.scrollY;
@@ -181,6 +183,7 @@ function locked() {
 function syncRole() {
   $('.newbtn').hidden = !team?.admin;
   $('#mNew').hidden = !team?.admin;
+  $('[data-role-label]').textContent = team.admin ? 'Administrator' : team.workspace === 'team' ? 'Team workspace' : team.workspace === 'personal' ? 'Client account' : 'Guest workspace';
   const guest = team.workspace === 'guest';
   $('[data-who]').textContent = guest ? 'Guest workspace' : `${team.email} · ${team.admin ? 'Admin' : team.workspace === 'team' ? 'Team' : 'My account'}`;
   $('[data-signout]').innerHTML = `${I.logout}${guest ? 'Exit' : 'Sign out'}`;
