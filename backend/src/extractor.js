@@ -101,7 +101,7 @@ async function openRouterExtract(text, rc) {
   try {
     const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
-      signal: AbortSignal.timeout(25000),
+      signal: AbortSignal.timeout(12000), // the request holds the write lock: fall back to rules instead of waiting
       headers: { Authorization: `Bearer ${OR_KEY}`, 'Content-Type': 'application/json', 'X-Title': 'Quote Desk' },
       body: JSON.stringify({
         models: OR_MODELS,

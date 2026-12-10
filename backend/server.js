@@ -20,12 +20,13 @@ const SLA_MIN = 60;
 const ALERT_MIN = 40;    // ping the owner
 const ESCALATE_MIN = 55; // escalate to team lead
 
-// Every response first writes pending changes to storage (Redis on Vercel)
+// Every response first saves pending changes and frees the write lock (db.settle): a serverless
+// host may pause the process once the response is sent, so nothing is left for afterwards.
 const SECURE = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()' };
-const json = async (res, code, body) => { await db.flush(); res.writeHead(code, { ...SECURE, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); };
+const json = async (res, code, body) => { await db.settle(); res.writeHead(code, { ...SECURE, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); };
 // Server-made pages: only our own inline scripts run (each gets this response's nonce); all client data is escaped
 const html = async (res, code, body) => {
-  await db.flush();
+  await db.settle();
   const nonce = crypto.randomBytes(12).toString('base64');
   res.writeHead(code, { ...SECURE, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
     'Content-Security-Policy': `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` });
@@ -355,7 +356,7 @@ async function intakeRoute(req, res, p, url, base) {
     const b = await readBody(req);
     if (b.website) { await json(res, 200, { ok: true }); return true; } // honeypot field, filled only by bots
     if (!String(b.email || '').trim()) throw bad('Please add your email so we can send the quotation');
-    rateLimit(req);
+    await rateLimit(req);
     const q = await createQuote({ name: b.name, email: b.email, company: b.company, source: 'form', text: b.text, strictEmail: true }, base);
     await json(res, 201, { ok: true, number: q.number, status: q.status === 'sent' ? 'sent' : 'review', email: q.client.email });
     return true;
@@ -535,20 +536,21 @@ function historyCsv() {
   return [head, ...lines].map((l) => l.map(sec.csvCell).join(',')).join('\r\n');
 }
 
-// Public enquiry form: a few per visitor per hour, so bots cannot burn the AI quota
-const hits = new Map();
-let lastSweep = 0;
-function rateLimit(req, max = 5) {
-  const ip = sec.clientIp(req), t = Date.now();
-  if (t - lastSweep >= 60000) {
-    for (const [key, times] of hits) if (t - times[times.length - 1] >= 3600000) hits.delete(key);
-    lastSweep = t;
+// Public enquiries: 5 per visitor and 200 overall per hour, counted across every server
+// instance, so bots cannot burn the AI quota or flood clients with email.
+async function rateLimit(req) {
+  const visitor = crypto.createHash('sha256').update(sec.clientIp(req)).digest('hex');
+  if (!await db.allow('enquiry', visitor, 5, 200, 3600)) {
+    throw Object.assign(new Error('Too many enquiries from this connection. Please try again in an hour or email us.'), { code: 429 });
   }
-  if (!hits.has(ip) && hits.size >= 10000) throw Object.assign(new Error('Enquiries are temporarily busy'), { code: 429 });
-  const list = (hits.get(ip) || []).filter((x) => t - x < 3600000);
-  if (list.length >= max) throw Object.assign(new Error('Too many enquiries from this connection. Please try again in an hour or email us.'), { code: 429 });
-  list.push(t); hits.set(ip, list);
 }
+
+// Requests that can change saved data take the workspace write lock, so two saves never
+// overwrite each other. These two POSTs only read.
+const READ_ONLY_POSTS = new Set(['/api/price', '/api/team/google/start']);
+const changesData = (req, p) => !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !READ_ONLY_POSTS.has(p);
+// Pages a client opens from an email (quotation, Accept, Pay). Their errors are shown as a page too.
+const CLIENT_PAGE = /^\/api\/public\/(?:accept|doc|pay)\/\w+$/;
 
 async function handler(req, res) {
   try {
@@ -573,7 +575,7 @@ async function handler(req, res) {
           basePrice: Math.round((c.hours.dev || 0) * rc.rates.dev + (c.hours.design || 0) * rc.rates.design) })),
       });
     }
-    if (p.startsWith('/api/')) { await db.init(); invoice.applySettings(db.load().settings.company); }
+    if (p.startsWith('/api/')) { await db.init({ lock: changesData(req, p) }); invoice.applySettings(db.load().settings.company); }
     if (await publicRoute(req, res, p, url, base)) return;
     if (await intakeRoute(req, res, p, url, base)) return;
     // Normal accounts and elevated administration are independent trust boundaries.
@@ -611,7 +613,7 @@ async function handler(req, res) {
       }
       if (!sec.fromApp(req)) return await json(res, 403, { error: 'Request blocked' });
       const b = await readBody(req);
-      rateLimit(req);
+      await rateLimit(req);
       const q = await createQuote({ name: b.name, company: b.company, text: b.text, email: req.account.email,
         source: 'form', strictEmail: true }, base, key);
       return await json(res, 201, { number: q.number });
@@ -670,7 +672,7 @@ async function handler(req, res) {
     if (await adminRoute(req, res, p)) return;
     if (p === '/api/history' && req.method === 'GET') return await json(res, 200, history());
     if (p === '/api/history.csv' && req.method === 'GET') {
-      await db.flush();
+      await db.settle();
       res.writeHead(200, { ...SECURE, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="sales-history-${new Date().toISOString().slice(0, 10)}.csv"`, 'Cache-Control': 'no-store' });
       return res.end('\uFEFF' + historyCsv());
     }
@@ -736,12 +738,18 @@ async function handler(req, res) {
     res.writeHead(200, { ...SECURE, 'Content-Type': (MIME[path.extname(file)] || 'text/plain') + '; charset=utf-8', 'Cache-Control': 'no-cache' });
     fs.createReadStream(file).pipe(res);
   } catch (e) {
-    const known = [400, 401, 403, 413, 429, 502].includes(e.code);
+    const known = [400, 401, 403, 413, 429, 502, 503].includes(e.code);
     if (!known) console.error('Request failed:', e.name || 'Error');
     if (!res.destroyed && !res.headersSent) {
+      const code = known ? e.code : 500;
+      const message = known ? e.message : 'Something went wrong on the server';
       // Error handling must finish even if storage cannot flush.
       try {
-        await json(res, known ? e.code : 500, { error: known ? e.message : 'Something went wrong on the server' });
+        if (CLIENT_PAGE.test(String(req.url).split('?')[0])) {
+          await html(res, code, invoice.clientPage('Please try again', `<div class=card><h1>Please try again</h1><p class=muted>${invoice.esc(message)}</p><p class=muted>Go back and try once more. If this keeps happening, reply to our email and we will help.</p></div>`));
+        } else {
+          await json(res, code, { error: message });
+        }
       } catch {
         res.writeHead(503, { ...SECURE, 'Cache-Control': 'no-store', 'Content-Type': 'application/json' });
         res.end('{"error":"Storage unavailable"}');
@@ -750,7 +758,9 @@ async function handler(req, res) {
   }
 }
 
-const scopedHandler = (req, res) => db.requestScope(() => handler(req, res));
+const scopedHandler = (req, res) => db.requestScope(async () => {
+  try { await handler(req, res); } finally { await db.release(); }
+});
 module.exports = scopedHandler; // used by api/index.js on Vercel
 
 if (require.main === module) {

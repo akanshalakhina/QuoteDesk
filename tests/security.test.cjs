@@ -328,33 +328,225 @@ test('corrupt local database fails closed and remains unchanged', () => {
   assert.equal(child.status, 0);
   assert.equal(fs.readFileSync(file, 'utf8'), 'incomplete');
 });
-test('overlapping Redis request contexts use independent memory and dirty flags (mock REST)', () => {
-  const code = `
-    const assert = require('node:assert/strict');
-    const db = require('./backend/src/db');
-    const writes = [];
-    global.fetch = async (url, opts) => {
-      const cmd = JSON.parse(opts.body);
-      if (cmd[0] === 'SET') writes.push(JSON.parse(cmd[2]).label);
-      return Response.json({ result: null });
-    };
-    async function task(label, delay) {
-      return db.requestScope(async () => {
-        await db.init();
-        db.load().label = label;
-        db.save();
-        await new Promise(r => setTimeout(r, delay));
-        assert.equal(db.load().label, label);
-        await db.flush();
-      });
-    }
-    Promise.all([task('first', 25), task('second', 5)]).then(() => assert.deepEqual(writes, ['second', 'first']));`;
-  const child = spawnSync(process.execPath, ['-e', code], {
-    cwd: root, env: { ...process.env, UPSTASH_REDIS_REST_URL: 'https://redis.invalid', UPSTASH_REDIS_REST_TOKEN: random() },
-  });
-  assert.equal(child.status, 0);
+// A small in-memory stand-in for the Upstash REST API, used inside child processes below.
+// The Lua scripts themselves are checked separately against a real Lua interpreter.
+const REDIS_MOCK = `
+  const assert = require('node:assert/strict');
+  const store = new Map();
+  const calls = [];
+  const bump = key => { const n = Number(store.get(key) ?? 0) + 1; store.set(key, String(n)); return n; };
+  const mockRedis = async opts => {
+    const [name, ...a] = JSON.parse(opts.body);
+    calls.push({ name, sync: opts.headers['upstash-sync-token'] || null });
+    let result = null;
+    if (name === 'GET') result = store.has(a[0]) ? store.get(a[0]) : null;
+    else if (name === 'SET') { if (a.includes('NX') && store.has(a[0])) result = null; else { store.set(a[0], a[1]); result = 'OK'; } }
+    else if (name === 'EVAL') {
+      const [script, count, ...rest] = a;
+      const keys = rest.slice(0, count), argv = rest.slice(count).map(String);
+      if (script.includes('qd:release')) result = store.get(keys[0]) === argv[0] ? (store.delete(keys[0]), 1) : 0;
+      else if (script.includes('qd:lock-read')) {
+        if (store.has(keys[0])) result = 0;
+        else { store.set(keys[0], argv[0]); result = [store.get(keys[1]) ?? '', store.get(keys[2]) ?? '', store.get(keys[3]) ?? '0']; }
+      }
+      else if (script.includes('qd:write')) {
+        const allowed = script.includes('qd:write-locked') ? store.get(keys[0]) === argv[0] && String(store.get(keys[3]) ?? '0') === argv[3]
+          : !store.has(keys[0]) && String(store.get(keys[3]) ?? '0') === argv[0];
+        if (!allowed) result = 0;
+        else {
+          if (argv[1]) store.set(keys[1], argv[1]);
+          if (argv[2]) store.set(keys[2], argv[2]);
+          if (script.includes('qd:write-locked') && argv[4] === '1') store.delete(keys[0]);
+          result = bump(keys[3]);
+        }
+      } else if (script.includes("redis.call('INCR',KEYS[1])")) result = bump(keys[0]) > Number(argv[1]) ? 0 : bump(keys[1]) > Number(argv[2]) ? 0 : 1;
+      else throw new Error('Unexpected script');
+    } else throw new Error('Unexpected command ' + name);
+    return Response.json({ result }, { headers: { 'upstash-sync-token': 'sync-' + calls.length } });
+  };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+`;
+const redisChild = (code, extra = {}) => spawnSync(process.execPath, ['-e', REDIS_MOCK + code], {
+  cwd: root, encoding: 'utf8', timeout: 30000,
+  env: { ...process.env, UPSTASH_REDIS_REST_URL: 'https://redis.invalid', UPSTASH_REDIS_REST_TOKEN: random(), QD_LOCK_WAIT_MS: '300', ...extra },
 });
 
+test('Redis write lock: overlapping saves both survive, stale or unlocked writers cannot overwrite newer data', () => {
+  const child = redisChild(`
+    global.fetch = (url, opts) => mockRedis(opts);
+    const db = require('./backend/src/db');
+    const saved = () => JSON.parse(store.get('quotedesk:db')).quotes.map(q => q.id).sort();
+    async function writer(id, hold) {
+      return db.requestScope(async () => {
+        try {
+          await db.init({ lock: true });
+          db.load().quotes.push({ id, status: 'sent' });
+          db.save();
+          await sleep(hold);
+          await db.flush();
+        } finally { await db.release(); }
+      });
+    }
+    (async () => {
+      await Promise.all([writer('first', 60), writer('second', 5)]);
+      assert.deepEqual(saved(), ['first', 'second']);
+      assert.equal(store.has('quotedesk:lock'), false);
+
+      await db.requestScope(async () => {          // a reader holding old data
+        await db.init();
+        db.load().quotes.length = 0;
+        db.save();
+        await writer('third', 0);                   // someone else saves meanwhile
+        await db.flush();                           // must be skipped, not overwrite
+      });
+      assert.deepEqual(saved(), ['first', 'second', 'third']);
+
+      await db.requestScope(async () => {          // a reader with fresh data may save derived state
+        await db.init();
+        db.load().quotes[0].note = 'seen';
+        db.save();
+        await db.flush();
+      });
+      assert.equal(JSON.parse(store.get('quotedesk:db')).quotes[0].note, 'seen');
+
+      await db.requestScope(async () => {          // a writer that lost its lock cannot save
+        await db.init({ lock: true });
+        store.set('quotedesk:lock', 'someone-else');
+        db.load().quotes.length = 0;
+        db.save();
+        await assert.rejects(db.flush(), e => e.code === 503);
+        store.delete('quotedesk:lock');
+      });
+      assert.equal(saved().length, 3);
+
+      await db.requestScope(async () => {          // a lock holder that was handed an older copy cannot save either
+        await db.init({ lock: true });
+        bump('quotedesk:rev');                      // as if a replica answered the read late
+        db.load().quotes.length = 0;
+        db.save();
+        await assert.rejects(db.flush(), e => e.code === 503);
+        await db.release();
+      });
+      assert.equal(saved().length, 3);
+      assert.equal(store.has('quotedesk:lock'), false);
+
+      calls.length = 0;                             // a change costs two round trips: lock + read, then save + unlock
+      await db.requestScope(async () => {
+        await db.init({ lock: true });
+        db.load().quotes.push({ id: 'fourth', status: 'sent' });
+        db.save();
+        await db.settle();
+        assert.equal(store.has('quotedesk:lock'), false);   // already free before the response would be sent
+        await db.release();                                  // nothing left to do
+      });
+      assert.deepEqual(calls.map(c => [c.name, c.sync]), [['EVAL', null], ['EVAL', 'sync-1']]);
+      assert.deepEqual(saved(), ['first', 'fourth', 'second', 'third']);
+
+      calls.length = 0;                             // a locked request that changes nothing still frees the lock before answering
+      await db.requestScope(async () => { await db.init({ lock: true }); await db.settle(); });
+      assert.equal(calls.length, 2);
+      assert.equal(store.has('quotedesk:lock'), false);
+
+      calls.length = 0;                             // a refused save frees the lock as well
+      await db.requestScope(async () => {
+        await db.init({ lock: true });
+        bump('quotedesk:rev');
+        db.load().quotes.length = 0;
+        db.save();
+        await assert.rejects(db.settle(), e => e.code === 503);
+      });
+      assert.equal(store.has('quotedesk:lock'), false);
+      assert.equal(saved().length, 4);
+
+      calls.length = 0;                             // a new request starts without another request's token
+      await db.requestScope(() => db.init());
+      assert.deepEqual(calls.map(c => [c.name, c.sync]), [['GET', null], ['GET', null], ['GET', null]]);
+
+      store.set('quotedesk:lock', 'held');         // waiting for a held lock gives a retryable error
+      await assert.rejects(db.requestScope(() => db.init({ lock: true })), e => e.code === 503);
+      assert.equal(store.get('quotedesk:lock'), 'held');
+      process.exit(0);
+    })().catch(e => { console.error(e); process.exit(1); });`);
+  assert.equal(child.status, 0, child.stderr);
+});
+test('three simultaneous public enquiries on Redis all persist with distinct quote numbers', () => {
+  const child = redisChild(`
+    const http = require('node:http');
+    require('node:dns').promises.resolveMx = async () => [{ exchange: 'mx.desk.invalid', priority: 1 }];
+    const realFetch = global.fetch;
+    global.fetch = (url, opts) => String(url).startsWith('https://redis.invalid') ? mockRedis(opts) : realFetch(url, opts);
+    const server = http.createServer(require('./backend/server'));
+    server.listen(0, '127.0.0.1', async () => {
+      try {
+        const origin = 'http://127.0.0.1:' + server.address().port;
+        const send = n => realFetch(origin + '/api/public/enquiry', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Client ' + n, email: 'client' + n + '@desk.invalid', text: 'Need a simple 5 page company website with login' }) })
+          .then(async r => ({ status: r.status, body: await r.json() }));
+        const results = await Promise.all([send(1), send(2), send(3)]);
+        assert.deepEqual(results.map(r => r.status), [201, 201, 201]);
+        const saved = JSON.parse(store.get('quotedesk:db'));
+        assert.equal(saved.quotes.length, 3);
+        assert.equal(saved.counters.quote, 3);
+        assert.equal(new Set(saved.quotes.map(q => q.number)).size, 3);
+        assert.equal(new Set(results.map(r => r.body.number)).size, 3);
+        assert.equal(store.has('quotedesk:lock'), false);
+        const read = await realFetch(origin + '/api/team/me');
+        assert.equal(read.status, 200);
+        process.exit(0);
+      } catch (e) { console.error(e); process.exit(1); }
+    });`, { DATA_DIR: path.join(scratch, 'redis-child') });
+  assert.equal(child.status, 0, child.stderr);
+});
+test('a client Accept click during a busy save gets a readable retry page, then succeeds on the next try', () => {
+  const child = redisChild(`
+    const http = require('node:http');
+    require('node:dns').promises.resolveMx = async () => [{ exchange: 'mx.desk.invalid', priority: 1 }];
+    const realFetch = global.fetch;
+    global.fetch = (url, opts) => String(url).startsWith('https://redis.invalid') ? mockRedis(opts) : realFetch(url, opts);
+    const server = http.createServer(require('./backend/server'));
+    server.listen(0, '127.0.0.1', async () => {
+      try {
+        const origin = 'http://127.0.0.1:' + server.address().port;
+        const made = await realFetch(origin + '/api/public/enquiry', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Accept client', email: 'accept@desk.invalid', text: 'Need a simple 5 page company website with login' }) });
+        assert.equal(made.status, 201);
+        const first = () => JSON.parse(store.get('quotedesk:db')).quotes[0];
+        const token = 'a'.repeat(32);
+        const data = JSON.parse(store.get('quotedesk:db'));
+        Object.assign(data.quotes[0], { status: 'sent', token });          // a quotation the client has received
+        store.set('quotedesk:db', JSON.stringify(data));
+        const link = origin + '/api/public/accept/' + first().id + '?t=' + token;
+
+        store.set('quotedesk:lock', 'another-request');                     // someone else is saving right now
+        const busy = await realFetch(link, { method: 'POST' });
+        assert.equal(busy.status, 503);
+        assert.ok(busy.headers.get('content-type').includes('text/html'));
+        assert.ok((await busy.text()).includes('Please try again'));
+        assert.equal(first().status, 'sent');
+        assert.equal(first().invoiceNumber, undefined);
+        const api = await realFetch(origin + '/api/team/logout', { method: 'POST', headers: { 'X-Requested-With': 'quotedesk' } });
+        assert.equal(api.status, 503);                                       // app requests keep getting JSON
+        assert.ok(api.headers.get('content-type').includes('application/json'));
+        assert.ok((await api.json()).error.includes('busy'));
+
+        store.delete('quotedesk:lock');
+        const done = await realFetch(link, { method: 'POST' });
+        assert.equal(done.status, 200);
+        assert.equal(first().status, 'accepted');
+        assert.ok(first().invoiceNumber);
+        assert.equal(store.has('quotedesk:lock'), false);
+        process.exit(0);
+      } catch (e) { console.error(e); process.exit(1); }
+    });`, { DATA_DIR: path.join(scratch, 'redis-accept') });
+  assert.equal(child.status, 0, child.stderr);
+});
+test('a serverless deployment without Redis refuses to serve data instead of losing it', () => {
+  const env = { ...process.env, VERCEL: '1' };
+  const child = spawnSync(process.execPath, ['-e', `
+    const db = require('./backend/src/db');
+    db.init().then(() => process.exit(1), e => process.exit(e.code === 503 ? 0 : 1));`], { cwd: root, env, timeout: 20000 });
+  assert.equal(child.status, 0);
+});
 test('trusted deployment origin works without PUBLIC_URL and never uses request host headers', async () => {
   const saved = process.env.PUBLIC_URL;
   delete process.env.PUBLIC_URL;
@@ -624,6 +816,12 @@ test('workspace cannot be opened if Google client ID is missing, without fallbac
     assert.equal(start.value.configured, false);
     assert.equal(start.headers.get('set-cookie'), null);
     assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 401);
+    process.env.GOOGLE_CLIENT_ID = ` "${original}" `;                       // pasted with quotes and spaces
+    const pasted = await httpCall('/api/team/google/start', 'POST', {}, appHeaders);
+    assert.equal(pasted.value.configured, true);
+    assert.equal(pasted.value.clientId, original);
+    process.env.GOOGLE_CLIENT_ID = 'not-a-client-id';
+    assert.equal((await httpCall('/api/team/google/start', 'POST', {}, appHeaders)).value.configured, false);
   } finally { process.env.GOOGLE_CLIENT_ID = original; }
 });
 test('the welcome screen uses the Google button, does not unlock on click alone, and Admin uses one email/password submission', async () => {
@@ -654,6 +852,7 @@ test('the welcome screen uses the Google button, does not unlock on click alone,
   try {
     await login(host, () => assert.fail('No session before provider verification'));
     assert.ok(googleRendered);
+    assert.equal(controls.get('[data-google-area]').hidden, false);
     assert.equal(googleOptions.nonce, 'fixture-nonce');
     assert.equal(navigated, false);
     await googleOptions.callback({ credential: 'fixture' });
@@ -730,7 +929,7 @@ test('personal Google session renders the customer portal rather than the intern
   } finally { global.fetch = original; }
 });
 
-test('welcome screen separates verified Google sign-in from guest entry without granting a private session', async () => {
+test('welcome screen offers admin email sign-in and client links, hides Google until it is configured, and grants no session', async () => {
   const { login } = await import('../frontend/js/views/login.js');
   const priorFetch = global.fetch;
   const root = { innerHTML: '' };
@@ -740,16 +939,31 @@ test('welcome screen separates verified Google sign-in from guest entry without 
       calls.push(url);
       return Response.json({ email: null, workspace: null, admin: false });
     };
-    await login(root, () => assert.fail('Guest cannot unlock private workspace'));
-    assert.match(root.innerHTML, /href="\/\?view=dashboard#overview">Open guest workspace<\/a>/);
-    assert.match(root.innerHTML, /href="\/\?access=account">Sign in with Google<\/a>/);
-    assert.equal((root.innerHTML.match(/<(?:button|a)\b/g) || []).length, 2);
-    assert.doesNotMatch(root.innerHTML, /Google sign-in is not configured|data-google/);
-    assert.deepEqual(calls, ['/api/team/me']);
+    await login(root, () => assert.fail('The welcome screen cannot unlock a workspace'));
+    assert.match(root.innerHTML, /href="\/\?view=dashboard#admin">Sign in with admin email<\/a>/);
+    assert.match(root.innerHTML, /href="\/enquiry.html">Request a quotation<\/a>/);
+    assert.match(root.innerHTML, /data-google-area hidden/);
+    assert.doesNotMatch(root.innerHTML, /not configured|guest workspace/i);
+    assert.deepEqual(calls, ['/api/team/me', '/api/team/google/start']);
     const landing = await httpCall('/enquiry.html');
     assert.equal(landing.status, 200);
     assert.equal(landing.headers.get('set-cookie'), null);
     assert.equal((await httpCall('/api/admin/settings')).status, 401);
+  } finally { global.fetch = priorFetch; }
+});
+test('welcome screen stays usable when Google cannot be reached', async () => {
+  const { login } = await import('../frontend/js/views/login.js');
+  const priorFetch = global.fetch;
+  const area = { hidden: false };
+  const root = { innerHTML: '', querySelector: selector => selector === '[data-google-area]' ? area : {} };
+  try {
+    global.fetch = async url => {
+      if (url === '/api/team/me') return Response.json({ email: null, workspace: null, admin: false });
+      throw new Error('network down');
+    };
+    await login(root, () => assert.fail('No session without verification'));
+    assert.match(root.innerHTML, /Sign in with admin email/);
+    assert.equal(area.hidden, true);
   } finally { global.fetch = priorFetch; }
 });
 

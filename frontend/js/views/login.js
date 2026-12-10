@@ -70,38 +70,35 @@ export async function personalPortal(root, account, page = 'quotes') {
     };
   }
 
-function guestEntry(root, note = 'Sign in to view your records, or explore published pricing as a guest.', unavailable = false) {
-  renderForm(root, `<h1>Welcome to QuoteDesk</h1><p class="muted">${esc(note)}</p>
-    ${unavailable ? '' : '<a class="primary block lg" href="/?access=account">Sign in with Google</a>'}
-    <a class="${unavailable ? 'primary' : 'btn'} block lg guest-link" href="/?view=dashboard#overview">Open guest workspace</a>`);
+// Welcome: Google sign-in (shown once the deployment has a Google client ID), administrator
+// email sign-in, and the public client links. Nothing here grants access by itself: the
+// server issues every session after verifying the credential.
+function welcome(root) {
+  renderForm(root, `<h1>Sign in to QuoteDesk</h1><p class="muted">Open your quotations, invoices and payments.</p>
+    <div class="google-slot" data-google-area hidden><div data-google aria-label="Sign in with Google"></div>
+      <div class="or" aria-hidden="true"><span>or</span></div></div>
+    <a class="btn block lg" href="/?view=dashboard#admin">Sign in with admin email</a>
+    <p class="entry-foot">New client? <a href="/enquiry.html">Request a quotation</a><span aria-hidden="true"> · </span><a href="/?view=dashboard#settings">View pricing</a></p>`);
 }
 
 export async function login(root, onDone) {
-  // Public entry is a link, not a credential. Only a server-verified session opens private views.
   const params = new URLSearchParams(globalThis.location?.search || '');
-  const privateEntry = params.get('access') === 'account';
-  const guestDashboard = !privateEntry && params.get('view') === 'dashboard';
-  if (privateEntry) {
-    renderForm(root, `<h1>Account sign in</h1><p class="muted">Verify your Google account to open your workspace.</p>
-      <div data-google aria-label="Google sign-in"></div>`);
-  } else {
-    guestEntry(root);
-  }
-  try {
-    const me = await api('/api/team/me', { keepSession: true });
-    if (me.email && ['team', 'personal'].includes(me.workspace)) { root.replaceChildren(); onDone(me); return; }
-    if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); return; }
-    if (!privateEntry) return;
-    const configured = await showGoogleButton(root, '/');
-    if (!configured) guestEntry(root, 'Google sign-in is not configured on this deployment. Guest access is still available.', true);
-  } catch (ex) {
-    if (privateEntry) error(root, ex.message);
-    else if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); }
+  const guestDashboard = params.get('access') !== 'account' && params.get('view') === 'dashboard';
+  if (!guestDashboard) welcome(root);
+  let me = null;
+  try { me = await api('/api/team/me', { keepSession: true }); } catch { /* the welcome screen stays usable */ }
+  if (me?.email && ['team', 'personal'].includes(me.workspace)) { root.replaceChildren(); onDone(me); return; }
+  if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); return; }
+  try { await showGoogleButton(root, '/'); }
+  catch (ex) {
+    // Google could not load (blocked network, for example): admin email sign-in still works.
+    const area = $('[data-google-area]', root);
+    if (area) area.hidden = true;
   }
 }
 
-// The same verified Google flow can return to a specific application tab. The
-// destinations are fixed by the app, never taken from a URL parameter.
+// Renders the official Google button when this deployment has Google sign-in configured.
+// The destination is fixed by the app, never taken from a URL parameter.
 async function showGoogleButton(root, destination) {
   const config = await api('/api/team/google/start', { method: 'POST', keepSession: true });
   if (!config.configured) return false;
@@ -116,8 +113,13 @@ async function showGoogleButton(root, destination) {
       } catch (ex) { error(root, ex.message); }
     },
   });
+  const area = $('[data-google-area]', root);
+  if (area) area.hidden = false; // visible before rendering, so Google can size the button
   const target = $('[data-google]', root);
-  if (target) sdk.renderButton(target, { type: 'standard', theme: 'outline', size: 'large', text: 'continue_with' });
+  if (target) {
+    const width = Math.min(400, Math.max(240, Math.floor(target.clientWidth || 320)));
+    sdk.renderButton(target, { type: 'standard', theme: 'outline', size: 'large', text: 'continue_with', shape: 'rectangular', logo_alignment: 'center', width });
+  }
   return true;
 }
 

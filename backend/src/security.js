@@ -98,7 +98,8 @@ function fail(s, req, why) {
 // Google authenticates an identity; only the owner or explicitly approved staff
 // can open the shared workspace. The token audience is the operator's web client ID.
 function googleClientId() {
-  const id = (process.env.GOOGLE_CLIENT_ID || '').trim();
+  // A value pasted with quotes or spaces still works; anything that is not a client ID is ignored.
+  const id = (process.env.GOOGLE_CLIENT_ID || '').trim().replace(/^['"]|['"]$/g, '').trim();
   return /^[a-zA-Z0-9-]+\.apps\.googleusercontent\.com$/.test(id) ? id : null;
 }
 const ownerMail = () => String(process.env.GOOGLE_OWNER_EMAIL || process.env.ADMIN_EMAIL || '').trim().toLowerCase();

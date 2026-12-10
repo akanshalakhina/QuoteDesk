@@ -460,3 +460,10 @@ dialog[open]{animation:dlg .2s var(--ease)}
 @media(min-width:861px) and (max-width:1180px){.record-workspace{grid-template-columns:245px minmax(0,1fr)}.milestones{grid-template-columns:1fr}.milestones li{display:grid;grid-template-columns:1fr auto;gap:4px}.milestones small{grid-column:1/-1}.milestones strong{margin:0}.work-queues{grid-template-columns:1fr}}
 @media(max-width:860px){.side .only-mobile{display:inline-grid}.deskbar{display:none}.record-workspace{display:flex;flex-direction:column}.record-context,.record-document{width:100%}.record-document{order:-1}.work-queues{grid-template-columns:1fr}}
 @media(max-width:640px){.login-layout{grid-template-columns:1fr;max-width:430px}.entry-story{padding:20px 24px;gap:8px}.entry-story>div,.entry-steps{display:none}.login-layout .login-card{padding:26px 24px 30px}.login{padding:16px}.ops-strip{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.ops-strip .stat:nth-child(3){border:0}.milestones{grid-template-columns:1fr}.milestones li{display:grid;grid-template-columns:1fr auto;gap:4px}.milestones small{grid-column:1/-1}.milestones strong{margin:0}.balance-panel{padding:16px}.balance-values{gap:8px}.queue-card{padding:16px}.nav-group{margin-top:8px}}
+
+/* Sign-in card */
+.google-slot [data-google]{display:flex;justify-content:center;min-height:44px}
+.or{display:flex;align-items:center;gap:12px;margin:16px 0;color:var(--mute);font-size:12px}
+.or::before,.or::after{content:'';flex:1;height:1px;background:var(--line2)}
+.entry-foot{margin:20px 0 0!important;padding-top:16px;border-top:1px solid var(--line);font-size:13px;color:var(--ink2)}
+.entry-foot a{color:var(--accent-text)}

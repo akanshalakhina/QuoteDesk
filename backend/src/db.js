@@ -25,10 +25,10 @@ if (!useRedis && !fs.existsSync(RATECARD_FILE)) fs.copyFileSync(path.join(BUNDLE
 const empty = () => ({ quotes: [], cache: [], counters: { quote: 0, invoice: 0 }, aiUsage: { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, usd: 0 } });
 const bundledRateCard = () => JSON.parse(fs.readFileSync(path.join(BUNDLED, 'ratecard.json'), 'utf8'));
 
-// In a warm serverless instance, concurrent handlers must not share dirty flags or snapshots.
-// Cross-instance writes still need a transactional ledger; this isolates memory only.
+// Each request gets its own snapshot and dirty flags. Requests that change data also take
+// one write lock per workspace, so two saves can never overwrite each other (see init/flush).
 const scope = new AsyncLocalStorage();
-const newState = () => ({ db: null, rateCard: null, dirtyDb: false, dirtyRc: false });
+const newState = () => ({ db: null, rateCard: null, dirtyDb: false, dirtyRc: false, lock: null, rev: '0', sync: '' });
 const local = newState();
 const state = () => useRedis ? scope.getStore() : local;
 const requestScope = fn => useRedis ? scope.run(newState(), fn) : fn();
@@ -42,7 +42,14 @@ function atomicJson(file, obj) {
 
 async function redis(cmd) {
   if (new URL(REDIS_URL).protocol !== 'https:') throw new Error('Redis requires HTTPS');
-  const r = await fetch(REDIS_URL, { redirect: 'error', signal: AbortSignal.timeout(10000), method: 'POST', headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) });
+  // Upstash may answer reads from a replica. Passing back the token of this request's last
+  // answer keeps every later read in the request at least as fresh as that point.
+  const st = scope.getStore();
+  const headers = { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' };
+  if (st?.sync) headers['upstash-sync-token'] = st.sync;
+  const r = await fetch(REDIS_URL, { redirect: 'error', signal: AbortSignal.timeout(10000), method: 'POST', headers, body: JSON.stringify(cmd) });
+  const sync = r.headers?.get?.('upstash-sync-token');
+  if (st && sync && /^[\x21-\x7e]{1,512}$/.test(sync)) st.sync = sync;
   const out = await r.json().catch(() => ({}));
   if (!r.ok || out.error || !Object.hasOwn(out, 'result')) throw new Error(`Storage error: ${out.error || r.status}`);
   return out.result;
@@ -61,25 +68,113 @@ function normalize(d) {
   return d;
 }
 
-// Load fresh data for this request. With Redis this always re-reads, since another instance may have written.
-async function init() {
-  state().dirtyDb = false; state().dirtyRc = false;
-  if (useRedis) {
-    const [d, rc] = await Promise.all([redis(['GET', `${PREFIX}:db`]), redis(['GET', `${PREFIX}:ratecard`])]);
-    state().db = normalize(d ? JSON.parse(d) : empty());
-    state().rateCard = rc ? JSON.parse(rc) : bundledRateCard();
-  } else {
-    load();
+// A serverless deployment without Redis would keep every record in a per-instance temp
+// folder and lose it. Refuse to serve private data that way instead of failing silently.
+const MISCONFIGURED = !!process.env.VERCEL && !useRedis;
+const busy = (message) => Object.assign(new Error(message), { code: 503 });
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+const DB_KEY = `${PREFIX}:db`, RC_KEY = `${PREFIX}:ratecard`, LOCK_KEY = `${PREFIX}:lock`, REV_KEY = `${PREFIX}:rev`;
+const LOCK_MS = 40000; // longer than the 30 s the platform gives one request
+const LOCK_WAIT_MS = Number(process.env.QD_LOCK_WAIT_MS) || 10000; // leaves time to finish the work inside those 30 s
+
+// The whole workspace is one saved snapshot, so changes are made one at a time:
+//  1. a request that will change data takes the write lock and reads the snapshot in one step;
+//  2. its save is accepted only from the lock holder and only on top of the revision it read;
+//  3. the lock is freed together with the final save, before the response is sent.
+// Requests that only read take no lock; if they save derived state at all, it is accepted
+// only when nothing else changed in between. KEYS everywhere: lock, db, ratecard, revision.
+// A db or ratecard argument of '' means "unchanged".
+const LOCK_AND_READ = `-- qd:lock-read
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return { redis.call('GET', KEYS[2]) or '', redis.call('GET', KEYS[3]) or '', redis.call('GET', KEYS[4]) or '0' }`;
+// ARGV: lock token, db JSON, ratecard JSON, revision that was read, '1' to free the lock too.
+const WRITE_LOCKED = `-- qd:write-locked
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if (redis.call('GET', KEYS[4]) or '0') ~= ARGV[4] then return 0 end
+if ARGV[2] ~= '' then redis.call('SET', KEYS[2], ARGV[2]) end
+if ARGV[3] ~= '' then redis.call('SET', KEYS[3], ARGV[3]) end
+if ARGV[5] == '1' then redis.call('DEL', KEYS[1]) end
+return redis.call('INCR', KEYS[4])`;
+// ARGV: revision that was read, db JSON, ratecard JSON.
+const WRITE_IF_UNCHANGED = `-- qd:write-if-unchanged
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+if (redis.call('GET', KEYS[4]) or '0') ~= ARGV[1] then return 0 end
+if ARGV[2] ~= '' then redis.call('SET', KEYS[2], ARGV[2]) end
+if ARGV[3] ~= '' then redis.call('SET', KEYS[3], ARGV[3]) end
+return redis.call('INCR', KEYS[4])`;
+const RELEASE = `-- qd:release
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0`;
+const KEYS = [LOCK_KEY, DB_KEY, RC_KEY, REV_KEY];
+
+// Waits for the write lock. Answers with the snapshot as it was the moment the lock was taken.
+async function lockAndRead() {
+  const token = randomUUID();
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    const got = await redis(['EVAL', LOCK_AND_READ, 4, ...KEYS, token, LOCK_MS]);
+    if (Array.isArray(got)) return { token, snapshot: got };
+    if (Date.now() >= deadline) throw busy('The workspace is busy saving another change. Please try again in a moment.');
+    await sleep(100 + Math.random() * 150);
   }
 }
 
-async function flush() {
+// Load fresh data for this request. A request that will change data passes { lock: true }.
+async function init({ lock = false } = {}) {
+  if (MISCONFIGURED) throw busy('Storage is not configured for this deployment. Contact the owner.');
+  const st = state();
+  st.dirtyDb = false; st.dirtyRc = false;
+  if (!useRedis) { load(); return; }
+  let snapshot;
+  if (lock && !st.lock) {
+    const got = await lockAndRead();
+    st.lock = got.token;
+    snapshot = got.snapshot;
+  } else {
+    snapshot = await Promise.all([redis(['GET', DB_KEY]), redis(['GET', RC_KEY]), redis(['GET', REV_KEY])]);
+  }
+  const [d, rc, rev] = snapshot;
+  st.db = normalize(d ? JSON.parse(d) : empty());
+  st.rateCard = rc ? JSON.parse(rc) : bundledRateCard();
+  st.rev = String(rev || '0');
+}
+
+// Save pending changes. { release: true } also frees the write lock, in the same step when there is something to save.
+async function flush({ release: free = false } = {}) {
   if (!useRedis) return;
-  const jobs = [];
-  if (state().dirtyDb) jobs.push(redis(['SET', `${PREFIX}:db`, JSON.stringify(state().db)]));
-  if (state().dirtyRc) jobs.push(redis(['SET', `${PREFIX}:ratecard`, JSON.stringify(state().rateCard)]));
-  state().dirtyDb = false; state().dirtyRc = false;
-  await Promise.all(jobs);
+  const st = state();
+  if (!st.dirtyDb && !st.dirtyRc) { if (free) await release(); return; }
+  const dbJson = st.dirtyDb ? JSON.stringify(st.db) : '';
+  const rcJson = st.dirtyRc ? JSON.stringify(st.rateCard) : '';
+  st.dirtyDb = false; st.dirtyRc = false;
+  if (st.lock) {
+    // A request that lost its lock, or was handed an older copy, must not write stale data.
+    const saved = Number(await redis(['EVAL', WRITE_LOCKED, 4, ...KEYS, st.lock, dbJson, rcJson, st.rev, free ? '1' : '0']));
+    if (!saved) throw busy('The change could not be saved safely. Please try again.');
+    st.rev = String(saved);
+    if (free) st.lock = null;
+    return;
+  }
+  // Read-only requests only refresh derived state (for example an expired payment QR). If anything
+  // else was saved meanwhile, skip this write: the next request recomputes it from fresh data.
+  const saved = Number(await redis(['EVAL', WRITE_IF_UNCHANGED, 4, ...KEYS, st.rev, dbJson, rcJson]));
+  if (saved) st.rev = String(saved);
+}
+
+async function release() {
+  const st = useRedis ? scope.getStore() : null;
+  if (!st?.lock) return;
+  const token = st.lock;
+  st.lock = null;
+  try { await redis(['EVAL', RELEASE, 1, LOCK_KEY, token]); } catch { /* the lock expires on its own */ }
+}
+
+// Called before every response: save, and never keep the lock past the answer. A serverless
+// host may pause the process as soon as the response is sent, so nothing can be left for later.
+async function settle() {
+  try { await flush({ release: true }); } finally { await release(); }
 }
 
 function load() {
@@ -161,27 +256,28 @@ async function dropCustomer(hash) {
   else customerSessions.delete(key);
 }
 
-// Throttle standalone administrator sign-in independently from normal accounts.
-// Increment and apply expiry in one atomic Redis operation (in memory for local dev).
-const localAdminWindows = new Map();
-async function allowDirectAdmin(source) {
-  if (!/^[a-f0-9]{64}$/.test(source)) throw new Error('Invalid rate-limit key');
-  const seconds = 15 * 60;
+// Shared attempt limits: per visitor and overall, counted in Redis so every serverless
+// instance sees the same numbers (in memory for local development).
+const localWindows = new Map();
+async function allow(bucket, source, perSource, overall, seconds) {
+  if (!/^[a-z-]{3,24}$/.test(bucket) || !/^[a-f0-9]{64}$/.test(source)) throw new Error('Invalid rate-limit key');
   if (useRedis) {
-    const script = "local a=redis.call('INCR',KEYS[1]); if a==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; if a>100 then return 0 end; local b=redis.call('INCR',KEYS[2]); if b==1 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; if b>10 then return 0 end; return 1";
-    const prefix = `${PREFIX}:{admin-auth}`;
-    return Number(await redis(['EVAL', script, 2, `${prefix}:all`, `${prefix}:src:${source}`, seconds])) === 1;
+    const script = "local a=redis.call('INCR',KEYS[1]); if a==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; if a>tonumber(ARGV[2]) then return 0 end; local b=redis.call('INCR',KEYS[2]); if b==1 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; if b>tonumber(ARGV[3]) then return 0 end; return 1";
+    const prefix = `${PREFIX}:{${bucket}}`;
+    return Number(await redis(['EVAL', script, 2, `${prefix}:all`, `${prefix}:src:${source}`, seconds, overall, perSource])) === 1;
   }
   const now = Date.now();
-  for (const [key, bucket] of localAdminWindows) if (bucket.until <= now) localAdminWindows.delete(key);
-  const count = key => {
-    const bucket = localAdminWindows.get(key) || { hits: 0, until: now + seconds * 1000 };
-    bucket.hits++;
-    localAdminWindows.set(key, bucket);
-    return bucket.hits;
+  for (const [key, entry] of localWindows) if (entry.until <= now) localWindows.delete(key);
+  const count = (key) => {
+    const entry = localWindows.get(key) || { hits: 0, until: now + seconds * 1000 };
+    entry.hits++;
+    localWindows.set(key, entry);
+    return entry.hits;
   };
-  return count('all') <= 100 && count(source) <= 10;
+  return count(`${bucket}:all`) <= overall && count(`${bucket}:${source}`) <= perSource;
 }
+// Standalone administrator sign-in: 10 tries per visitor and 100 overall in 15 minutes.
+const allowDirectAdmin = (source) => allow('admin-auth', source, 10, 100, 15 * 60);
 
 // One administrator per namespace. Reserve before sending; count guesses and consume
 // a correct challenge atomically, even across different serverless instances.
@@ -225,4 +321,4 @@ async function consumeOtp(id, context, proof) {
   return false;
 }
 
-module.exports = { reserveOtp, cancelOtp, consumeOtp, allowDirectAdmin, putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };
+module.exports = { release, settle, allow, reserveOtp, cancelOtp, consumeOtp, allowDirectAdmin, putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };
