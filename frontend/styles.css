@@ -467,3 +467,74 @@ dialog[open]{animation:dlg .2s var(--ease)}
 .or::before,.or::after{content:'';flex:1;height:1px;background:var(--line2)}
 .entry-foot{margin:20px 0 0!important;padding-top:16px;border-top:1px solid var(--line);font-size:13px;color:var(--ink2)}
 .entry-foot a{color:var(--accent-text)}
+
+/* ---------- Brand refresh: logo, navy sidebar, one number font, status pills ---------- */
+.mark{width:26px;height:26px;flex:none;padding:0}.mark-sm{width:20px;height:20px}.mark-lg{width:30px;height:30px}
+.brand{gap:10px;font-size:17px;letter-spacing:-.01em}
+.brand-sm{display:inline-flex;align-items:center;gap:8px}
+
+.side{background:#12263f;border-right:0;color:#c7d5e6}
+.side .brand{color:#fff}.side .brand-accent{color:#93c5fd}
+.side .nav-label{color:#7f97b3}
+.side .nav a{color:#c7d5e6}.side .nav a svg{color:#8ea3bd}
+.side .nav a:hover{background:rgba(255,255,255,.07);color:#fff}
+.side .nav a.on{background:rgba(96,165,250,.16);color:#fff;box-shadow:inset 3px 0 0 #60a5fa}.side .nav a.on svg{color:#93c5fd}
+.side .nav .count{color:#9fb3cb}.side .nav .count.risk{color:#fca5a5}
+.side .newbtn{background:#2563eb;border-color:#2563eb}.side .newbtn:hover{background:#1d4ed8}
+.side .newbtn.on{box-shadow:0 0 0 2px #12263f,0 0 0 4px #60a5fa}
+.side-link{display:block;margin:4px 12px 0;font-size:13px;color:#93c5fd;text-decoration:none}.side-link:hover{text-decoration:underline}
+.side .side-user{border-top-color:rgba(255,255,255,.1)}.side .side-user .muted{color:#9fb3cb}
+.side .ghostbtn{color:#c7d5e6}.side .ghostbtn:hover{background:rgba(255,255,255,.08);color:#fff}
+.side .iconbtn{color:#fff}
+
+/* Amounts and times share the text font; only reference numbers stay monospace */
+.n,.qrow .qa,.clock,.funnel .s,.total .fig,.feed .e time,.tl time,.nav .count,.stepper input,.legend .r .p,.cost b,.seg .n,.step b,.lanes-ex .l .c{font-family:var(--sans);font-variant-numeric:tabular-nums}
+.total .fig{font-weight:600;letter-spacing:-.03em}.qrow .qa{font-weight:500}
+.num{font-variant-numeric:tabular-nums}
+
+/* Status and payment pills */
+.st{padding:2px 10px 2px 8px;border-radius:999px;font-size:12px;line-height:18px;font-weight:500;background:var(--raised);color:var(--ink2)}
+.st.needs_review{background:var(--warn-soft);color:var(--warn)}
+.st.ready,.st.sent{background:var(--accent-soft);color:var(--accent-text)}
+.st.accepted{background:#efeafe;color:#5b3fc4}.st.accepted::before{background:#7c5ce6}
+.st.paid{background:var(--pos-soft);color:var(--pos)}
+.st.discarded{background:var(--sunk);color:var(--mute)}
+.tag{border-radius:999px;padding:0 8px;font-weight:500}
+.tag.pend{background:var(--warn-soft);color:var(--warn);box-shadow:none}
+.tag.act{background:var(--neg-soft);color:var(--neg);box-shadow:none}
+.tag.warnt,.tag.payment,.tag.invoice{box-shadow:none}
+
+/* Overview: one line of performance facts instead of a second row of boxes */
+.health{list-style:none;display:flex;flex-wrap:wrap;gap:8px;padding:0;margin:-8px 0 24px}
+.health li{display:inline-flex;align-items:baseline;gap:6px;padding:6px 12px;border-radius:999px;background:var(--card);border:1px solid var(--line);font-size:13px;color:var(--ink2)}
+.health b{font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
+.health li.bad{border-color:#f3c7cd;background:var(--neg-soft);color:var(--neg)}.health li.bad b{color:var(--neg)}
+.health li.warn{border-color:#ead8ad;background:var(--warn-soft);color:var(--warn)}.health li.warn b{color:var(--warn)}
+
+/* First-run checklist */
+.setup-card{margin-bottom:20px;border-left:3px solid var(--accent)}
+.setup-card .sec-head{align-items:flex-start}.setup-card .sec-head p{margin:2px 0 0;font-size:13px}
+.setup-bar{width:180px;max-width:40%;height:6px;margin-top:9px;border-radius:3px;background:var(--sunk);overflow:hidden}.setup-bar i{display:block;height:100%;background:var(--accent);border-radius:3px}
+.setup-steps{list-style:none;margin:0;padding:0}
+.setup-steps li{display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line)}
+.setup-steps .dot{width:22px;height:22px;border-radius:11px;border:1.5px solid var(--line2);display:grid;place-items:center}
+.setup-steps .dot svg{width:13px;height:13px}
+.setup-steps li.done .dot{background:var(--pos);border-color:var(--pos);color:#fff}
+.setup-steps b{display:block;font-weight:500}.setup-steps small{display:block;color:var(--mute);font-size:12px;line-height:16px}
+.setup-steps li.done b{color:var(--mute)}
+
+/* Recent activity with an icon per event */
+.feed .e{grid-template-columns:32px minmax(0,1fr) auto;align-items:center}
+.feed .ev{width:30px;height:30px;border-radius:15px;display:grid;place-items:center;background:var(--raised);color:var(--ink2)}
+.feed .ev svg{width:15px;height:15px}
+.feed .ev.sent{background:var(--accent-soft);color:var(--accent)}.feed .ev.ok{background:var(--pos-soft);color:var(--pos)}
+.feed .ev.warn{background:var(--warn-soft);color:var(--warn)}.feed .ev.off{background:var(--sunk);color:var(--mute)}
+.feed .e b{font-weight:600}.feed .e:hover b{text-decoration:underline}
+.feed .e small{display:block;color:var(--mute);font-size:12px;line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Client card: email on one line, full address on hover */
+.kv.client-kv{grid-template-columns:auto minmax(0,1fr)}
+.record-context .kv.client-kv dd{max-width:none}
+.record-context .kv dd.trunc{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;overflow-wrap:normal}
+.actions .ghostbtn.sm{height:32px;justify-content:center;font-size:13px}
+@media(max-width:640px){.health li{font-size:12px;padding:5px 10px}.setup-bar{display:none}.setup-steps li{grid-template-columns:24px minmax(0,1fr)}.setup-steps li>:last-child{grid-column:2;justify-self:start}}

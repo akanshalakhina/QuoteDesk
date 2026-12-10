@@ -82,7 +82,7 @@ function guestView(name) {
   const [title, description] = pages[name] || ['Workspace', 'Choose a section in the sidebar.'];
   view.innerHTML = `<div class="head"><div><h1>${title}</h1><p>Guest workspace</p></div></div>
     <p class="muted">${description}</p>`;
-  document.title = `${title} · Quote Desk`;
+  document.title = `${title} · QuoteDesk`;
 }
 
 // ---------- router ----------
@@ -104,14 +104,14 @@ async function route(soft = false) {
   if (name === 'admin' && !team?.admin) {
     const mount = document.createElement('div');
     view.replaceChildren(mount);
-    document.title = 'Admin sign in · Quote Desk';
+    document.title = 'Admin sign in · QuoteDesk';
     adminLogin(mount, () => location.reload(), { direct: team?.workspace !== 'team' });
     return;
   }
   if (name === 'settings' && sub === 'templates') {
     const mount = document.createElement('div');
     view.replaceChildren(mount);
-    document.title = 'Dynamic templates · Quote Desk';
+    document.title = 'Dynamic templates · QuoteDesk';
     await templateView(mount, { internal: team?.workspace === 'team', canManage: team?.admin === true });
     return;
   }
@@ -119,7 +119,7 @@ async function route(soft = false) {
     // Isolate a slow pricing request from navigation to the next tab.
     const mount = document.createElement('div');
     view.replaceChildren(mount);
-    document.title = `${name === 'overview' ? 'Overview' : 'Rate card'} · Quote Desk`;
+    document.title = `${name === 'overview' ? 'Overview' : 'Rate card'} · QuoteDesk`;
     await publicPricing(mount, { sub, overview: name === 'overview' });
     return;
   }
@@ -135,7 +135,7 @@ async function route(soft = false) {
       const title = NAV[name]?.[1] || 'Workspace';
       view.innerHTML = `<div class="head"><div><h1>${esc(title)}</h1></div></div><section class="card"><p>This section is restricted to the internal team.</p><a class="btn" href="#overview">Back to my overview</a></section>`;
     }
-    document.title = `${NAV[name]?.[1] || 'Quotes'} · Quote Desk`;
+    document.title = `${NAV[name]?.[1] || 'Quotes'} · QuoteDesk`;
     if (!soft) view.focus({ preventScroll: true });
     return;
   }
@@ -146,7 +146,7 @@ async function route(soft = false) {
     if (locked.on) return;
     if (name === 'new' && !ctx.canManage) {
       view.innerHTML = '<div class="head"><div><h1>New quote</h1><p>Creating a team quote requires admin access.</p></div></div>';
-      document.title = 'New quote · Quote Desk';
+      document.title = 'New quote · QuoteDesk';
       return;
     }
     if (name === 'new') newQuote(view, ctx);
@@ -157,7 +157,7 @@ async function route(soft = false) {
     else if (name === 'history') await history(view, ctx);
     else if (name === 'admin') await admin(view, ctx);
     else await overview(view, ctx);
-    document.title = `${{ new: 'New quote', review: 'Review desk', archive: 'Archive', quotes: 'Quotes', quote: 'Quote', history: 'History', settings: 'Rate card', admin: 'Admin' }[name] || 'Overview'} · Quote Desk`;
+    document.title = `${{ new: 'New quote', review: 'Review desk', archive: 'Archive', quotes: 'Quotes', quote: 'Quote', history: 'History', settings: 'Rate card', admin: 'Admin' }[name] || 'Overview'} · QuoteDesk`;
   } catch (e) {
     view.innerHTML = `<div class="card"><div class="empty"><b>Could not load this page</b><span>${esc(e.message)}</span><button class="btn" data-retry style="margin-top:8px">Try again</button></div></div>`;
     $('[data-retry]', view)?.addEventListener('click', route);

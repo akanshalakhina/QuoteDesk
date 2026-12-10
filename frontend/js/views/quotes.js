@@ -15,7 +15,7 @@ export async function quotes(view, { sub, canManage }) {
   const active = FILTERS.find((f) => f[0] === sub) || FILTERS[0];
 
   view.innerHTML = `
-    <div class="head"><div><h1>Quotes</h1><p>Every quotation and tax invoice, newest first.</p></div>${canManage ? `<a class="primary" href="#new">${I.plus}New quote</a>` : ''}</div>
+    <div class="head"><div><h1>Quotes</h1><p>Every quotation and tax invoice, newest first.</p></div></div>
     <div class="toolbar">
       <div class="seg" role="group" aria-label="Filter by status">${FILTERS.map(([k, label, fn]) => `<button type="button" data-f="${k}" aria-pressed="${k === active[0]}">${label}<span class="n">${all.filter(fn).length}</span></button>`).join('')}</div>
       <div class="search">${I.search}<input class="in" type="search" placeholder="Search client, company or number" aria-label="Search quotes" value="${esc(query)}" data-q></div>

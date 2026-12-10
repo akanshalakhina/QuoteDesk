@@ -23,6 +23,8 @@ function applySettings(saved = {}) {
   for (const k of Object.keys(ENV_COMPANY)) COMPANY[k] = (saved[k] || '').trim() || ENV_COMPANY[k];
 }
 const company = () => ({ ...COMPANY });
+// Clients see the business they deal with, so emails and client pages carry its initial, not the QuoteDesk logo.
+const initial = () => (Array.from(String(COMPANY.name || '').trim())[0] || 'Q').toUpperCase();
 const companyLines = () => [COMPANY.address, COMPANY.gstin && `GSTIN ${COMPANY.gstin}`, COMPANY.email, COMPANY.phone].filter(Boolean);
 
 function render(q, links = {}) {
@@ -181,7 +183,7 @@ function wrap({ kind, number, preheader, body }) {
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f3f4f6"><tr><td align="center" style="padding:28px 12px">
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:620px;background:#ffffff;border-radius:14px;border:1px solid ${LINE};overflow:hidden">
 <tr><td style="background:${INK};padding:22px 32px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>
-<td style="font-size:18px;font-weight:700;color:#ffffff">${esc(COMPANY.name)}</td>
+<td style="font-size:18px;font-weight:700;color:#ffffff"><span style="display:inline-block;width:30px;height:30px;line-height:30px;border-radius:8px;background:#2563eb;color:#ffffff;text-align:center;font-size:16px;font-weight:700;margin-right:10px;vertical-align:middle">${esc(initial())}</span><span style="vertical-align:middle">${esc(COMPANY.name)}</span></td>
 <td style="text-align:right;font-size:12px;color:#d1d5db;letter-spacing:.06em;text-transform:uppercase">${kind}<div style="font-size:14px;color:#ffffff;letter-spacing:0;text-transform:none;font-weight:700;margin-top:2px">${esc(number)}</div></td>
 </tr></table></td></tr>
 ${body}
@@ -239,7 +241,7 @@ const sendInvoiceEmail = (q, links) => deliver({ to: q.client.email, subject: `T
 const clientPage = (title, inner) => `<!DOCTYPE html><html lang="en"><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f3f4f6;font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#171717}
-.top{background:#171717;color:#fff;padding:18px 24px;font-weight:700;font-size:17px}.top span{float:right;font-weight:400;font-size:13px;color:#d1d5db;margin-top:2px}
+.top{background:#171717;color:#fff;padding:18px 24px;font-weight:700;font-size:17px}.top .badge{display:inline-block;width:28px;height:28px;line-height:28px;border-radius:7px;background:#2563eb;color:#fff;text-align:center;font-size:15px;margin-right:10px;vertical-align:middle}.top span{float:right;font-weight:400;font-size:13px;color:#d1d5db;margin-top:2px}
 main{max-width:620px;margin:28px auto;padding:0 16px}.card{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:28px;margin-bottom:16px}
 h1{font-size:24px;line-height:1.25;margin:0 0 6px}h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b7280;margin:0 0 12px}
 .muted{color:#6b7280}.facts{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid #e5e7eb;border-radius:10px;background:#f8fafc;margin:20px 0}
@@ -253,7 +255,7 @@ h1{font-size:24px;line-height:1.25;margin:0 0 6px}h2{font-size:12px;letter-spaci
 .b2{background:#fff;color:#171717;border-color:#d1d5db}.note{font-size:13px;color:#6b7280;margin:12px 0 0}
 blockquote{margin:0;border-left:3px solid #1d4ed8;background:#f8fafc;padding:10px 14px;font-style:italic;color:#374151;font-size:14px}
 @media(max-width:520px){.facts{grid-template-columns:1fr}.facts div+div{border-left:0;border-top:1px solid #e5e7eb}.card{padding:20px}}
-</style></head><body><div class=top>${esc(COMPANY.name)}<span>${esc(title)}</span></div><main>${inner}
+</style></head><body><div class=top><b class=badge aria-hidden=true>${esc(initial())}</b>${esc(COMPANY.name)}<span>${esc(title)}</span></div><main>${inner}
 <p class=note style="text-align:center">${esc([COMPANY.name, ...companyLines()].join(' · '))}</p></main></body></html>`;
 
 const compactItems = (q, totalLabel) => {

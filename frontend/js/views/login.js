@@ -1,7 +1,7 @@
 import { api, $, esc, inr } from '../ui.js';
 
 function renderForm(root, inner) {
-  root.innerHTML = `<div class="login"><div class="login-layout"><aside class="entry-story" aria-label="About QuoteDesk"><span class="brand"><b class="brand-icon" aria-hidden="true">Q</b>QuoteDesk</span>
+  root.innerHTML = `<div class="login"><div class="login-layout"><aside class="entry-story" aria-label="About QuoteDesk"><span class="brand"><img class="mark mark-lg" src="/logo.svg" alt="" width="32" height="32">QuoteDesk</span>
       <div><p class="eyebrow">Quotations &amp; billing</p><h2>From enquiry<br>to final payment.</h2><p>Keep your scope, pricing and payment milestones together.</p></div>
       <ol class="entry-steps"><li>Quotation</li><li>Invoice</li><li>Payment</li></ol></aside>
       <div class="login-card"><p class="eyebrow">Your workspace</p>

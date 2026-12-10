@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Quote Desk</title>
+<title>QuoteDesk</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
@@ -12,7 +13,7 @@
 <div class="shell" id="shell" hidden>
   <aside class="side" id="side">
     <div class="brand">
-      <svg class="mark" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 10V4.5A5.5 5.5 0 0 1 15.5 10Z" fill="currentColor"/></svg>
+      <img class="mark" src="/logo.svg" alt="" width="32" height="32">
       <span>Quote<span class="brand-accent">Desk</span></span>
       <button class="iconbtn only-mobile" id="closeNav" aria-label="Close menu"></button>
     </div>
@@ -28,7 +29,7 @@
       <a href="#settings" data-nav="settings"></a>
       <a href="#admin" data-nav="admin"></a>
     </nav>
-    <a href="/enquiry.html" target="_blank" rel="noopener" style="display:block;margin:12px 12px 0;font-size:13px;color:var(--accent-text)">Client enquiry form ↗</a>
+    <a class="side-link" href="/enquiry.html" target="_blank" rel="noopener">Client enquiry form ↗</a>
     <div class="side-user"><span class="muted" data-who></span><button class="ghostbtn sm" data-signout type="button"></button></div>
   </aside>
   <div class="scrim" id="scrim" hidden></div>
@@ -37,7 +38,7 @@
     <div class="deskbar"><span>Workspace <span aria-hidden="true">/</span> <strong data-page-name>Overview</strong></span><span class="workspace-badge" data-role-label>QuoteDesk</span></div>
     <header class="mobilebar only-mobile">
       <button class="iconbtn" id="openNav" aria-label="Open menu"></button>
-      <span class="brand-sm">Quote Desk</span>
+      <span class="brand-sm"><img class="mark mark-sm" src="/logo.svg" alt="" width="32" height="32">QuoteDesk</span>
       <a class="iconbtn" href="#new" aria-label="New quote" id="mNew"></a>
     </header>
     <div class="offline" id="offline" hidden>Cannot reach the server. Start it with <code>npm start</code> and this page reconnects on its own.</div>

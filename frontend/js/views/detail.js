@@ -51,7 +51,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
         </div>`;
     } else if (q.status === 'accepted') {
       body = `<div class="notice info">Tax invoice <span class="mono">${esc(q.invoiceNumber)}</span> raised on ${esc(fmtDate(q.acceptedAt))}${q.acceptedBy === 'client' ? ', accepted by the client from the email' : ''}</div>${invoiceMail()}
-        <div class="actions"><button class="primary block lg" data-act="pay">${I.rupee}Record payment</button><button class="btn block" data-act="qr">${I.qr}Show payment QR</button><button class="btn block" data-act="resend-invoice">${I.send}Email invoice again</button></div>`;
+        <div class="actions"><button class="primary block lg" data-act="pay">${I.rupee}Record payment</button><button class="btn block" data-act="qr">${I.qr}Show payment QR</button><button class="ghostbtn block sm" data-act="resend-invoice">${I.send}Email invoice again</button></div>`;
     } else if (q.status === 'paid') {
       body = `<div class="notice ok">Fully paid. Nothing left to do on this one.</div>${invoiceMail()}`;
     } else if (q.status === 'discarded') {
@@ -62,17 +62,17 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
         ${canManage ? `<div class="verify-b"><button class="primary sm" data-verify="${esc(r.id)}" data-ok="1">${I.check}Found it, record</button><button class="btn sm" data-verify="${esc(r.id)}">Not found</button></div>` : ''}</div>`).join('');
     const pay = (q.status === 'accepted' || q.status === 'paid' || q.paidAmount) ? `
       <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line)">
-        <div style="display:flex;justify-content:space-between;font-size:13px"><span class="ink2">Received</span><span class="mono">${inr(q.paidAmount || 0)} of ${inr(q.pricing.total)}</span></div>
+        <div style="display:flex;justify-content:space-between;font-size:13px"><span class="ink2">Received</span><span class="num">${inr(q.paidAmount || 0)} of ${inr(q.pricing.total)}</span></div>
         <div class="bar"><i style="width:${Math.min(100, ((q.paidAmount || 0) / q.pricing.total) * 100)}%"></i></div>
         ${balance > 0 ? `<span class="muted" style="font-size:12px">Pending ${inr(balance)}</span>` : ''}
         ${verify}
-        ${(q.payments || []).length ? `<h3 style="margin:16px 0 4px;font-size:13px">Payments received</h3><dl class="kv">${q.payments.map((p) => `<dt>${esc(fmtDate(p.at))} · ${esc(p.mode || 'UPI')}${p.ref ? ` · <span class="mono">${esc(p.ref)}</span>` : ''}</dt><dd class="mono">${inr(p.amount)}</dd>`).join('')}</dl>` : ''}
+        ${(q.payments || []).length ? `<h3 style="margin:16px 0 4px;font-size:13px">Payments received</h3><dl class="kv">${q.payments.map((p) => `<dt>${esc(fmtDate(p.at))} · ${esc(p.mode || 'UPI')}${p.ref ? ` · <span class="mono">${esc(p.ref)}</span>` : ''}</dt><dd class="num">${inr(p.amount)}</dd>`).join('')}</dl>` : ''}
       </div>` : '';
     return `<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><h2>Status</h2>${status(q.status)}</div>${q.reviewBucket === 'archive' ? `<div class="notice"><b>High-value Archive</b> · Suggested total ${inr(q.pricing.total)}. Automatic email is on hold.</div>` : ''}${body}${pay}
       <dl class="kv" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--line)">
         <dt>Type</dt><dd>${KIND[q.kind] || '—'}</dd>
         <dt>Scope read by</dt><dd>${esc(LANE[e.source] || e.source)}${e.similarity && e.similarity < 1 ? `, ${Math.round(e.similarity * 100)}% match` : ''}</dd>
-        <dt>Confidence</dt><dd class="mono">${Math.round(e.confidence * 100)}%</dd>
+        <dt>Confidence</dt><dd class="num">${Math.round(e.confidence * 100)}%</dd>
         <dt>Came in through</dt><dd>${esc(SOURCE[q.source] || q.source)}</dd>
       </dl></section>`;
   }
@@ -85,7 +85,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
       <label class="f"><span class="lbl">Company <span class="opt">optional</span></span><input class="in" name="company" value="${esc(c.company)}"></label>
       <div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="btn sm" data-cancelclient>Cancel</button><button class="primary sm" type="submit">Save client</button></div></form></section>`;
     return `<section class="card"><div style="display:flex;justify-content:space-between;align-items:center"><h2>Client</h2>${canManage && isDraft(q) ? `<button class="edit-link" data-editclient>Edit</button>` : ''}</div>
-      <dl class="kv"><dt>Name</dt><dd>${esc(c.name)}</dd><dt>Email</dt><dd>${c.email ? esc(c.email) : `<span style="color:var(--warn)">Missing</span>`}</dd>${c.company ? `<dt>Company</dt><dd>${esc(c.company)}</dd>` : ''}<dt>Returning</dt><dd>${c.returning ? 'Yes, loyalty discount applied' : 'No'}</dd></dl></section>`;
+      <dl class="kv client-kv"><dt>Name</dt><dd>${esc(c.name)}</dd><dt>Email</dt><dd class="trunc" title="${esc(c.email)}">${c.email ? esc(c.email) : `<span style="color:var(--warn)">Missing</span>`}</dd>${c.company ? `<dt>Company</dt><dd>${esc(c.company)}</dd>` : ''}<dt>Returning</dt><dd>${c.returning ? 'Yes, loyalty discount applied' : 'No'}</dd></dl></section>`;
   }
 
   function docsCard() {
@@ -119,8 +119,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
   function render() {
     view.innerHTML = `
       <a class="crumb" href="#quotes">${I.back}Quotes</a>
-      <div class="head" style="margin-bottom:20px"><div><h1>${esc(q.client.name)}</h1><p><span class="mono">${esc(q.number)}</span>${q.invoiceNumber ? ` · tax invoice <span class="mono">${esc(q.invoiceNumber)}</span>` : ''} · created ${esc(fmtDate(q.createdAt))}, ${esc(fmtTime(q.createdAt))}</p></div>
-        ${canManage ? `<a class="btn" href="#new">${I.plus}New quote</a>` : ''}</div>
+      <div class="head" style="margin-bottom:20px"><div><h1>${esc(q.client.name)}</h1><p><span class="mono">${esc(q.number)}</span>${q.invoiceNumber ? ` · tax invoice <span class="mono">${esc(q.invoiceNumber)}</span>` : ''} · created ${esc(fmtDate(q.createdAt))}, ${esc(fmtTime(q.createdAt))}</p></div></div>
       <div class="record-workspace">
         <div class="record-context">${clientCard()}${actionCard()}${docsCard()}</div>
         <div class="record-document">${balancePanel()}<div data-sheet>${sheet(q, rateCard, { animate: first, readOnly: !canManage })}</div>${messageCard()}${timelineCard()}</div>
