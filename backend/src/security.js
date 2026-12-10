@@ -65,7 +65,12 @@ function audit(type, text, req) {
   s.audit = [{ at: new Date().toISOString(), type, text, ip: req ? clientIp(req) : '' }, ...(s.audit || [])].slice(0, 300);
   db.save();
 }
-const clientIp = (req) => String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim().slice(0, 64);
+// Only a platform proxy can be trusted to report the visitor's address: Vercel's edge overwrites these
+// headers. Anywhere else a visitor could type them to dodge the sign-in and enquiry limits, so the
+// connection's own address is used (set TRUST_PROXY=1 only behind a proxy that overwrites them).
+const trustProxy = () => !!process.env.VERCEL || process.env.TRUST_PROXY === '1';
+const clientIp = (req) => String((trustProxy() && (req.headers['x-vercel-forwarded-for'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']))
+  || req.socket?.remoteAddress || '').split(',')[0].trim().slice(0, 64);
 
 // ---------- Administrator password login ----------
 const SESSION_HOURS = 12;

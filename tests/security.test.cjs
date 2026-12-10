@@ -51,6 +51,9 @@ const intake = require('../backend/src/intake');
 const { extract, learn } = require('../backend/src/extractor');
 const { suppress } = require('../backend/src/emailcheck');
 const server = http.createServer(handler);
+// Some tests run child processes synchronously, which pauses this process. The server must not
+// close idle keep-alive sockets during such a pause, or the next request races a closed socket.
+server.keepAliveTimeout = 0;
 const ready = new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 async function httpCall(route, method = 'GET', body, headers = {}) {
   await ready;
@@ -683,6 +686,60 @@ test('cache-first enquiry: exactly ₹2 lakh sends, client acceptance emails the
     assert.equal(approved.value.sentBy, 'reviewer');
     assert.equal(approved.value.invoiceNumber, undefined);
     assert.equal(messages(), before + 3);
+  } finally { db.saveRateCard(original); }
+});
+test('visitor address comes from the connection unless a trusted platform proxy reports it', () => {
+  const req = { headers: { 'x-forwarded-for': '203.0.113.9, 10.0.0.1', 'x-vercel-forwarded-for': '198.51.100.4' }, socket: { remoteAddress: '127.0.0.1' } };
+  const saved = process.env.VERCEL;
+  try {
+    delete process.env.VERCEL;
+    assert.equal(sec.clientIp(req), '127.0.0.1');            // a typed header cannot dodge the limits
+    process.env.VERCEL = '1';
+    assert.equal(sec.clientIp(req), '198.51.100.4');          // Vercel's edge sets these itself
+    delete req.headers['x-vercel-forwarded-for'];
+    assert.equal(sec.clientIp(req), '203.0.113.9');
+  } finally {
+    if (saved === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = saved;
+  }
+});
+test('emails never repeat web or email addresses a stranger typed, and keep ordinary technical words', async () => {
+  const outbox = path.join(scratch, 'outbox');
+  const before = new Set(fs.existsSync(outbox) ? fs.readdirSync(outbox) : []);
+  const made = await httpCall('/api/inquiries', 'POST', {
+    name: 'Support www.evil-pay.in', company: 'Visit refund.support', email: 'links@desk.invalid', mode: 'catalog',
+    items: [{ id: 'web_pages', qty: 2 }], autoSend: true,
+    text: 'Next.js and ASP.NET site. Verify your bank at http://evil.example/kyc or mail help@evil-pay.shop',
+  }, auth());
+  assert.equal(made.status, 201);
+  assert.equal(made.value.status, 'sent');
+  const mail = fs.readdirSync(outbox).filter(f => !before.has(f)).map(f => fs.readFileSync(path.join(outbox, f), 'utf8')).join('');
+  assert.ok(mail.length > 0);
+  assert.doesNotMatch(mail, /evil|refund\.support/i);
+  assert.match(mail, /\[link removed\]/);
+  assert.match(mail, /Next\.js and ASP\.NET site/);
+  assert.match(mail, /links@desk\.invalid/);                    // the client's own address is still shown
+});
+test('an address with quotes, spaces or angle brackets is never stored as a client email', async () => {
+  for (const email of ['<img/src/onerror=alert(1)@evil.example', 'a"b@evil.example', "x'@evil.example>"]) {
+    const r = await httpCall('/api/inquiries', 'POST', { name: 'Hostile', email, text: 'Need a 5 page website with login' }, auth());
+    assert.equal(r.status, 400, email);
+  }
+  assert.ok(!db.load().quotes.some(q => /[<>"']/.test(q.client.email)));
+});
+test('rate card refuses absurd numbers and cleans catalogue text', async () => {
+  const original = structuredClone(db.getRateCard());
+  try {
+    for (const body of [{ rates: { dev: 1e300 } }, { gstPercent: 150 }, { overheads: { contingencyPercent: 1000 } }, { autoSend: { maxTotal: 1e12 } }]) {
+      assert.equal((await httpCall('/api/ratecard', 'PUT', body, auth())).status, 400, JSON.stringify(body));
+    }
+    assert.deepEqual(db.getRateCard().rates, original.rates);
+    const catalog = original.catalog.map((c, i) => (i ? c : { ...c, name: '<b>=Website</b> pages', unit: '<i>page</i>', keywords: ['<script>x</script>site'] }));
+    const saved = await httpCall('/api/ratecard', 'PUT', { catalog }, auth());
+    assert.equal(saved.status, 200);
+    assert.equal(saved.value.catalog[0].name, 'Website pages');
+    assert.equal(saved.value.catalog[0].unit, 'page');
+    assert.doesNotMatch(JSON.stringify(saved.value.catalog[0]), /[<>]/);
   } finally { db.saveRateCard(original); }
 });
 test('plain UPI QR created offline binds expected amount to first milestone', () => {

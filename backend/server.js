@@ -70,6 +70,9 @@ function readBytes(req, limit) {
   });
 }
 const bad = (msg) => Object.assign(new Error(msg), { code: 400 });
+// The least an address must look like before it is stored, even when the full check fails:
+// one @, a dot in the domain, and no spaces, quotes or angle brackets.
+const PLAIN_EMAIL = /^[^\s@<>"'`(),;:\\[\]]{1,64}@[^\s@<>"'`(),;:\\[\]]{1,253}\.[^\s@<>"'`(),;:\\[\]]{2,}$/;
 async function readBody(req) {
   const raw = await readBytes(req, 1000000);
   let body;
@@ -138,7 +141,7 @@ async function createQuote(body, base, accountKey = null) {
   if (!name) throw bad('Client name is required');
   const mailCheck = email ? await checkEmail(email) : null;
   // The client typed it on our public form: tell them now, so they can fix a typo before we try to send
-  if (mailCheck && !mailCheck.ok && (body.strictEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) throw bad(mailCheck.reason);
+  if (mailCheck && !mailCheck.ok && (body.strictEmail || !PLAIN_EMAIL.test(email))) throw bad(mailCheck.reason);
 
   let extraction;
   let text = sec.cleanText(body.text);
@@ -153,7 +156,7 @@ async function createQuote(body, base, accountKey = null) {
   }
 
   const q = {
-    id: Math.random().toString(36).slice(2, 10),
+    id: crypto.randomBytes(6).toString('hex'),
     number: db.nextQuoteNumber(),
     ...(accountKey ? { accountKey } : {}),
     createdAt: now(),
@@ -238,28 +241,35 @@ function stats() {
 
 function updateRateCard(body) {
   const rc = db.getRateCard();
-  const num = (v, name) => { const n = Number(v); if (!Number.isFinite(n) || n < 0) throw bad(`${name} must be a positive number`); return n; };
-  if (body.rates) for (const [k, v] of Object.entries(body.rates)) if (k in rc.rates) rc.rates[k] = num(v, `Rate for ${k}`);
-  if (body.overheads) for (const [k, v] of Object.entries(body.overheads)) if (k in rc.overheads) rc.overheads[k] = num(v, k);
-  if (body.gstPercent != null) rc.gstPercent = num(body.gstPercent, 'GST');
+  // Every number has a sensible ceiling, so a typo cannot turn into a crore-rupee quotation.
+  const num = (v, name, max = 1e7) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) throw bad(`${name} must be a positive number`);
+    if (n > max) throw bad(`${name} must be at most ${max.toLocaleString('en-IN')}`);
+    return n;
+  };
+  if (body.rates) for (const [k, v] of Object.entries(body.rates)) if (k in rc.rates) rc.rates[k] = num(v, `Rate for ${k}`, 100000);
+  if (body.overheads) for (const [k, v] of Object.entries(body.overheads)) if (k in rc.overheads) rc.overheads[k] = num(v, k, 100);
+  if (body.gstPercent != null) rc.gstPercent = num(body.gstPercent, 'GST', 100);
   if (body.autoSend) {
     if (body.autoSend.minConfidence != null) { const c = num(body.autoSend.minConfidence, 'Confidence'); if (c > 1) throw bad('Confidence must be between 0 and 1'); rc.autoSend.minConfidence = c; }
-    if (body.autoSend.maxTotal != null) rc.autoSend.maxTotal = num(body.autoSend.maxTotal, 'Auto-send limit');
+    if (body.autoSend.maxTotal != null) rc.autoSend.maxTotal = num(body.autoSend.maxTotal, 'Auto-send limit', 1e9);
   }
   if (body.catalog) {
     if (!Array.isArray(body.catalog) || !body.catalog.length) throw bad('The catalog needs at least one item');
+    if (body.catalog.length > 200) throw bad('The catalog can hold up to 200 items');
     const seen = new Set();
     rc.catalog = body.catalog.map((c) => {
-      const name = String(c.name || '').trim();
+      const name = sec.cleanLine(c.name, 80);
       if (!name) throw bad('Every catalog item needs a name');
       let id = String(c.id || name).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40) || 'item';
       while (seen.has(id)) id += '_2';
       seen.add(id);
       const hours = {};
-      for (const role of ['dev', 'design']) { const h = num(c.hours?.[role] ?? 0, `${name} ${role} hours`); if (h > 0) hours[role] = h; }
+      for (const role of ['dev', 'design']) { const h = num(c.hours?.[role] ?? 0, `${name} ${role} hours`, 10000); if (h > 0) hours[role] = h; }
       if (!Object.keys(hours).length) throw bad(`${name} needs some dev or design hours`);
-      const keywords = (Array.isArray(c.keywords) ? c.keywords : String(c.keywords || '').split(',')).map((k) => String(k).trim().toLowerCase()).filter(Boolean);
-      return { id, name, unit: String(c.unit || 'unit').trim() || 'unit', defaultQty: Math.max(1, Math.round(num(c.defaultQty ?? 1, 'Default quantity'))), hours, keywords };
+      const keywords = (Array.isArray(c.keywords) ? c.keywords : String(c.keywords || '').split(',')).map((k) => sec.cleanLine(k, 40).toLowerCase()).filter(Boolean).slice(0, 40);
+      return { id, name, unit: sec.cleanLine(c.unit, 30) || 'unit', defaultQty: Math.max(1, Math.round(num(c.defaultQty ?? 1, 'Default quantity', 1000))), hours, keywords };
     });
   }
   db.saveRateCard(rc);
@@ -405,6 +415,7 @@ async function intakeRoute(req, res, p, url, base) {
 
 async function quoteFromEmail(mail, base) {
   const body = intake.inquiryFromEmail(mail);
+  if (body.email && !PLAIN_EMAIL.test(body.email)) return { ignored: 'sender address is not a valid email' };
   if (!body.email || body.email === OWN_FROM || /mailer-daemon|no-?reply|postmaster/i.test(body.email)) return { ignored: 'automated sender' };
   if (body.text.length < 10) return { ignored: 'empty message' };
   const q = await createQuote(body, base);
@@ -434,6 +445,7 @@ async function publicRoute(req, res, p, url, base) {
 // Client payment page and its small API (token-protected like the other client links)
 async function payRoute(req, res, q, sub, url, base) {
   const { clientPage, esc } = invoice;
+  if (!q.invoiceNumber && sub) { await json(res, 400, { error: 'Payment opens once the quotation is accepted' }); return true; }
   if (!q.invoiceNumber) { await html(res, 200, clientPage('Payment', `<div class=card><h1>Nothing to pay yet</h1><p class=muted>Payment opens once quotation ${esc(q.number)} is accepted.</p></div>`)); return true; }
   if (pay.refresh(q)) db.save();
   if (!sub && req.method === 'GET') { await html(res, 200, invoice.payPage(q, pay.schedule(q), base)); return true; }
@@ -705,7 +717,7 @@ async function handler(req, res) {
         if (b.client) {
           const e = String(b.client.email ?? q.client.email).trim().toLowerCase();
           if (e) { const chk = await checkEmail(e); if (!chk.ok) throw bad(chk.reason); }
-          q.client = { ...q.client, name: sec.cleanLine(b.client.name ?? q.client.name, 80) || q.client.name, company: sec.cleanLine(b.client.company ?? q.client.company, 120), returning: b.client.returning ?? q.client.returning, email: e };
+          q.client = { ...q.client, name: sec.cleanLine(b.client.name ?? q.client.name, 80) || q.client.name, company: sec.cleanLine(b.client.company ?? q.client.company, 120), returning: !!(b.client.returning ?? q.client.returning), email: e };
         }
         const previousBucket = reviewBucket(q);
         reprice(q);

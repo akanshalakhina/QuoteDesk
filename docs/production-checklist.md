@@ -22,6 +22,7 @@ QuoteDesk is delivered as **one isolated instance per customer**: its own Vercel
 | `OPENROUTER_API_KEY` | Recommended | AI reading of enquiries. Without it the app uses the cache and keyword rules only. |
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` | Optional | Automatic payment confirmation. Webhook: `<site>/api/payments/razorpay`. |
 | `ADMIN_EMAIL_OTP_ENABLED` | Optional | `true` adds an emailed code after the admin password. Test delivery first. |
+| `TRUST_PROXY` | Only outside Vercel | `1` only when the app runs behind your own proxy that overwrites `X-Forwarded-For`. Leave unset otherwise, so visitors cannot fake their address to dodge sign-in and enquiry limits. |
 
 Variable names are exact and case-sensitive. Never put keys in the repository, in chat or in screenshots; rotate any key that was shared.
 

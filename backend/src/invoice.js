@@ -6,6 +6,14 @@ const { DATA_DIR } = require('./db');
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
+// Anyone can type a name, company and requirement into the public form, and those words are repeated
+// in an email sent from the business's own domain to the address they entered. Web and email addresses
+// in that text are masked, so the form cannot deliver someone else's link with the business's name on it.
+const LINKISH = new RegExp(String.raw`\b(?:https?:\/\/|ftp:\/\/|www\.)\S+|[^\s@<>()"']+@[^\s@<>()"']+\.[a-z]{2,24}\b`
+  + String.raw`|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|in|io|co|info|biz|me|app|dev|site|online|store|shop|link|top|live|xyz|ru|cn|tk|ml|ga|cf|gq|ly|to|gl|gd|cc|us|uk|ai|club|page|click|zip|mov|pro|cloud|website|space|fun|icu|vip|work|buzz|rest|cam|today|support|help|email|services|finance|bank|money|pay|tech|news|blog|art|win|bid|loan|men|review|stream|download|host|press|world|life|digital|network|solutions|agency|global|gov|edu|mobi|tv|ws|su|pw|ink|lol|sbs|cyou|cfd|bond|monster|quest|rocks|run)\b(?:\/\S*)?`, 'gi');
+const NOT_LINKS = new Set(['asp.net', 'vb.net', 'ado.net']); // technology names that look like addresses
+const noLinks = (s) => String(s ?? '').replace(LINKISH, (m) => (NOT_LINKS.has(m.toLowerCase()) ? m : '[link removed]'));
+const plain = (s) => esc(noLinks(s));
 
 const env = (k) => (process.env[k] || '').trim();
 // Business details: what the admin saved in Admin -> Business details, else the COMPANY_* env vars
@@ -112,7 +120,7 @@ const SHORT = {
 
 // One line that says what this quote is for, built from what the client asked
 function headline(q) {
-  if (q.extraction.summary) return q.extraction.summary;
+  if (q.extraction.summary) return noLinks(q.extraction.summary);
   const parts = q.pricing.lines.filter((l) => !l.overhead).map((l) => (SHORT[l.id] ? SHORT[l.id](l.qty) : l.description.toLowerCase()));
   if (!parts.length) return 'your project';
   const [first, ...rest] = parts;
@@ -190,12 +198,12 @@ function quoteEmail(q, links) {
   const ask = String(q.text || '').trim();
   const body = `
 <tr><td style="padding:28px 32px 0">
-<p style="font-size:15px;margin:0 0 6px">Hi ${esc(c.name.split(' ')[0] || c.name)},</p>
+<p style="font-size:15px;margin:0 0 6px">Hi ${plain(c.name.split(' ')[0] || c.name)},</p>
 <p style="font-size:15px;line-height:1.6;margin:0;color:#374151">Thank you for reaching out. Based on your requirement, here is our quotation for <b style="color:${INK}">${esc(headline(q))}</b>.</p>
 </td></tr>
 <tr><td style="padding:20px 32px 0">${facts([['Total incl. GST', inr(p.total)], ['Delivery', `~${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}`], ['Valid till', valid]])}</td></tr>
-${section('Prepared for', `<div style="font-size:14px;line-height:1.6"><b>${esc(c.name)}</b>${c.company ? `<br>${esc(c.company)}` : ''}<br><span style="color:${MUTE}">${esc(c.email)}</span></div>`)}
-${ask ? section('Your requirement', `<div style="border-left:3px solid ${BLUE};background:${SOFT};padding:12px 16px;font-size:14px;line-height:1.6;color:#374151;font-style:italic">“${esc(ask.length > 600 ? ask.slice(0, 600) + '…' : ask)}”</div>`) : ''}
+${section('Prepared for', `<div style="font-size:14px;line-height:1.6"><b>${plain(c.name)}</b>${c.company ? `<br>${plain(c.company)}` : ''}<br><span style="color:${MUTE}">${esc(c.email)}</span></div>`)}
+${ask ? section('Your requirement', `<div style="border-left:3px solid ${BLUE};background:${SOFT};padding:12px 16px;font-size:14px;line-height:1.6;color:#374151;font-style:italic">“${plain(ask.length > 600 ? ask.slice(0, 600) + '…' : ask)}”</div>`) : ''}
 ${section('Scope and price', scopeTable(q))}
 ${section('Payment schedule', paySchedule(q))}
 ${section('What happens next', steps(['Check the scope and price above.', 'Press <b>Accept quotation</b> below.', 'Your GST tax invoice is emailed to you straight away and we schedule the kick-off call.']))}
@@ -208,12 +216,12 @@ function invoiceEmail(q, links) {
   const p = q.pricing, c = q.client, adv = Math.round(p.total * 0.4);
   const body = `
 <tr><td style="padding:28px 32px 0">
-<p style="font-size:15px;margin:0 0 6px">Hi ${esc(c.name.split(' ')[0] || c.name)},</p>
+<p style="font-size:15px;margin:0 0 6px">Hi ${plain(c.name.split(' ')[0] || c.name)},</p>
 <p style="font-size:15px;line-height:1.6;margin:0;color:#374151">Thank you for accepting quotation ${esc(q.number)} for <b style="color:${INK}">${esc(headline(q))}</b>. Your tax invoice is below. We will start as soon as the advance is received.</p>
 </td></tr>
 <tr><td style="padding:20px 32px 0">${facts([['Invoice date', fmtDate(q.acceptedAt)], ['Invoice total', inr(p.total)], ['Due now', inr(adv)]])}</td></tr>
 <tr><td style="padding:24px 32px 0"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>
-<td valign="top" style="width:50%;padding-right:12px">${label('Billed to')}<div style="font-size:14px;line-height:1.6"><b>${esc(c.name)}</b>${c.company ? `<br>${esc(c.company)}` : ''}<br><span style="color:${MUTE}">${esc(c.email)}</span></div></td>
+<td valign="top" style="width:50%;padding-right:12px">${label('Billed to')}<div style="font-size:14px;line-height:1.6"><b>${plain(c.name)}</b>${c.company ? `<br>${plain(c.company)}` : ''}<br><span style="color:${MUTE}">${esc(c.email)}</span></div></td>
 <td valign="top" style="width:50%">${label('Billed by')}<div style="font-size:14px;line-height:1.6"><b>${esc(COMPANY.name)}</b>${companyLines().length ? `<br><span style="color:${MUTE}">${companyLines().map(esc).join('<br>')}</span>` : ''}</div></td>
 </tr></table></td></tr>
 ${section('Invoice details', scopeTable(q, { tax: true }))}
@@ -261,7 +269,7 @@ ${p.rush ? `<li><span>Priority delivery</span><span>${inr(p.rush)}</span></li>` 
 
 // Before accepting: what they are agreeing to, and one clear button (POST, so mail scanners cannot accept)
 function confirmPage(q, view) {
-  const p = q.pricing, first = esc(q.client.name.split(' ')[0] || q.client.name);
+  const p = q.pricing, first = plain(q.client.name.split(' ')[0] || q.client.name);
   const valid = fmtDate(new Date(q.createdAt).getTime() + 15 * 864e5);
   return clientPage(`Quotation ${q.number}`, `<div class=card>
 <h1>Hi ${first}, please confirm your quotation</h1><p class=muted>${esc(headline(q))}</p>
@@ -273,7 +281,7 @@ function confirmPage(q, view) {
 
 // After accepting: confirmation, the invoice, what to pay now and what happens next
 function acceptedPage(q, view, pay) {
-  const p = q.pricing, first = esc(q.client.name.split(' ')[0] || q.client.name), adv = Math.round(p.total * 0.4);
+  const p = q.pricing, first = plain(q.client.name.split(' ')[0] || q.client.name), adv = Math.round(p.total * 0.4);
   const mailed = q.invoiceDelivery && !q.invoiceDelivery.error;
   const reply = COMPANY.email ? `<a class="b b2" href="mailto:${esc(COMPANY.email)}?subject=${encodeURIComponent(`Invoice ${q.invoiceNumber}`)}">Contact us</a>` : '';
   return clientPage(`Invoice ${q.invoiceNumber}`, `<div class=card>
@@ -296,7 +304,7 @@ ${pay && p.total - (q.paidAmount || 0) > 0 ? `<a class=b href="${esc(pay)}">Pay 
 // It checks the status every few seconds, so a Razorpay or team confirmation shows up without a reload.
 const js = (v) => JSON.stringify(v).replace(/</g, String.fromCharCode(92) + 'u003c');
 function payPage(q, sched, base) {
-  const first = esc(q.client.name.split(' ')[0] || q.client.name);
+  const first = plain(q.client.name.split(' ')[0] || q.client.name);
   const balance = q.pricing.total - (q.paidAmount || 0);
   const rows = sched.map((m) => `<li><span><b>${esc(m.label)} · ${m.pct}%</b><br><span class=muted>${esc(m.when)}</span></span><span style="text-align:right">${inr(m.amount)}<br><span class="tag ${m.status}">${m.status === 'paid' ? 'Paid' : m.status === 'due' ? (m.paid ? `${inr(m.due)} due now` : 'Due now') : 'Later'}</span></span></li>`).join('');
   const due = sched.find((m) => m.status === 'due');
