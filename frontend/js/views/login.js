@@ -70,15 +70,14 @@ export async function personalPortal(root, account, page = 'quotes') {
     };
   }
 
-// Welcome: Google sign-in (shown once the deployment has a Google client ID), administrator
-// email sign-in, and the public client links. Nothing here grants access by itself: the
-// server issues every session after verifying the credential.
+// Welcome: one Sign in button. With Google configured it is Google's own button: a first sign-in
+// creates the account, later ones log straight in. Without Google (not configured or unreachable)
+// the same Sign in opens the administrator sign-in, so the owner is never locked out.
+// Nothing here grants access by itself: the server issues every session after verifying it.
 function welcome(root) {
-  renderForm(root, `<h1>Sign in to QuoteDesk</h1><p class="muted">Open your quotations, invoices and payments.</p>
-    <div class="google-slot" data-google-area hidden><div data-google aria-label="Sign in with Google"></div>
-      <div class="or" aria-hidden="true"><span>or</span></div></div>
-    <a class="btn block lg" href="/?view=dashboard#admin">Sign in with admin email</a>
-    <p class="entry-foot">New client? <a href="/enquiry.html">Request a quotation</a><span aria-hidden="true"> · </span><a href="/?view=dashboard#settings">View pricing</a></p>`);
+  renderForm(root, `<h1>Sign in to QuoteDesk</h1><p class="muted" data-signin-note>New here? Your account is created the first time you sign in.</p>
+    <div class="google-slot" data-google-area><div data-google aria-label="Sign in with Google"></div></div>
+    <a class="primary block lg" data-signin-fallback href="/?view=dashboard#admin" hidden>Sign in</a>`);
 }
 
 export async function login(root, onDone) {
@@ -89,11 +88,14 @@ export async function login(root, onDone) {
   try { me = await api('/api/team/me', { keepSession: true }); } catch { /* the welcome screen stays usable */ }
   if (me?.email && ['team', 'personal'].includes(me.workspace)) { root.replaceChildren(); onDone(me); return; }
   if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false }); return; }
-  try { await showGoogleButton(root, '/'); }
-  catch (ex) {
-    // Google could not load (blocked network, for example): admin email sign-in still works.
-    const area = $('[data-google-area]', root);
+  let google = false;
+  try { google = await showGoogleButton(root, '/'); } catch { google = false; } // blocked network, for example
+  if (!google) {
+    const part = selector => root.querySelector?.(selector);
+    const area = part('[data-google-area]'), fallback = part('[data-signin-fallback]'), note = part('[data-signin-note]');
     if (area) area.hidden = true;
+    if (fallback) fallback.hidden = false;
+    if (note) note.textContent = 'Open your quotations, invoices and payments.';
   }
 }
 
@@ -118,7 +120,7 @@ async function showGoogleButton(root, destination) {
   const target = $('[data-google]', root);
   if (target) {
     const width = Math.min(400, Math.max(240, Math.floor(target.clientWidth || 320)));
-    sdk.renderButton(target, { type: 'standard', theme: 'outline', size: 'large', text: 'continue_with', shape: 'rectangular', logo_alignment: 'center', width });
+    sdk.renderButton(target, { type: 'standard', theme: 'outline', size: 'large', text: 'signin_with', shape: 'rectangular', logo_alignment: 'center', width });
   }
   return true;
 }

@@ -2,9 +2,9 @@
 
 The first screen is one **Sign in to QuoteDesk** card:
 
-- **Continue with Google**: the official Google button. It appears by itself once `GOOGLE_CLIENT_ID` is set for the deployment (see Deployment); until then it stays hidden instead of showing a button that cannot work. Every verified Google account can open a personal portal without approval, signup forms or a QuoteDesk password. Clients see only enquiries created under their signed Google identity, never records claimed by matching email. Approved internal users go directly to the shared read-only workspace.
-- **Sign in with admin email**: opens the **Admin** tab, which asks for the administrator email and password; the owner can optionally require an email OTP as described below. No authenticator app or login QR is needed.
-- **Request a quotation** and **View pricing**: public links to the enquiry form and to the published price list (`/?view=dashboard`, the guest view of the normal dashboard shell). Guest navigation does not create a private session, request financial records or display fabricated totals.
+- **Sign in**: the only option on the card. With `GOOGLE_CLIENT_ID` set it is Google's own **Sign in with Google** button: the first sign-in creates the account, later sign-ins log straight in. Without Google (not configured, or Google unreachable) the same **Sign in** opens the administrator sign-in, so the owner is never locked out. Every verified Google account can open a personal portal without approval, signup forms or a QuoteDesk password. Clients see only enquiries created under their signed Google identity, never records claimed by matching email. Approved internal users go directly to the shared read-only workspace.
+- **Administrator**: after signing in, open the **Admin** tab and enter the administrator email and password; the owner can optionally require an email OTP as described below. No authenticator app or login QR is needed.
+- The public enquiry form (`/enquiry.html`) and the published price list (`/?view=dashboard`) stay available by direct link. Guest navigation does not create a private session, request financial records or display fabricated totals.
 
 Existing verified sessions still open their workspace at `/`. The enquiry form's **Open your private workspace** link (`/?access=account`) shows the same sign-in card. Verified customers use the dashboard shell for their own Overview, Quotes and enquiry History. Shared business records require a verified team session and changes require administrator sign-in.
 

@@ -887,7 +887,7 @@ test('the welcome screen uses the Google button, does not unlock on click alone,
   let googleOptions, googleRendered = false, navigated = false;
   global.window = { google: { accounts: { id: {
     initialize(options) { googleOptions = options; },
-    renderButton(element, options) { googleRendered = !!element && options.text === 'continue_with'; },
+    renderButton(element, options) { googleRendered = !!element && options.text === 'signin_with'; },
   } } } };
   global.location = { search: '?access=account', replace(path) { navigated = path === '/'; } };
   const controls = new Map();
@@ -909,6 +909,7 @@ test('the welcome screen uses the Google button, does not unlock on click alone,
   try {
     await login(host, () => assert.fail('No session before provider verification'));
     assert.ok(googleRendered);
+    assert.notEqual(controls.get('[data-signin-fallback]')?.hidden, false); // only Google's button when configured
     assert.equal(controls.get('[data-google-area]').hidden, false);
     assert.equal(googleOptions.nonce, 'fixture-nonce');
     assert.equal(navigated, false);
@@ -986,7 +987,7 @@ test('personal Google session renders the customer portal rather than the intern
   } finally { global.fetch = original; }
 });
 
-test('welcome screen offers admin email sign-in and client links, hides Google until it is configured, and grants no session', async () => {
+test('welcome screen has a single Sign in, no other options, and grants no session', async () => {
   const { login } = await import('../frontend/js/views/login.js');
   const priorFetch = global.fetch;
   const root = { innerHTML: '' };
@@ -997,9 +998,9 @@ test('welcome screen offers admin email sign-in and client links, hides Google u
       return Response.json({ email: null, workspace: null, admin: false });
     };
     await login(root, () => assert.fail('The welcome screen cannot unlock a workspace'));
-    assert.match(root.innerHTML, /href="\/\?view=dashboard#admin">Sign in with admin email<\/a>/);
-    assert.match(root.innerHTML, /href="\/enquiry.html">Request a quotation<\/a>/);
-    assert.match(root.innerHTML, /data-google-area hidden/);
+    assert.match(root.innerHTML, /data-signin-fallback href="\/\?view=dashboard#admin" hidden>Sign in<\/a>/);
+    assert.match(root.innerHTML, /data-google aria-label="Sign in with Google"/);
+    assert.doesNotMatch(root.innerHTML, /admin email|Request a quotation|View pricing|entry-foot/);
     assert.doesNotMatch(root.innerHTML, /not configured|guest workspace/i);
     assert.deepEqual(calls, ['/api/team/me', '/api/team/google/start']);
     const landing = await httpCall('/enquiry.html');
@@ -1011,16 +1012,18 @@ test('welcome screen offers admin email sign-in and client links, hides Google u
 test('welcome screen stays usable when Google cannot be reached', async () => {
   const { login } = await import('../frontend/js/views/login.js');
   const priorFetch = global.fetch;
-  const area = { hidden: false };
-  const root = { innerHTML: '', querySelector: selector => selector === '[data-google-area]' ? area : {} };
+  const area = { hidden: false }, fallback = { hidden: true }, note = { textContent: '' };
+  const parts = { '[data-google-area]': area, '[data-signin-fallback]': fallback, '[data-signin-note]': note };
+  const root = { innerHTML: '', querySelector: selector => parts[selector] || {} };
   try {
     global.fetch = async url => {
       if (url === '/api/team/me') return Response.json({ email: null, workspace: null, admin: false });
       throw new Error('network down');
     };
     await login(root, () => assert.fail('No session without verification'));
-    assert.match(root.innerHTML, /Sign in with admin email/);
     assert.equal(area.hidden, true);
+    assert.equal(fallback.hidden, false);               // Sign in still opens the administrator sign-in
+    assert.match(note.textContent, /quotations/);
   } finally { global.fetch = priorFetch; }
 });
 
