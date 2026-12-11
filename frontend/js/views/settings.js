@@ -94,10 +94,18 @@ export async function settings(view, { sub, setRateCard, canManage }) {
   }
 
   // ---------- catalog ----------
+  let suggestions = null, suggestedByAi = false; // services suggested from enquiries that matched nothing
+  const suggestionsCard = () => suggestions === null ? '' : `<section class="card suggest-card">
+    <div class="sec-head"><div><h2>Suggested services</h2><p class="muted" style="margin:2px 0 0;font-size:13px">${suggestedByAi ? 'Grouped by AI from enquiries that matched nothing in the catalogue. Check the hours before adding.' : 'The requests clients made most often that matched nothing in the catalogue. Add hours before saving.'}</p></div></div>
+    ${suggestions.length ? `<div class="rows">${suggestions.map((s, i) => `<div class="sugg"><span><b>${esc(s.name)}</b><small>${s.requests} enquir${s.requests === 1 ? 'y' : 'ies'} · ${esc(s.covers.slice(0, 3).join(' · '))}</small></span>
+      <span class="muted">${s.devHours || s.designHours ? `${s.devHours} dev h + ${s.designHours} design h per ${esc(s.unit)}` : 'Hours needed'}</span><button class="btn sm" data-take="${i}">Review and add</button></div>`).join('')}</div>`
+    : '<p class="muted" style="margin:0">No unmatched requests yet. Suggestions appear once enquiries ask for things the catalogue does not cover.</p>'}</section>`;
+
   const draw = () => {
     view.innerHTML = shell(`
       <div class="toolbar"><p class="muted" style="margin:0;max-width:70ch">Each item is a building block the rules and the AI can pick. Keywords are how a client message gets matched to the item, in English or Hinglish.</p>
-        <button class="primary" data-add>${I.plus}Add item</button></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" data-suggest>${I.list}Suggest from enquiries</button><button class="primary" data-add>${I.plus}Add item</button></div></div>
+      ${suggestionsCard()}
       <div class="card tablecard"><div class="scroll"><table class="list" aria-label="Service catalog">
         <thead><tr><th>Item</th><th>Unit</th><th class="n">Dev h</th><th class="n">Design h</th><th class="n">Price per unit</th><th>Matched by</th></tr></thead>
         <tbody>${rc.catalog.map((c, i) => {
@@ -113,10 +121,29 @@ export async function settings(view, { sub, setRateCard, canManage }) {
 
     if (!canManage) {
       $('[data-add]', view).remove();
+      $('[data-suggest]', view)?.remove();
       $$('[data-edit]', view).forEach(row => { row.removeAttribute('data-edit'); row.removeAttribute('tabindex'); });
       return;
     }
     $('[data-add]', view).addEventListener('click', () => edit(-1));
+    $('[data-suggest]', view).addEventListener('click', async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      b.textContent = 'Looking at enquiries…';
+      try {
+        const out = await api('/api/admin/ai/catalog-suggestions', { method: 'POST' });
+        suggestions = out.suggestions;
+        suggestedByAi = out.ai;
+        draw();
+      } catch (ex) { toast(ex.message, 'err'); b.disabled = false; b.textContent = 'Suggest from enquiries'; }
+    });
+    $$('[data-take]', view).forEach((b) => b.addEventListener('click', () => {
+      const s = suggestions[Number(b.dataset.take)];
+      edit(-1, { name: s.name, unit: s.unit, defaultQty: 1, hours: { dev: s.devHours, design: s.designHours }, keywords: s.keywords }, () => {
+        suggestions = suggestions.filter((x) => x !== s);
+        draw();
+      });
+    }));
     $$('[data-edit]', view).forEach((tr) => {
       tr.addEventListener('click', () => edit(Number(tr.dataset.edit)));
       tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') edit(Number(tr.dataset.edit)); });
@@ -128,8 +155,8 @@ export async function settings(view, { sub, setRateCard, canManage }) {
     setRateCard(rc); toast(msg); draw();
   }
 
-  function edit(i) {
-    const c = i >= 0 ? rc.catalog[i] : { name: '', unit: 'module', defaultQty: 1, hours: { dev: 8 }, keywords: [] };
+  function edit(i, draft = null, onAdded = null) {
+    const c = i >= 0 ? rc.catalog[i] : (draft || { name: '', unit: 'module', defaultQty: 1, hours: { dev: 8 }, keywords: [] });
     openDialog({
       title: i >= 0 ? 'Edit catalog item' : 'Add catalog item',
       confirm: i >= 0 ? 'Save item' : 'Add item',
@@ -147,6 +174,7 @@ export async function settings(view, { sub, setRateCard, canManage }) {
         const next = rc.catalog.map((x) => ({ ...x }));
         if (i >= 0) next[i] = item; else next.push(item);
         await saveCatalog(next, i >= 0 ? 'Item saved' : 'Item added to the catalog');
+        onAdded?.();
       },
     });
     $('#dlg [data-del]')?.addEventListener('click', () => {

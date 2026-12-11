@@ -4,7 +4,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const db = require('./src/db');
-const { extract, learn, forget, aiAvailable, MODEL } = require('./src/extractor');
+const { extract, learn, forget, aiAvailable, MODEL, askJson, briefNotes } = require('./src/extractor');
+const { adminText } = require('./src/safetext');
 const { price } = require('./src/pricing');
 const templates = require('./src/templates');
 const invoice = require('./src/invoice');
@@ -351,6 +352,17 @@ async function quoteAction(q, action, req, base) {
     sec.audit('delete', `Deleted ${q.number}${q.invoiceNumber ? ` / ${q.invoiceNumber}` : ''} for ${q.client.name} permanently`, req);
     db.save();
     return { deleted: true };
+  } else if (action === 'brief') { // AI notes on the client's message, for the team only
+    if (!q.text) throw bad('This quote has no client message to summarise');
+    if (!aiAvailable()) throw bad('AI is not connected. Add OPENROUTER_API_KEY in the hosting settings.');
+    const out = await askJson('You summarise a client enquiry for a software agency team in up to 5 short notes: what they want, any deadline or budget mentioned, and questions worth clarifying.', q.text, '{"brief":["<note>"]}', 500);
+    const brief = briefNotes(out?.brief);
+    if (!brief.length) throw Object.assign(new Error('The AI could not summarise this message. Try again in a moment.'), { code: 502 });
+    q.extraction.brief = brief;
+  } else if (action === 'reminder-draft') { // nothing is saved or sent: the admin reads and edits the draft first
+    return reminderDraft(q);
+  } else if (action === 'reminder') {
+    await sendReminder(q, await readBody(req), base);
   } else if (action === 'discard') {
     if (!['needs_review', 'ready'].includes(q.status)) throw bad('Only drafts can be discarded');
     q.status = 'discarded';
@@ -365,6 +377,82 @@ async function quoteAction(q, action, req, base) {
   }
   db.save();
   return true;
+}
+
+// ---------- AI helpers: they draft, a person decides. Prices and sending stay with people. ----------
+const nextDue = (q) => (q.invoiceNumber ? pay.schedule(q).find((m) => m.due > 0) : null);
+
+async function reminderDraft(q) {
+  const due = nextDue(q);
+  if (!due) throw bad('Nothing is due on this invoice');
+  const amount = invoice.inr(due.due);
+  const subject = `Payment reminder: ${due.label} for ${q.invoiceNumber}`;
+  const standard = `I hope you are doing well. This is a gentle reminder that the ${due.label.toLowerCase()} payment of ${amount} for invoice ${q.invoiceNumber} is now due.\n\nYou can pay by UPI with the button below. If you have already paid, please reply with the transaction ID so we can update our records.\n\nThank you for working with us.`;
+  if (!aiAvailable()) return { subject, message: standard, ai: false };
+  const days = Math.max(0, Math.round((Date.now() - Date.parse(q.acceptedAt || q.createdAt)) / 864e5));
+  const out = await askJson(
+    'You write short, polite payment reminder emails from a software agency to its client. Write the body only: 2 to 4 short paragraphs, no greeting line and no sign-off. Mention the milestone, amount and invoice number exactly as given. Do not add links, bank or UPI details, discounts, penalties or threats.',
+    JSON.stringify({ clientFirstName: q.client.name.split(' ')[0], project: q.extraction.summary || '', invoice: q.invoiceNumber, milestone: due.label, amountDue: amount, daysSinceInvoice: days, alreadyPaid: invoice.inr(q.paidAmount || 0) }),
+    '{"subject":"<email subject>","message":"<body text>"}', 600);
+  const message = adminText(out?.message, 1500);
+  return message.length >= 20 ? { subject: sec.cleanLine(out.subject, 120) || subject, message, ai: true } : { subject, message: standard, ai: false };
+}
+
+async function sendReminder(q, b, base) {
+  const due = nextDue(q);
+  if (!due) throw bad('Nothing is due on this invoice');
+  const subject = sec.cleanLine(b.subject, 120);
+  const message = adminText(b.message, 2000);
+  if (!subject || message.length < 20) throw bad('Write a subject and a short message');
+  if ((q.reminders || []).filter((r) => Date.now() - Date.parse(r.at) < 864e5).length >= 3) {
+    throw Object.assign(new Error('Three reminders were already sent for this invoice today'), { code: 429 });
+  }
+  const check = await checkEmail(q.client.email);
+  if (!check.ok) throw bad(check.reason);
+  const delivery = await invoice.sendReminderEmail(q, clientLinks(q, base), { subject, message, due, count: (q.reminders || []).length + 1 });
+  q.reminders = [...(q.reminders || []), { at: now(), milestone: due.label, amount: due.due, to: delivery.to }].slice(-20);
+  log(q, 'sent', `Payment reminder for the ${due.label.toLowerCase()} (${invoice.inr(due.due)}) emailed to ${q.client.email}`);
+}
+
+// Requests that matched no catalogue service, grouped into suggested new services. The admin
+// reviews each one (name, hours, keywords) before anything is added to the catalogue.
+async function catalogSuggestions() {
+  const rc = db.getRateCard();
+  const existing = new Set(rc.catalog.map((c) => c.name.toLowerCase()));
+  const asks = new Map();
+  for (const q of db.load().quotes) {
+    for (const u of q.extraction?.unmatched || []) {
+      const text = sec.cleanLine(u, 80);
+      if (!text) continue;
+      const entry = asks.get(text.toLowerCase()) || { text, count: 0 };
+      entry.count += 1;
+      asks.set(text.toLowerCase(), entry);
+    }
+  }
+  const top = [...asks.values()].sort((a, b) => b.count - a.count).slice(0, 40);
+  if (!top.length) return { ai: aiAvailable(), suggestions: [] };
+  const hours = (v) => Math.min(500, Math.max(0, Math.round((Number(v) || 0) * 2) / 2));
+  let suggestions = [];
+  if (aiAvailable()) {
+    const out = await askJson(
+      `You help a software agency grow its service catalogue. Group client requests that matched no existing service into at most 6 new services. For each give a short name, a unit (page, module, screen, integration, month...), realistic developer and designer hours per unit, up to 8 lowercase keywords in English or Hinglish that clients use for it, and the requests it covers. Never give prices. Existing services: ${rc.catalog.map((c) => c.name).join('; ')}.`,
+      JSON.stringify(top.map((a) => ({ request: a.text, times: a.count }))),
+      '{"suggestions":[{"name":"<service>","unit":"<unit>","devHours":0,"designHours":0,"keywords":["<word>"],"covers":["<request>"]}]}', 1200);
+    suggestions = (Array.isArray(out?.suggestions) ? out.suggestions : []).map((s) => {
+      const covers = (Array.isArray(s.covers) ? s.covers : []).map((c) => sec.cleanLine(c, 80)).filter(Boolean).slice(0, 5);
+      return {
+        name: sec.cleanLine(s.name, 80), unit: sec.cleanLine(s.unit, 30) || 'module', devHours: hours(s.devHours), designHours: hours(s.designHours),
+        keywords: (Array.isArray(s.keywords) ? s.keywords : []).map((k) => sec.cleanLine(k, 40).toLowerCase()).filter(Boolean).slice(0, 8),
+        covers, requests: Math.max(1, covers.reduce((n, c) => n + (asks.get(c.toLowerCase())?.count || 0), 0)),
+      };
+    }).filter((s) => s.name && !existing.has(s.name.toLowerCase()) && (s.devHours > 0 || s.designHours > 0)).slice(0, 6);
+  }
+  if (suggestions.length) return { ai: true, suggestions };
+  // Without AI: the most frequent requests, for the admin to estimate by hand.
+  return { ai: false, suggestions: top.slice(0, 6).map((a) => ({
+    name: a.text.replace(/^./, (m) => m.toUpperCase()), unit: 'module', devHours: 0, designHours: 0,
+    keywords: a.text.toLowerCase().split(/\s+/).filter((w) => w.length > 2).slice(0, 6), covers: [a.text], requests: a.count,
+  })) };
 }
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
@@ -569,8 +657,8 @@ async function rateLimit(req) {
 
 // Requests that can change saved data take the workspace write lock, so two saves never
 // overwrite each other. These two POSTs only read.
-const READ_ONLY_POSTS = new Set(['/api/price', '/api/team/google/start']);
-const changesData = (req, p) => !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !READ_ONLY_POSTS.has(p);
+const READ_ONLY_POSTS = new Set(['/api/price', '/api/team/google/start', '/api/admin/ai/catalog-suggestions']);
+const changesData = (req, p) => !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !READ_ONLY_POSTS.has(p) && !/^\/api\/quotes\/\w+\/reminder-draft$/.test(p);
 // Pages a client opens from an email (quotation, Accept, Pay). Their errors are shown as a page too.
 const CLIENT_PAGE = /^\/api\/public\/(?:accept|doc|pay)\/\w+$/;
 
@@ -691,6 +779,7 @@ async function handler(req, res) {
       db.saveRateCard(rc);
       return await json(res, 201, { id: saved.id, name: saved.name });
     }
+    if (p === '/api/admin/ai/catalog-suggestions' && req.method === 'POST') return await json(res, 200, await catalogSuggestions());
     if (await adminRoute(req, res, p)) return;
     if (p === '/api/history' && req.method === 'GET') return await json(res, 200, history());
     if (p === '/api/history.csv' && req.method === 'GET') {
@@ -729,6 +818,7 @@ async function handler(req, res) {
           if (e) { const chk = await checkEmail(e); if (!chk.ok) throw bad(chk.reason); }
           q.client = { ...q.client, name: sec.cleanLine(b.client.name ?? q.client.name, 80) || q.client.name, company: sec.cleanLine(b.client.company ?? q.client.company, 120), returning: !!(b.client.returning ?? q.client.returning), email: e };
         }
+        if (typeof b.intro === 'string') q.extraction.intro = sec.cleanLine(b.intro, 400); // the admin's own words for the email opener
         const previousBucket = reviewBucket(q);
         reprice(q);
         if (aboveCeiling(q)) {

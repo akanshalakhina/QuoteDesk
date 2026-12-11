@@ -544,3 +544,10 @@ dialog[open]{animation:dlg .2s var(--ease)}
 .ms-head{font-size:12px;color:var(--mute);margin-bottom:4px}.ms-row .affix .in{padding-right:28px}
 .ms-sum{margin:4px 0 0;font-size:13px;color:var(--pos)}.ms-sum.bad{color:var(--neg)}
 @media(max-width:640px){.ms-row{grid-template-columns:minmax(0,1fr) 80px}.ms-row>:last-child{grid-column:1/-1}.ms-head>:last-child{display:none}}
+/* AI helpers */
+.brief{margin:0;padding-left:18px;display:grid;gap:6px;font-size:14px;color:var(--ink2)}
+.intro-f{margin-top:12px}.intro-f textarea{resize:vertical;font-size:13px;line-height:1.5}
+.suggest-card{margin-bottom:16px;border-left:3px solid var(--accent)}
+.sugg{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:16px;padding:12px 0;border-top:1px solid var(--line)}
+.sugg b{display:block;font-weight:500}.sugg small{display:block;color:var(--mute);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.sugg .muted{font-size:12px}
+@media(max-width:640px){.sugg{grid-template-columns:minmax(0,1fr)}.sugg button{justify-self:start}}

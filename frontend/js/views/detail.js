@@ -38,6 +38,8 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
       const blocked = !q.client.email ? 'Add the client email to send this quote.' : !q.pricing.lines.some((l) => !l.overhead) ? 'Add at least one item to send this quote.' : '';
       body = `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px">${clock(q, true)}<span class="stage ${stageOf(q)}">${STAGE[stageOf(q)]}</span></div>
         <div class="notice">${q.reason ? `<b style="font-weight:500">Held because</b> ${esc(q.reason.charAt(0).toLowerCase() + q.reason.slice(1))}. Check the scope, then send.` : 'Waiting for review'}</div>
+        <label class="f intro-f"><span class="lbl">Opening line of the email</span><textarea class="in" data-intro rows="3" maxlength="400" placeholder="Thank you for reaching out. Based on your requirement, here is our quotation…">${esc(q.extraction.intro || '')}</textarea>
+          <span class="help">${q.extraction.intro ? 'Written by AI from the client’s message. Edit it freely.' : 'Leave empty for the standard greeting.'}</span></label>
         <div class="actions">
           <button class="primary block lg" data-act="approve" ${blocked ? 'disabled' : ''}>${I.send}Approve and send</button>
           ${blocked ? `<span class="help" style="text-align:center">${blocked}</span>` : ''}
@@ -51,7 +53,8 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
         </div>`;
     } else if (q.status === 'accepted') {
       body = `<div class="notice info">Tax invoice <span class="mono">${esc(q.invoiceNumber)}</span> raised on ${esc(fmtDate(q.acceptedAt))}${q.acceptedBy === 'client' ? ', accepted by the client from the email' : ''}</div>${invoiceMail()}
-        <div class="actions"><button class="primary block lg" data-act="pay">${I.rupee}Record payment</button><button class="btn block" data-act="qr">${I.qr}Show payment QR</button><button class="ghostbtn block sm" data-act="resend-invoice">${I.send}Email invoice again</button></div>`;
+        <div class="actions"><button class="primary block lg" data-act="pay">${I.rupee}Record payment</button><button class="btn block" data-act="qr">${I.qr}Show payment QR</button><button class="ghostbtn block sm" data-act="resend-invoice">${I.send}Email invoice again</button>${balance > 0 ? `<button class="ghostbtn block sm" data-reminder>${I.message}Send payment reminder</button>` : ''}</div>
+        ${q.reminders?.length ? `<p class="muted" style="margin:8px 0 0;font-size:12px">Last reminder ${esc(fmtDateTime(q.reminders[q.reminders.length - 1].at))} · ${q.reminders.length} sent</p>` : ''}`;
     } else if (q.status === 'paid') {
       body = `<div class="notice ok">Fully paid. Nothing left to do on this one.</div>${invoiceMail()}`;
     } else if (q.status === 'discarded') {
@@ -95,6 +98,14 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
     </div>${canManage ? `<button class="ghostbtn sm" data-act="delete" style="margin-top:12px;color:var(--neg)">${I.trash}Delete permanently</button>` : ''}</section>`;
   }
 
+  function briefCard() {
+    if (!q.text || q.mode === 'catalog') return '';
+    const notes = q.extraction?.brief || [];
+    if (!notes.length && !canManage) return '';
+    return `<section class="card brief-card"><div class="sec-head" style="margin-bottom:8px"><h2>AI summary</h2>${canManage ? `<button class="ghostbtn sm" data-brief>${notes.length ? 'Refresh' : 'Summarise with AI'}</button>` : ''}</div>
+      ${notes.length ? `<ul class="brief">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : '<p class="muted" style="margin:0;font-size:13px">Short notes on what the client wants, any deadline or budget, and questions to ask.</p>'}</section>`;
+  }
+
   function messageCard() {
     if (!q.text) return '';
     return `<section class="card"><details ${q.mode === 'catalog' ? '' : 'open'}><summary style="cursor:pointer"><h2 style="display:inline">${q.mode === 'catalog' ? 'Items picked' : 'Client message'}</h2></summary><div class="msg">${esc(q.text)}</div></details></section>`;
@@ -122,7 +133,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
       <div class="head" style="margin-bottom:20px"><div><h1>${esc(q.client.name)}</h1><p><span class="mono">${esc(q.number)}</span>${q.invoiceNumber ? ` · tax invoice <span class="mono">${esc(q.invoiceNumber)}</span>` : ''} · created ${esc(fmtDate(q.createdAt))}, ${esc(fmtTime(q.createdAt))}</p></div></div>
       <div class="record-workspace">
         <div class="record-context">${clientCard()}${actionCard()}${docsCard()}</div>
-        <div class="record-document">${balancePanel()}<div data-sheet>${sheet(q, rateCard, { animate: first, readOnly: !canManage })}</div>${messageCard()}${timelineCard()}</div>
+        <div class="record-document">${balancePanel()}<div data-sheet>${sheet(q, rateCard, { animate: first, readOnly: !canManage })}</div>${briefCard()}${messageCard()}${timelineCard()}</div>
       </div>`;
     first = false;
     if (canManage) bind();
@@ -245,6 +256,27 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
       });
     }));
 
+    $('[data-intro]', view)?.addEventListener('change', (e) => save({ intro: e.target.value }));
+    $('[data-brief]', view)?.addEventListener('click', (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      b.textContent = 'Summarising…';
+      act('brief', null, 'Summary ready').catch((ex) => { toast(ex.message, 'err'); b.disabled = false; b.textContent = 'Summarise with AI'; });
+    });
+    $('[data-reminder]', view)?.addEventListener('click', async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      try {
+        const d = await api(`/api/quotes/${q.id}/reminder-draft`, { method: 'POST' });
+        openDialog({
+          title: 'Payment reminder', confirm: 'Send reminder',
+          body: `<p class="muted">${d.ai ? 'Drafted by AI. Read and edit it before sending.' : 'Standard reminder. Edit it before sending.'} It goes to ${esc(q.client.email)} with the amount due and a Pay button.</p>
+            <label class="f"><span class="lbl">Subject</span><input class="in" name="subject" maxlength="120" value="${esc(d.subject)}" required></label>
+            <label class="f"><span class="lbl">Message</span><textarea class="in" name="message" rows="9" maxlength="2000" required>${esc(d.message)}</textarea></label>`,
+          onSubmit: (fd) => act('reminder', { subject: String(fd.get('subject') || ''), message: String(fd.get('message') || '') }, `Reminder emailed to ${q.client.email}`),
+        });
+      } catch (ex) { toast(ex.message, 'err'); } finally { b.disabled = false; }
+    });
     $('[data-editclient]', view)?.addEventListener('click', () => { editingClient = true; render(); $('[data-clientform] input', view).focus(); });
     $('[data-cancelclient]', view)?.addEventListener('click', () => { editingClient = false; render(); });
     $('[data-clientform]', view)?.addEventListener('submit', async (e) => {

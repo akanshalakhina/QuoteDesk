@@ -17,13 +17,7 @@ const kickoffText = (q) => {
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
-// Anyone can type a name, company and requirement into the public form, and those words are repeated
-// in an email sent from the business's own domain to the address they entered. Web and email addresses
-// in that text are masked, so the form cannot deliver someone else's link with the business's name on it.
-const LINKISH = new RegExp(String.raw`\b(?:https?:\/\/|ftp:\/\/|www\.)\S+|[^\s@<>()"']+@[^\s@<>()"']+\.[a-z]{2,24}\b`
-  + String.raw`|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|in|io|co|info|biz|me|app|dev|site|online|store|shop|link|top|live|xyz|ru|cn|tk|ml|ga|cf|gq|ly|to|gl|gd|cc|us|uk|ai|club|page|click|zip|mov|pro|cloud|website|space|fun|icu|vip|work|buzz|rest|cam|today|support|help|email|services|finance|bank|money|pay|tech|news|blog|art|win|bid|loan|men|review|stream|download|host|press|world|life|digital|network|solutions|agency|global|gov|edu|mobi|tv|ws|su|pw|ink|lol|sbs|cyou|cfd|bond|monster|quest|rocks|run)\b(?:\/\S*)?`, 'gi');
-const NOT_LINKS = new Set(['asp.net', 'vb.net', 'ado.net']); // technology names that look like addresses
-const noLinks = (s) => String(s ?? '').replace(LINKISH, (m) => (NOT_LINKS.has(m.toLowerCase()) ? m : '[link removed]'));
+const { noLinks } = require('./safetext');
 const plain = (s) => esc(noLinks(s));
 
 const env = (k) => (process.env[k] || '').trim();
@@ -211,7 +205,7 @@ function quoteEmail(q, links) {
   const body = `
 <tr><td style="padding:28px 32px 0">
 <p style="font-size:15px;margin:0 0 6px">Hi ${plain(c.name.split(' ')[0] || c.name)},</p>
-<p style="font-size:15px;line-height:1.6;margin:0;color:#374151">Thank you for reaching out. Based on your requirement, here is our quotation for <b style="color:${INK}">${esc(headline(q))}</b>.</p>
+<p style="font-size:15px;line-height:1.6;margin:0;color:#374151">${q.extraction?.intro ? `${plain(q.extraction.intro)} Here is our quotation for` : 'Thank you for reaching out. Based on your requirement, here is our quotation for'} <b style="color:${INK}">${esc(headline(q))}</b>.</p>
 </td></tr>
 <tr><td style="padding:20px 32px 0">${facts([['Total incl. GST', inr(p.total)], ['Delivery', `~${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}`], ['Valid till', valid]])}</td></tr>
 ${section('Prepared for', `<div style="font-size:14px;line-height:1.6"><b>${plain(c.name)}</b>${c.company ? `<br>${plain(c.company)}` : ''}<br><span style="color:${MUTE}">${esc(c.email)}</span></div>`)}
@@ -245,6 +239,17 @@ ${section('Payment schedule', paySchedule(q, { highlightFirst: true }))}
 }
 
 const sendQuoteEmail = (q, links) => deliver({ to: q.client.email, subject: `Your quotation for ${headline(q).replace(/^./, (m) => m.toLowerCase())} · ${q.number}`, html: quoteEmail(q, links), tag: `${q.number}-${q.id}-quote-${q.sendCount || 1}` });
+// Payment reminder: the admin approved (and may have edited) the wording before it is sent.
+function reminderEmail(q, links, { message, due }) {
+  const first = q.client.name.split(' ')[0] || q.client.name;
+  const paragraphs = String(message).split(/\n{2,}/).map((t) => `<p style="font-size:15px;line-height:1.6;margin:0 0 12px;color:#374151">${esc(t).replace(/\n/g, '<br>')}</p>`).join('');
+  const body = `
+<tr><td style="padding:28px 32px 0"><p style="font-size:15px;margin:0 0 10px">Hi ${plain(first)},</p>${paragraphs}</td></tr>
+<tr><td style="padding:12px 32px 0">${facts([['Invoice', esc(q.invoiceNumber)], [`${esc(due.label)} due`, inr(due.due)], ['Balance', inr(payments.balanceOf(q))]])}</td></tr>
+<tr><td style="padding:24px 32px 32px">${links.pay ? `${btn(links.pay, `Pay ${inr(due.due)} by UPI`, true)}&nbsp;&nbsp;` : ''}${btn(links.view, 'View invoice')}</td></tr>`;
+  return wrap({ kind: 'Payment reminder', number: q.invoiceNumber, preheader: `${due.label} of ${inr(due.due)} is due for ${q.invoiceNumber}`, body });
+}
+const sendReminderEmail = (q, links, opts) => deliver({ to: q.client.email, subject: opts.subject, html: reminderEmail(q, links, opts), tag: `${q.invoiceNumber}-${q.id}-reminder-${opts.count}` });
 const sendInvoiceEmail = (q, links) => deliver({ to: q.client.email, subject: `Tax invoice ${q.invoiceNumber} · ${inr(q.pricing.total)} · ${COMPANY.name}`, html: invoiceEmail(q, links), tag: `${q.invoiceNumber}-${q.id}-invoice` });
 
 // Pages the client sees after clicking a link in the email
@@ -392,4 +397,4 @@ if ($('claim')) $('claim').onsubmit = async (e) => {
 </script>`);
 }
 
-module.exports = { render, sendQuoteEmail, sendInvoiceEmail, clientPage, confirmPage, acceptedPage, payPage, applySettings, company, esc, inr, emailMode: RESEND_KEY ? 'resend' : 'outbox' };
+module.exports = { render, sendQuoteEmail, sendInvoiceEmail, sendReminderEmail, clientPage, confirmPage, acceptedPage, payPage, applySettings, company, esc, inr, emailMode: RESEND_KEY ? 'resend' : 'outbox' };

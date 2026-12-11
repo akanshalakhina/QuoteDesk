@@ -777,6 +777,99 @@ test('billing terms come from Admin, apply to new quotations only, and must add 
     assert.doesNotMatch(mail, /40%/);
   } finally { db.saveRateCard(original); }
 });
+test('AI text for clients is plain courtesy: links, contacts and payment talk are dropped, and nothing client-specific is cached', () => {
+  const child = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    let reply;
+    global.fetch = async () => Response.json({ choices: [{ message: { content: JSON.stringify(reply) } }], usage: {} });
+    const { extract, askJson } = require('./backend/src/extractor');
+    const base = { items: [{ id: 'web_pages', qty: 5 }], complexity: 'medium', urgency: 'normal', confidence: 0.9, summary: 'Bakery website', unmatched: [] };
+    (async () => {
+      reply = { ...base, intro: 'Thank you for telling us about your bakery website and online orders.', brief: ['Wants 5 pages', '<b>Deadline</b> before Diwali', 'Mentions evil.shop'] };
+      let out = await extract('We run a bakery and need a five page website please');
+      assert.equal(out.source, 'ai');
+      assert.match(out.intro, /bakery website/);
+      assert.deepEqual(out.brief, ['Wants 5 pages', 'Deadline before Diwali', 'Mentions [link removed]']);
+      for (const intro of ['Thanks! Please pay the advance to abc@okaxis today.', 'Call 9876543210 to confirm.', 'Visit www.evil.shop for details.', 'Thanks, enjoy a 50% discount.']) {
+        reply = { ...base, intro, brief: [] };
+        out = await extract('Another enquiry ' + Math.random().toString(36) + ' about gardening tools and plants');
+        assert.equal(out.intro, '', intro);
+      }
+      reply = { ...base, intro: 'Thank you for telling us about your bakery website and online orders.', brief: ['x'] };
+      const again = await extract('We run a bakery and need a five page website please');
+      assert.equal(again.source, 'cache-exact');
+      assert.equal(again.intro, '');
+      assert.deepEqual(again.brief, []);
+      reply = { brief: ['one'] };
+      assert.deepEqual(await askJson('system', 'user', '{"brief":[""]}'), { brief: ['one'] });
+      process.exit(0);
+    })().catch(e => { console.error(e); process.exit(1); });`], {
+    cwd: root, encoding: 'utf8', timeout: 30000,
+    env: { ...process.env, OPENROUTER_API_KEY: 'fixture-key', DATA_DIR: fs.mkdtempSync(path.join(scratch, 'ai-')) },
+  });
+  assert.equal(child.status, 0, child.stderr);
+  const { safeAiSentence } = require('../backend/src/safetext');
+  assert.equal(safeAiSentence('<b>Thank you</b> for your enquiry about a booking app.'), 'Thank you for your enquiry about a booking app.');
+  assert.equal(safeAiSentence('x'.repeat(400)), '');
+});
+test('the admin can edit the email opening line on a draft; AI summary needs a connected model', async () => {
+  const outbox = path.join(scratch, 'outbox');
+  const draft = (await httpCall('/api/inquiries', 'POST', { name: 'Opener Client', email: 'opener@desk.invalid', mode: 'catalog', items: [{ id: 'web_pages', qty: 1 }], text: 'A one page website for a bakery', autoSend: false }, auth())).value;
+  assert.ok(['ready', 'needs_review'].includes(draft.status));
+  assert.equal((await httpCall(`/api/quotes/${draft.id}`, 'PUT', { intro: 'Lovely to hear about your bakery.' }, primaryAuth())).status, 403);
+  const edited = await httpCall(`/api/quotes/${draft.id}`, 'PUT', { intro: '<i>Lovely</i> to hear about your bakery.' }, auth());
+  assert.equal(edited.value.extraction.intro, 'Lovely to hear about your bakery.');
+  const before = new Set(fs.readdirSync(outbox));
+  assert.equal((await httpCall(`/api/quotes/${draft.id}/approve`, 'POST', {}, auth())).status, 200);
+  const mail = fs.readdirSync(outbox).filter(f => !before.has(f)).map(f => fs.readFileSync(path.join(outbox, f), 'utf8')).join('');
+  assert.match(mail, /Lovely to hear about your bakery\. Here is our quotation for/);
+  const brief = await httpCall(`/api/quotes/${draft.id}/brief`, 'POST', {}, auth());
+  assert.equal(brief.status, 400);
+  assert.match(brief.value.error, /AI is not connected/);
+});
+test('payment reminders are drafted for the admin, sent only on approval, and limited per day', async () => {
+  const outbox = path.join(scratch, 'outbox');
+  const q = (await httpCall('/api/inquiries', 'POST', { name: 'Reminder Client', email: 'reminder@desk.invalid', mode: 'catalog', items: [{ id: 'web_pages', qty: 2 }], autoSend: true }, auth())).value;
+  assert.equal((await httpCall(`/api/quotes/${q.id}/reminder-draft`, 'POST', {}, auth())).status, 400); // nothing invoiced yet
+  await httpCall(`/api/quotes/${q.id}/accept`, 'POST', {}, auth());
+  const before = new Set(fs.readdirSync(outbox));
+  const draft = await httpCall(`/api/quotes/${q.id}/reminder-draft`, 'POST', {}, auth());
+  assert.equal(draft.status, 200);
+  assert.equal(draft.value.ai, false);
+  const accepted = (await httpCall(`/api/quotes/${q.id}`, 'GET', undefined, auth())).value;
+  const due = accepted.schedule[0];
+  assert.match(draft.value.message, new RegExp(`₹${due.due.toLocaleString('en-IN')}`));
+  assert.equal(fs.readdirSync(outbox).filter(f => !before.has(f)).length, 0);            // a draft sends nothing
+  assert.equal((await httpCall(`/api/quotes/${q.id}/reminder-draft`, 'POST', {}, primaryAuth())).status, 403);
+  const sent = await httpCall(`/api/quotes/${q.id}/reminder`, 'POST', { subject: 'Friendly reminder', message: 'Edited by the admin: the advance is now due.\n\nThank you!' }, auth());
+  assert.equal(sent.status, 200);
+  assert.equal(sent.value.reminders.length, 1);
+  const mail = fs.readdirSync(outbox).filter(f => !before.has(f)).map(f => fs.readFileSync(path.join(outbox, f), 'utf8')).join('');
+  assert.match(mail, /Edited by the admin: the advance is now due\./);
+  assert.match(mail, new RegExp(`Pay ₹${due.due.toLocaleString('en-IN')} by UPI`));
+  for (let i = 0; i < 2; i++) assert.equal((await httpCall(`/api/quotes/${q.id}/reminder`, 'POST', { subject: 'Again', message: 'Another gentle reminder about the advance.' }, auth())).status, 200);
+  assert.equal((await httpCall(`/api/quotes/${q.id}/reminder`, 'POST', { subject: 'Again', message: 'Another gentle reminder about the advance.' }, auth())).status, 429);
+});
+test('catalogue suggestions come from unmatched requests and add nothing until the admin saves', async () => {
+  const fixture = { id: 'unmatchedfixture', number: 'QT-FIXTURE', status: 'needs_review', createdAt: new Date().toISOString(), client: { name: 'F', email: '' },
+    text: 'x', extraction: { items: [], unmatched: ['Tally integration', 'tally integration', 'Barcode scanner'] }, pricing: { total: 0, lines: [] }, events: [] };
+  db.load().quotes.push(fixture);
+  db.save();
+  const catalogBefore = db.getRateCard().catalog.length;
+  try {
+    assert.equal((await httpCall('/api/admin/ai/catalog-suggestions', 'POST', {}, primaryAuth())).status, 403);
+    const out = await httpCall('/api/admin/ai/catalog-suggestions', 'POST', {}, auth());
+    assert.equal(out.status, 200);
+    assert.equal(out.value.ai, false);
+    const tally = out.value.suggestions.find(s => /tally/i.test(s.name));
+    assert.equal(tally.requests, 2);
+    assert.equal(tally.devHours, 0);                                                     // hours are the admin's call without AI
+    assert.equal(db.getRateCard().catalog.length, catalogBefore);
+  } finally {
+    db.load().quotes = db.load().quotes.filter(x => x.id !== fixture.id);
+    db.save();
+  }
+});
 test('plain UPI QR created offline binds expected amount to first milestone', () => {
   const code = `
     const assert = require('node:assert/strict');
