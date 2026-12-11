@@ -25,7 +25,7 @@ export function lineRows(p, { editable = false } = {}) {
 }
 
 export function totalBlock(p) {
-  return `<div class="total"><span class="lbl">Total payable<br>${p.totalHours} hours, about ${p.timelineWeeks} ${p.timelineWeeks === 1 ? 'week' : 'weeks'}</span><span class="fig">${inr(p.total)}</span></div>`;
+  return `<div class="total"><span class="lbl">Total payable</span><span class="fig">${inr(p.total)}</span></div>`;
 }
 
 export function sheet(q, rateCard, { animate = false, readOnly = false } = {}) {
@@ -53,6 +53,5 @@ export function sheet(q, rateCard, { animate = false, readOnly = false } = {}) {
     </div>` : ''}
     ${lineRows(p, { editable })}
     ${totalBlock(p)}
-    <p class="terms">Complexity ${esc(p.complexity)} at ×${p.multiplier}${p.urgency === 'rush' ? ', rush delivery' : ''}. Payment 40% advance, 40% on beta, 20% on go-live. Valid 15 days.</p>
   </article>`;
 }
