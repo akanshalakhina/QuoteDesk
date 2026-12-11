@@ -118,6 +118,7 @@ async function sendQuote(q, by, base) {
   if (by === 'auto' && aboveCeiling(q)) throw bad(archiveReason);
   const chk = await checkEmail(q.client.email);
   if (!chk.ok) throw bad(chk.reason);
+  if (!q.sentAt) q.terms = pay.currentTerms(db.getRateCard()); // the terms the client is shown are the terms that apply
   q.sendCount = (q.sendCount || 0) + 1;
   q.delivery = await invoice.sendQuoteEmail(q, clientLinks(q, base));
   q.status = 'sent';
@@ -166,6 +167,7 @@ async function createQuote(body, base, accountKey = null) {
     kind: kindOf(extraction.source),
     text,
     extraction,
+    terms: pay.currentTerms(rc),
     events: [],
     processingMs: 0,
   };
@@ -254,6 +256,14 @@ function updateRateCard(body) {
   if (body.autoSend) {
     if (body.autoSend.minConfidence != null) { const c = num(body.autoSend.minConfidence, 'Confidence'); if (c > 1) throw bad('Confidence must be between 0 and 1'); rc.autoSend.minConfidence = c; }
     if (body.autoSend.maxTotal != null) rc.autoSend.maxTotal = num(body.autoSend.maxTotal, 'Auto-send limit', 1e9);
+  }
+  if (body.terms) rc.terms = pay.validateTerms(body.terms);
+  if (body.team) {
+    const people = num(body.team.people ?? rc.team.people, 'Team size', 200);
+    const hoursPerDay = num(body.team.hoursPerDay ?? rc.team.hoursPerDay, 'Working hours per day', 16);
+    if (!Number.isInteger(people) || people < 1) throw bad('Team size must be a whole number of people');
+    if (hoursPerDay < 1) throw bad('Working hours per day must be at least 1');
+    rc.team = { ...rc.team, people, hoursPerDay };
   }
   if (body.catalog) {
     if (!Array.isArray(body.catalog) || !body.catalog.length) throw bad('The catalog needs at least one item');

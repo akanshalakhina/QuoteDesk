@@ -742,6 +742,41 @@ test('rate card refuses absurd numbers and cleans catalogue text', async () => {
     assert.doesNotMatch(JSON.stringify(saved.value.catalog[0]), /[<>]/);
   } finally { db.saveRateCard(original); }
 });
+test('billing terms come from Admin, apply to new quotations only, and must add up to 100%', async () => {
+  const original = structuredClone(db.getRateCard());
+  const quote = body => httpCall('/api/inquiries', 'POST', { mode: 'catalog', items: [{ id: 'web_pages', qty: 1 }], autoSend: true, ...body }, auth());
+  try {
+    const before = await quote({ name: 'Old terms', email: 'oldterms@desk.invalid' });
+    assert.equal(before.value.status, 'sent');
+    for (const terms of [
+      { milestones: [{ label: 'Advance', pct: 60 }, { label: 'Rest', pct: 30 }] },
+      { milestones: [] },
+      { milestones: [{ label: '', pct: 100 }] },
+      { milestones: [{ label: 'All', pct: 100 }], kickoffDays: 99 },
+      { milestones: [1, 2, 3, 4, 5].map(i => ({ label: `M${i}`, pct: 20 })) },
+    ]) assert.equal((await httpCall('/api/ratecard', 'PUT', { terms }, auth())).status, 400, JSON.stringify(terms));
+    assert.equal((await httpCall('/api/ratecard', 'PUT', { team: { people: 0 } }, auth())).status, 400);
+    const saved = await httpCall('/api/ratecard', 'PUT', {
+      terms: { milestones: [{ label: 'Booking', pct: 50, when: 'To reserve the slot' }, { label: 'Handover', pct: 50, when: 'On handover' }], kickoffDays: 3 },
+      team: { people: 1, hoursPerDay: 2 },
+    }, auth());
+    assert.equal(saved.status, 200);
+    assert.equal((await httpCall('/api/ratecard', 'PUT', { terms: saved.value.terms }, primaryAuth())).status, 403); // read-only team cannot change them
+    const after = await quote({ name: 'New terms', email: 'newterms@desk.invalid' });
+    for (const q of [before.value, after.value]) assert.equal((await httpCall(`/api/quotes/${q.id}/accept`, 'POST', {}, auth())).status, 200);
+    const oldQ = (await httpCall(`/api/quotes/${before.value.id}`, 'GET', undefined, auth())).value;
+    const newQ = (await httpCall(`/api/quotes/${after.value.id}`, 'GET', undefined, auth())).value;
+    assert.deepEqual(oldQ.schedule.map(m => m.pct), [40, 40, 20]);                // already sent: keeps its terms
+    assert.deepEqual(newQ.schedule.map(m => [m.label, m.pct]), [['Booking', 50], ['Handover', 50]]);
+    assert.equal(newQ.schedule.reduce((s, m) => s + m.amount, 0), newQ.pricing.total);
+    assert.ok(newQ.pricing.timelineWeeks > oldQ.pricing.timelineWeeks);           // 1 person at 2 h/day is slower
+    const doc = (await httpCall(`/api/quotes/${after.value.id}/invoice`, 'GET', undefined, auth())).value;
+    assert.match(doc, /Payment terms: 50% booking, 50% handover/);
+    const mail = fs.readFileSync(path.join(scratch, 'outbox', newQ.invoiceDelivery.file), 'utf8');
+    assert.match(mail, /booking by UPI/);
+    assert.doesNotMatch(mail, /40%/);
+  } finally { db.saveRateCard(original); }
+});
 test('plain UPI QR created offline binds expected amount to first milestone', () => {
   const code = `
     const assert = require('node:assert/strict');

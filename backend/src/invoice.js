@@ -3,6 +3,17 @@
 const fs = require('fs');
 const path = require('path');
 const { DATA_DIR } = require('./db');
+const payments = require('./payments');
+
+// Wording built from the quote's own billing terms (Admin → Payments), never hard-coded.
+const lower = (s) => String(s || '').replace(/^./, (m) => m.toLowerCase());
+const termsLine = (q) => payments.termsOf(q).milestones.map((m) => `${m.pct}% ${lower(m.label)}`).join(', ');
+const firstDue = (q) => payments.schedule(q)[0];
+const kickoffText = (q) => {
+  const n = payments.termsOf(q).kickoffDays ?? 1;
+  const first = lower(firstDue(q).label);
+  return n === 0 ? `On the day the ${first} is received` : `Within ${n} working day${n === 1 ? '' : 's'} of the ${first}`;
+};
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
@@ -60,7 +71,7 @@ ${q.extraction.summary ? `<p class=muted>${esc(q.extraction.summary)}</p>` : ''}
 ${gstRows}
 <tr class=tot><td colspan=3>${isTax ? 'Invoice total' : 'Total payable'}</td><td class=n>${inr(p.total)}</td></tr>${payRows}</tbody></table>
 <p class=muted>Estimated effort ${p.totalHours} hours · delivery in about ${p.timelineWeeks} week(s) · complexity: ${esc(p.complexity)}.<br>
-Payment terms: 40% advance, 40% on beta, 20% on go-live.${isTax ? ' GST split assumes an intra-state supply; inter-state clients are billed IGST.' : ' This quotation becomes a tax invoice on acceptance.'}</p>
+Payment terms: ${esc(termsLine(q))}.${isTax ? ' GST split assumes an intra-state supply; inter-state clients are billed IGST.' : ' This quotation becomes a tax invoice on acceptance.'}</p>
 ${(q.payments || []).length ? `<table><thead><tr><th>Payment received</th><th>Mode</th><th>Transaction ID</th><th class=n>Amount</th></tr></thead><tbody>${q.payments.map((x) => `<tr><td>${new Date(x.at).toLocaleDateString('en-IN')}</td><td>${esc(x.mode || '')}</td><td>${esc(x.ref || '—')}</td><td class=n>${inr(x.amount)}</td></tr>`).join('')}</tbody></table>` : ''}
 <p>${isTax && links.pay && p.total - paid > 0 ? `<a href="${esc(links.pay)}" style="display:inline-block;padding:8px 16px;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;margin-right:8px">Pay online by UPI</a>` : ''}<button id=print>Print or save as PDF</button></p>
 <script>document.getElementById('print').onclick = () => print();</script></body></html>`;
@@ -166,10 +177,9 @@ ${gst}
 }
 
 function paySchedule(q, { highlightFirst } = {}) {
-  const t = q.pricing.total, a = Math.round(t * 0.4), b = Math.round(t * 0.4), c = t - a - b;
   const row = (k, when, v, hi) => `<tr><td style="padding:10px 0;border-bottom:1px solid ${LINE};font-size:14px"><b style="color:${hi ? BLUE : INK}">${k}</b> <span style="color:${MUTE}">· ${when}</span></td><td style="padding:10px 0;border-bottom:1px solid ${LINE};font-size:14px;text-align:right;white-space:nowrap;font-weight:${hi ? 700 : 400};color:${hi ? BLUE : INK}">${inr(v)}</td></tr>`;
   return `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse">
-${row('40% advance', highlightFirst ? 'due now, to start work' : 'to start work', a, highlightFirst)}${row('40%', 'when the beta is ready for your review', b)}${row('20%', 'on go-live', c)}</table>`;
+${payments.schedule(q).map((m, i) => row(`${m.pct}% ${esc(lower(m.label))}`, esc(lower((i === 0 && highlightFirst ? 'Due now, ' : '') + (m.when || ''))) || '&nbsp;', m.amount, i === 0 && highlightFirst)).join('')}</table>`;
 }
 
 const steps = (items) => `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">${items.map((t, i) =>
@@ -215,11 +225,11 @@ ${section('What happens next', steps(['Check the scope and price above.', 'Press
 }
 
 function invoiceEmail(q, links) {
-  const p = q.pricing, c = q.client, adv = Math.round(p.total * 0.4);
+  const p = q.pricing, c = q.client, due = firstDue(q), adv = due.amount;
   const body = `
 <tr><td style="padding:28px 32px 0">
 <p style="font-size:15px;margin:0 0 6px">Hi ${plain(c.name.split(' ')[0] || c.name)},</p>
-<p style="font-size:15px;line-height:1.6;margin:0;color:#374151">Thank you for accepting quotation ${esc(q.number)} for <b style="color:${INK}">${esc(headline(q))}</b>. Your tax invoice is below. We will start as soon as the advance is received.</p>
+<p style="font-size:15px;line-height:1.6;margin:0;color:#374151">Thank you for accepting quotation ${esc(q.number)} for <b style="color:${INK}">${esc(headline(q))}</b>. Your tax invoice is below. We will start as soon as the ${esc(lower(due.label))} is received.</p>
 </td></tr>
 <tr><td style="padding:20px 32px 0">${facts([['Invoice date', fmtDate(q.acceptedAt)], ['Invoice total', inr(p.total)], ['Due now', inr(adv)]])}</td></tr>
 <tr><td style="padding:24px 32px 0"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>
@@ -228,10 +238,10 @@ function invoiceEmail(q, links) {
 </tr></table></td></tr>
 ${section('Invoice details', scopeTable(q, { tax: true }))}
 ${section('Payment schedule', paySchedule(q, { highlightFirst: true }))}
-<tr><td style="padding:24px 32px 32px">${links.pay ? `${btn(links.pay, `Pay ${inr(adv)} advance by UPI`, true)}&nbsp;&nbsp;${btn(links.view, 'View or download invoice')}
+<tr><td style="padding:24px 32px 32px">${links.pay ? `${btn(links.pay, `Pay ${inr(adv)} ${lower(due.label)} by UPI`, true)}&nbsp;&nbsp;${btn(links.view, 'View or download invoice')}
 <div style="font-size:12px;color:${MUTE};margin-top:14px;line-height:1.5">The pay button opens a UPI QR made just for this invoice. Each QR works for 10 minutes; you can make a new one any time.</div>` : btn(links.view, 'View or download invoice', true)}
 <div style="font-size:12px;color:${MUTE};margin-top:14px;line-height:1.5">GST is split as CGST and SGST for an intra-state supply; inter-state clients are billed IGST. Keep this email for your records.</div></td></tr>`;
-  return wrap({ kind: 'Tax invoice', number: q.invoiceNumber, preheader: `Tax invoice ${q.invoiceNumber}: ${inr(p.total)}. Advance due now ${inr(adv)}.`, body });
+  return wrap({ kind: 'Tax invoice', number: q.invoiceNumber, preheader: `Tax invoice ${q.invoiceNumber}: ${inr(p.total)}. ${due.label} due now ${inr(adv)}.`, body });
 }
 
 const sendQuoteEmail = (q, links) => deliver({ to: q.client.email, subject: `Your quotation for ${headline(q).replace(/^./, (m) => m.toLowerCase())} · ${q.number}`, html: quoteEmail(q, links), tag: `${q.number}-${q.id}-quote-${q.sendCount || 1}` });
@@ -275,29 +285,30 @@ function confirmPage(q, view) {
   const valid = fmtDate(new Date(q.createdAt).getTime() + 15 * 864e5);
   return clientPage(`Quotation ${q.number}`, `<div class=card>
 <h1>Hi ${first}, please confirm your quotation</h1><p class=muted>${esc(headline(q))}</p>
-<div class=facts><div><small>Total incl. GST</small><b class=hi>${inr(p.total)}</b></div><div><small>Delivery</small><b>~${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}</b></div><div><small>Advance to start</small><b>${inr(Math.round(p.total * 0.4))}</b></div></div>
+<div class=facts><div><small>Total incl. GST</small><b class=hi>${inr(p.total)}</b></div><div><small>Delivery</small><b>~${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}</b></div><div><small>${esc(firstDue(q).label)} to start</small><b>${inr(firstDue(q).amount)}</b></div></div>
 <h2>What you are accepting</h2>${compactItems(q, 'Total payable')}
 <form method=post style="margin-top:20px"><button class=b type=submit>Accept quotation</button><a class="b b2" href="${esc(view)}">View full quotation</a></form>
-<p class=note>Accepting creates your GST tax invoice and emails it to ${esc(q.client.email)}. Payment terms: 40% advance, 40% on beta, 20% on go-live. Valid till ${valid}.</p></div>`);
+<p class=note>Accepting creates your GST tax invoice and emails it to ${esc(q.client.email)}. Payment terms: ${esc(termsLine(q))}. Valid till ${valid}.</p></div>`);
 }
 
 // After accepting: confirmation, the invoice, what to pay now and what happens next
 function acceptedPage(q, view, pay) {
-  const p = q.pricing, first = plain(q.client.name.split(' ')[0] || q.client.name), adv = Math.round(p.total * 0.4);
+  const p = q.pricing, first = plain(q.client.name.split(' ')[0] || q.client.name), due = firstDue(q), adv = due.amount;
+  const later = payments.schedule(q).slice(1);
   const mailed = q.invoiceDelivery && !q.invoiceDelivery.error;
   const reply = COMPANY.email ? `<a class="b b2" href="mailto:${esc(COMPANY.email)}?subject=${encodeURIComponent(`Invoice ${q.invoiceNumber}`)}">Contact us</a>` : '';
   return clientPage(`Invoice ${q.invoiceNumber}`, `<div class=card>
 <div class=ok>✓</div><h1>Thank you, ${first}! Your project is confirmed.</h1>
 <p class=muted>You accepted quotation ${esc(q.number)} for ${esc(headline(q).replace(/^./, (m) => m.toLowerCase()))}.</p>
-<div class=facts><div><small>Tax invoice</small><b>${esc(q.invoiceNumber)}</b></div><div><small>Invoice total</small><b>${inr(p.total)}</b></div><div><small>Advance due now</small><b class=hi>${inr(adv)}</b></div></div>
-${pay && p.total - (q.paidAmount || 0) > 0 ? `<a class=b href="${esc(pay)}">Pay advance by UPI</a><a class="b b2" href="${esc(view)}">View or download invoice</a>` : `<a class=b href="${esc(view)}">View or download invoice</a>`}${reply}
+<div class=facts><div><small>Tax invoice</small><b>${esc(q.invoiceNumber)}</b></div><div><small>Invoice total</small><b>${inr(p.total)}</b></div><div><small>${esc(due.label)} due now</small><b class=hi>${inr(adv)}</b></div></div>
+${pay && p.total - (q.paidAmount || 0) > 0 ? `<a class=b href="${esc(pay)}">Pay ${esc(lower(due.label))} by UPI</a><a class="b b2" href="${esc(view)}">View or download invoice</a>` : `<a class=b href="${esc(view)}">View or download invoice</a>`}${reply}
 </div>
 <div class=card><h2>What happens next</h2><ol class=steps>
 <li class=done><b>Quotation accepted</b><span class=muted>${fmtDate(q.acceptedAt)}</span></li>
 <li class=${mailed ? 'done' : ''}><b>${mailed ? 'Tax invoice emailed' : 'Tax invoice on its way'}</b><span class=muted>${mailed ? `Sent to ${esc(q.client.email)}. Not in your inbox? Check spam or promotions.` : `We will email it to ${esc(q.client.email)} shortly.`}</span></li>
-<li class=${(q.paidAmount || 0) >= adv ? 'done' : ''}><b>${(q.paidAmount || 0) >= adv ? `Advance received: ${inr(adv)}` : `Pay the 40% advance: ${inr(adv)}`}</b><span class=muted>${(q.paidAmount || 0) >= adv ? 'Thank you. We have received your advance.' : 'Scan the UPI QR on the payment page with any UPI app (GPay, PhonePe, Paytm, BHIM).'}</span></li>
-<li><b>Kick-off call</b><span class=muted>Within one working day of the advance, to plan screens, content and timelines.</span></li>
-<li><b>Delivery in about ${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}</b><span class=muted>40% when the beta is ready for your review, 20% on go-live.</span></li>
+<li class=${(q.paidAmount || 0) >= adv ? 'done' : ''}><b>${(q.paidAmount || 0) >= adv ? `${esc(due.label)} received: ${inr(adv)}` : `Pay the ${due.pct}% ${esc(lower(due.label))}: ${inr(adv)}`}</b><span class=muted>${(q.paidAmount || 0) >= adv ? `Thank you. We have received your ${esc(lower(due.label))}.` : 'Scan the UPI QR on the payment page with any UPI app (GPay, PhonePe, Paytm, BHIM).'}</span></li>
+<li><b>Kick-off call</b><span class=muted>${esc(kickoffText(q))}, to plan screens, content and timelines.</span></li>
+<li><b>Delivery in about ${p.timelineWeeks} week${p.timelineWeeks > 1 ? 's' : ''}</b><span class=muted>${later.length ? esc(later.map((m) => `${m.pct}% ${lower(m.when || m.label)}`).join(', ')) + '.' : 'Paid in full upfront.'}</span></li>
 </ol></div>
 <div class=card><h2>Invoice summary</h2>${compactItems(q, 'Invoice total')}</div>`);
 }

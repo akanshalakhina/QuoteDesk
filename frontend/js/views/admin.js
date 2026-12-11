@@ -10,8 +10,39 @@ const withPassword = (title, fn) => openDialog({
   onSubmit: fd => fn(String(fd.get('current') || '')),
 });
 
-export async function admin(view, { sub }) {
-  let a = await api('/api/admin/settings');
+// Used until the admin saves their own billing terms.
+const DEFAULT_TERMS = { milestones: [
+  { key: 'advance', label: 'Advance', pct: 40, when: 'To start work' },
+  { key: 'beta', label: 'Beta', pct: 40, when: 'When the beta is ready for review' },
+  { key: 'golive', label: 'Go-live', pct: 20, when: 'On go-live' },
+], kickoffDays: 1 };
+
+function termsForm(rc) {
+  const terms = rc.terms?.milestones?.length ? rc.terms : DEFAULT_TERMS;
+  const rows = terms.milestones.map(m => ({ ...m }));
+  while (rows.length < 4) rows.push({ key: '', label: '', pct: '', when: '' });
+  const team = rc.team || { people: 3, hoursPerDay: 6 };
+  return `<form class="card" data-terms novalidate style="margin-top:16px">
+    <div class="setsec"><div><h3>Payment schedule</h3><p>How each invoice is split. Up to four milestones that add up to 100%. Leave a row empty to drop it. Changes apply to quotations sent from now on; ones already sent keep their terms.</p></div><div>
+      <div class="ms-row ms-head" aria-hidden="true"><span>Milestone</span><span>Share</span><span>When it is due</span></div>
+      ${rows.map((m, i) => `<div class="ms-row" data-ms="${i}" data-key="${esc(m.key || '')}">
+        <input class="in" name="label" value="${esc(m.label)}" maxlength="30" placeholder="${i ? `Milestone ${i + 1}` : 'Advance'}" aria-label="Milestone ${i + 1} name">
+        <div class="affix"><input class="in" name="pct" inputmode="numeric" value="${esc(m.pct)}" aria-label="Milestone ${i + 1} share in percent"><span>%</span></div>
+        <input class="in" name="when" value="${esc(m.when)}" maxlength="80" placeholder="For example: on go-live" aria-label="When milestone ${i + 1} is due"></div>`).join('')}
+      <p class="ms-sum" data-sum></p></div></div>
+    <div class="setsec"><div><h3>Kick-off</h3><p>Shown to the client after they accept: when the kick-off call happens.</p></div><div class="formgrid">
+      <label class="f"><span class="lbl">Kick-off call within</span><div class="affix"><input class="in" name="kickoffDays" inputmode="numeric" value="${esc(terms.kickoffDays ?? 1)}"><span>working days</span></div><span class="help">Counted from the first payment. 0 means the same day.</span></label>
+    </div></div>
+    <div class="setsec"><div><h3>Delivery estimate</h3><p>Weeks quoted to clients = total project hours ÷ (people × hours per day) ÷ 5 working days, rounded up, at least one week.</p></div><div class="formgrid">
+      <label class="f"><span class="lbl">People working on a project</span><input class="in" name="people" inputmode="numeric" value="${esc(team.people)}"></label>
+      <label class="f"><span class="lbl">Working hours per person per day</span><input class="in" name="hoursPerDay" inputmode="decimal" value="${esc(team.hoursPerDay)}"></label>
+      <p class="help" data-capacity style="grid-column:1/-1;margin:0"></p>
+    </div></div>
+    <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save billing terms</button></div></form>`;
+}
+
+export async function admin(view, { sub, setRateCard }) {
+  let [a, rc] = await Promise.all([api('/api/admin/settings'), api('/api/ratecard')]);
   const tab = ['payments', 'business', 'security'].includes(sub) ? sub : 'payments';
 
   function draw() {
@@ -25,7 +56,8 @@ export async function admin(view, { sub }) {
           <label class="f"><span class="lbl">Name shown to the payer</span><input class="in" name="payeeName" value="${esc(p.payeeName)}" placeholder="Your business name"></label>
           <label class="f"><span class="lbl">QR works for</span><div class="affix"><input class="in" name="qrMinutes" inputmode="numeric" value="${esc(p.qrMinutes)}"><span>minutes</span></div><span class="help">After this the QR cancels itself and the client makes a new one</span></label>
         </div></div>
-        <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save payment settings</button></div></form>`;
+        <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save payment settings</button></div></form>
+        ${termsForm(rc)}`;
     } else if (tab === 'business') {
       const c = a.company;
       const f = (k, label, ph, help = '') => `<label class="f"><span class="lbl">${label}</span><input class="in" name="${k}" value="${esc(c[k])}" placeholder="${ph}">${help ? `<span class="help">${help}</span>` : ''}</label>`;
@@ -57,6 +89,36 @@ export async function admin(view, { sub }) {
   }
 
   function bind() {
+    const termsEl = $('[data-terms]', view);
+    if (termsEl) {
+      const rowsOf = () => [...termsEl.querySelectorAll('[data-ms]')].map(r => ({
+        key: r.dataset.key, label: r.querySelector('[name=label]').value.trim(),
+        pct: r.querySelector('[name=pct]').value.trim(), when: r.querySelector('[name=when]').value.trim(),
+      })).filter(m => m.label || m.pct);
+      const refresh = () => {
+        const total = rowsOf().reduce((s, m) => s + (Number(m.pct) || 0), 0);
+        const sum = $('[data-sum]', termsEl);
+        sum.textContent = total === 100 ? 'Adds up to 100%.' : `Adds up to ${total}%. It must be 100%.`;
+        sum.classList.toggle('bad', total !== 100);
+        const perDay = (Number(termsEl.people.value) || 0) * (Number(termsEl.hoursPerDay.value) || 0);
+        $('[data-capacity]', termsEl).textContent = perDay > 0 ? `The team delivers about ${perDay} hours a day, ${perDay * 5} hours a week.` : '';
+      };
+      termsEl.addEventListener('input', refresh);
+      refresh();
+      termsEl.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const milestones = rowsOf().map(m => ({ ...m, pct: Number(m.pct) }));
+        try {
+          rc = await api('/api/ratecard', { method: 'PUT', body: {
+            terms: { milestones, kickoffDays: Number(termsEl.kickoffDays.value) },
+            team: { people: Number(termsEl.people.value), hoursPerDay: Number(termsEl.hoursPerDay.value) },
+          } });
+          setRateCard?.(rc);
+          toast('Billing terms saved. New quotations use them.');
+          draw();
+        } catch (ex) { toast(ex.message, 'err'); }
+      });
+    }
     $('[data-members-save]', view)?.addEventListener('click', () => {
       const members = $('[data-members]', view).value.split(/[\n,]/).map(v => v.trim()).filter(Boolean);
       withPassword('Change Google workspace access?', async current => {

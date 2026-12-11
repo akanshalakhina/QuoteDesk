@@ -187,7 +187,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
       } else if (a === 'pay') {
         const balance = q.pricing.total - (q.paidAmount || 0);
         const next = (q.schedule || []).find((m) => m.status === 'due');
-        const suggest = next ? next.due : q.paidAmount ? balance : Math.min(balance, Math.round(q.pricing.total * 0.4));
+        const suggest = next ? next.due : q.paidAmount ? balance : Math.min(balance, Math.round(q.pricing.total * ((q.terms?.milestones?.[0]?.pct ?? 40) / 100)));
         openDialog({
           title: 'Record a payment',
           body: `<p>Pending ${inr(balance)}.${q.status === 'sent' ? ' Recording the advance also raises the tax invoice.' : ''}</p>

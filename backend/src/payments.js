@@ -25,10 +25,51 @@ function settings() {
 }
 const UPI_ID = /^[a-z0-9._-]{2,64}@[a-z][a-z0-9.-]{1,40}$/i;
 
-// 40% advance, 40% at beta, 20% at go-live; what is paid fills them in order
+// Billing terms: the payment milestones and the kick-off promise. The admin sets them in
+// Admin → Payments (stored with the rate card). Each quote keeps a copy from when it was
+// sent, so changing the terms never changes a quotation or invoice the client already has.
+const DEFAULT_TERMS = Object.freeze({
+  milestones: [
+    { key: 'advance', label: 'Advance', pct: 40, when: 'To start work' },
+    { key: 'beta', label: 'Beta', pct: 40, when: 'When the beta is ready for review' },
+    { key: 'golive', label: 'Go-live', pct: 20, when: 'On go-live' },
+  ],
+  kickoffDays: 1,
+});
+const termsOf = (q) => (q?.terms?.milestones?.length ? q.terms : DEFAULT_TERMS);
+const currentTerms = (rc) => structuredClone(rc?.terms?.milestones?.length ? rc.terms : DEFAULT_TERMS);
+const oneLine = (s, max) => String(s ?? '').replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().replace(/^[=+\-@|%]+/, '').trim().slice(0, max);
+function validateTerms(input) {
+  const rows = Array.isArray(input?.milestones) ? input.milestones : [];
+  if (rows.length < 1 || rows.length > 4) throw bad('Use between 1 and 4 payment milestones');
+  const used = new Set();
+  const milestones = rows.map((m, i) => {
+    const label = oneLine(m?.label, 30);
+    const pct = Number(m?.pct);
+    if (!label) throw bad(`Milestone ${i + 1} needs a name`);
+    if (!Number.isInteger(pct) || pct < 1 || pct > 100) throw bad(`${label}: use a whole percentage between 1 and 100`);
+    let key = /^[a-z]{2,12}$/.test(m?.key) ? m.key : `m${i + 1}`;
+    if (used.has(key)) key = `m${i + 1}`;
+    used.add(key);
+    return { key, label, pct, when: oneLine(m?.when, 80) };
+  });
+  const total = milestones.reduce((s, m) => s + m.pct, 0);
+  if (total !== 100) throw bad(`Milestones must add up to 100% (now ${total}%)`);
+  const kickoffDays = Number(input?.kickoffDays ?? DEFAULT_TERMS.kickoffDays);
+  if (!Number.isInteger(kickoffDays) || kickoffDays < 0 || kickoffDays > 30) throw bad('Kick-off must be between 0 and 30 working days');
+  return { milestones, kickoffDays };
+}
+
+// The quote's own milestones; what is paid fills them in order. Each amount is rounded and the
+// last milestone takes the remainder, so the parts always add up to the invoice total.
 function schedule(q) {
-  const t = q.pricing.total, a = Math.round(t * 0.4), b = Math.round(t * 0.4);
-  const parts = [['advance', 'Advance', 40, 'To start work', a], ['beta', 'Beta', 40, 'When the beta is ready for review', b], ['golive', 'Go-live', 20, 'On go-live', t - a - b]];
+  const t = q.pricing.total, ms = termsOf(q).milestones;
+  let assigned = 0;
+  const parts = ms.map((m, i) => {
+    const amount = i === ms.length - 1 ? t - assigned : Math.round(t * m.pct / 100);
+    assigned += amount;
+    return [m.key, m.label, m.pct, m.when, amount];
+  });
   let left = q.paidAmount || 0, foundDue = false;
   return parts.map(([key, label, pct, when, amount]) => {
     const paid = Math.min(amount, Math.max(0, left));
@@ -206,4 +247,4 @@ async function razorpayWebhook(raw, headers) {
   return { ok: true, invoice: q.invoiceNumber, amount };
 }
 
-module.exports = { settings, schedule, nextDue, balanceOf, refresh, recordPayment, createRequest, view, claim, verifyClaim, razorpayWebhook, gateway, MODES, UPI_ID, normUtr, utrTaken };
+module.exports = { DEFAULT_TERMS, termsOf, currentTerms, validateTerms, settings, schedule, nextDue, balanceOf, refresh, recordPayment, createRequest, view, claim, verifyClaim, razorpayWebhook, gateway, MODES, UPI_ID, normUtr, utrTaken };
