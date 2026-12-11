@@ -95,21 +95,6 @@ export function newQuote(view, { rateCard }) {
     if (row) { row.classList.add('on'); $('input[type=checkbox]', row).checked = true; $('input[type=number]', row).value = qty; }
   }
 
-  const explainer = () => `
-    <section class="card">
-      <h2>What happens when you press Create</h2>
-      <div class="lanes-ex">
-        <div class="l"><b>1</b><span>Exact cache<small>Has this exact brief been quoted before</small></span><span class="c">₹0</span></div>
-        <div class="l"><b>2</b><span>Similar past quote<small>82% or closer match, quantities re-read from this message</small></span><span class="c">₹0</span></div>
-        <div class="l paid"><b>3</b><span>AI on a cache miss<small>Reads the brief against the catalog; never sets prices</small></span><span class="c">If connected</span></div>
-        <div class="l"><b>4</b><span>Keyword rules<small>Fallback when AI is unavailable</small></span><span class="c">₹0</span></div>
-      </div>
-      <div class="gate"><b style="color:var(--ink);font-weight:500">Then the price engine and the safety check</b>
-        <ul><li>Hours × role rate × complexity, plus PM, QA, buffer and ${rc.gstPercent}% GST</li>
-        <li>Confident, ${inr(Math.min(200000, rc.autoSend.maxTotal))} or less and email given: sent in seconds</li>
-        <li>Otherwise: a draft on the Review desk with a 60 minute countdown</li></ul></div>
-    </section>`;
-
   const picks = () => $$('.pick.on', view).map((r) => ({ id: r.dataset.pick, qty: Math.max(1, parseInt($('input[type=number]', r).value, 10) || 1) }));
 
   let estTimer, estSeq = 0;
@@ -134,7 +119,9 @@ export function newQuote(view, { rateCard }) {
     $$('[data-mode]', view).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === m)));
     $('[data-pane=message]', view).hidden = m !== 'message';
     $('[data-pane=catalog]', view).hidden = m !== 'catalog';
-    if (m === 'message') side.innerHTML = explainer(); else estimate();
+    // A pasted message has nothing to estimate yet: the form uses the full width.
+    $('.cols-new', view).classList.toggle('solo', m === 'message');
+    if (m === 'message') side.replaceChildren(); else estimate();
   }
   setMode(draft.mode);
 

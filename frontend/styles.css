@@ -538,3 +538,4 @@ dialog[open]{animation:dlg .2s var(--ease)}
 .record-context .kv dd.trunc{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;overflow-wrap:normal}
 .actions .ghostbtn.sm{height:32px;justify-content:center;font-size:13px}
 @media(max-width:640px){.health li{font-size:12px;padding:5px 10px}.setup-bar{display:none}.setup-steps li{grid-template-columns:24px minmax(0,1fr)}.setup-steps li>:last-child{grid-column:2;justify-self:start}}
+.cols-new.solo{grid-template-columns:minmax(0,880px)}.cols-new.solo>[data-side]{display:none}
