@@ -1,14 +1,111 @@
+import { remember, recall } from '../session.js';
 // Admin panel: payment (UPI) settings, business details and security.
 // Sensitive changes require the current administrator password.
-import { api, esc, I, toast, openDialog, fmtDateTime, $ } from '../ui.js';
+import { bindOwner, ownerCard, bindServiceSetup, serviceSetup } from '../business.js';
+import { quickAdd } from './newquote.js';
+import { pack, verifyArchive } from '../backup.js';
+import { api, esc, I, inr, bankAmount, toast, openDialog, KEEP_DIALOG_OPEN, fmtDateTime, $ } from '../ui.js';
 
-const AUDIT = { login: 'Signed in', login_failed: 'Failed sign-in', logout: 'Signed out', upi: 'Payment settings', settings: 'Business details', password: 'Password', delete: 'Deleted', '2fa_enrolled': 'Two-factor on', admin_created: 'Admin created' };
+const AUDIT = { finance: 'Financial activity', mail: 'Email delivery', export: 'History export', backup: 'Business export', recovery: 'Password recovery', login: 'Signed in', login_failed: 'Failed sign-in', logout: 'Signed out', upi: 'Payment settings', settings: 'Business details', password: 'Password', delete: 'Deleted', '2fa_enrolled': 'Two-factor on', admin_created: 'Admin created' };
 
-const withPassword = (title, fn) => openDialog({
-  title, confirm: 'Confirm change',
-  body: `<label class="f"><span class="lbl">Confirm admin password</span><input class="in" type="password" name="current" autocomplete="current-password" required></label>`,
-  onSubmit: fd => fn(String(fd.get('current') || '')),
-});
+function downloadFile(file) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(file);
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 3000);
+}
+async function shareBackup(file) {
+  // Sharing needs a new, explicit user gesture after encryption has finished.
+  if (navigator.canShare?.({ files: [file] })) {
+    await navigator.share({ title: 'Encrypted QuoteDesk backup', files: [file] });
+    return;
+  }
+  if (window.showSaveFilePicker) {
+    const handle = await window.showSaveFilePicker({ suggestedName: file.name });
+    const writer = await handle.createWritable();
+    await writer.write(file);
+    await writer.close();
+    return;
+  }
+  downloadFile(file);
+  toast('File downloaded. Move it to your private Drive or Files folder.');
+}
+async function encodeBackup(file) {
+  if (file.size > 2100000) throw new Error('Database copies are limited to 2.1 MB. Choose a device download instead.');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let data = '';
+  for (let i = 0; i < bytes.length; i += 16384) {
+    data += String.fromCharCode(...bytes.subarray(i, i + 16384));
+  }
+  return btoa(data);
+}
+
+function integerOptions(from, to, selected) {
+  return Array.from({ length: to - from + 1 }, (_, i) => i + from)
+    .map(n => `<option value="${n}" ${n === selected ? 'selected' : ''}>${n}</option>`).join('');
+}
+
+// The raw recovery credential is generated and displayed in this browser only.
+// The server receives a digest to register, never the clear code in a response.
+export async function generateRecovery() {
+  if (!globalThis.crypto?.subtle) throw new Error('Use a secure browser connection to create a recovery code.');
+  const hex = bytes => Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
+  const raw = hex(crypto.getRandomValues(new Uint8Array(20)));
+  const input = new TextEncoder().encode(`qd-recovery:${raw}`);
+  const verifier = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', input)));
+  return { display: raw.match(/.{5}/g).join('-'), verifier };
+}
+
+// Check the password once before requesting verification. The server binds
+// each one-use code to these exact changes and the active administrator.
+function confirmAdmin({ title, path, appRequired = false, fields = '', method = 'POST', values = {}, onDone, onClose }) {
+  openDialog({
+    title, confirm: 'Continue',
+    body: `<div class="fields" data-pending>${fields}
+      <label class="f">Current admin password<input class="in" type="password" name="current" autocomplete="current-password" required></label>
+      ${appRequired ? '<label class="f">Fresh authenticator code<input class="in" name="appCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>' : ''}
+    </div><div class="fields" data-verification hidden></div>`,
+    onSubmit: async (fd, form) => {
+      if (!form.reportValidity()) return KEEP_DIALOG_OPEN;
+      const data = Object.fromEntries(fd);
+      if ('repeat' in data && data.next !== data.repeat) throw new Error('The new passwords must match.');
+      delete data.repeat;
+      const result = await api(path, { method, body: { ...values, ...data } });
+      const dialog = form.closest('dialog');
+      if (!form.isConnected || !dialog?.open) return KEEP_DIALOG_OPEN;
+      if (result.step === 'email-otp' || result.step === 'new-email-otp') {
+        const changed = result.step === 'new-email-otp';
+        const section = $('[data-verification]', form);
+        const password = form.elements.namedItem('current');
+        password.value = '';
+        password.disabled = true;
+        const app = form.elements.namedItem('appCode');
+        if (app) { app.value = ''; app.disabled = true; }
+        $('[data-pending]', form).hidden = true;
+        section.hidden = false;
+        section.innerHTML = `<p>Enter the code sent to ${changed ? 'your new email address' : 'your registered admin inbox'}. It expires in five minutes.</p>
+          <label class="f">Email code<input class="in mono" type="text" name="${changed ? 'addressCode' : 'code'}" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+          <p class="help">To change the details or request a new code, cancel and start again after a minute.</p>`;
+        $('[data-ok]', form).textContent = 'Verify';
+        $('input', section).focus();
+        return KEEP_DIALOG_OPEN;
+      }
+      if (!result.ok && !result.security) throw new Error('Could not confirm this change. Refresh before trying again.');
+      form.reset();
+      if (result.notified === false) toast('Change saved. We could not send a security notice.', 'err');
+      await onDone(result);
+    },
+  });
+  const dialog = $('#dlg');
+  const form = $('form', dialog);
+  dialog.addEventListener('close', () => {
+    form.reset();
+    form.onsubmit = null;
+    if (form.isConnected) form.remove();
+    onClose?.();
+  }, { once: true });
+}
 
 // Used until the admin saves their own billing terms.
 const DEFAULT_TERMS = { milestones: [
@@ -22,7 +119,7 @@ function termsForm(rc) {
   const rows = terms.milestones.map(m => ({ ...m }));
   while (rows.length < 4) rows.push({ key: '', label: '', pct: '', when: '' });
   const team = rc.team || { people: 3, hoursPerDay: 6 };
-  return `<form class="card" data-terms novalidate style="margin-top:16px">
+  return `<form class="u-mt-16px card" data-terms novalidate>
     <div class="setsec"><div><h3>Payment schedule</h3><p>How each invoice is split. Up to four milestones that add up to 100%. Leave a row empty to drop it. Changes apply to quotations sent from now on; ones already sent keep their terms.</p></div><div>
       <div class="ms-row ms-head" aria-hidden="true"><span>Milestone</span><span>Share</span><span>When it is due</span></div>
       ${rows.map((m, i) => `<div class="ms-row" data-ms="${i}" data-key="${esc(m.key || '')}">
@@ -31,30 +128,144 @@ function termsForm(rc) {
         <input class="in" name="when" value="${esc(m.when)}" maxlength="80" placeholder="For example: on go-live" aria-label="When milestone ${i + 1} is due"></div>`).join('')}
       <p class="ms-sum" data-sum></p></div></div>
     <div class="setsec"><div><h3>Kick-off</h3><p>Shown to the client after they accept: when the kick-off call happens.</p></div><div class="formgrid">
-      <label class="f"><span class="lbl">Kick-off call within</span><div class="affix"><input class="in" name="kickoffDays" inputmode="numeric" value="${esc(terms.kickoffDays ?? 1)}"><span>working days</span></div><span class="help">Counted from the first payment. 0 means the same day.</span></label>
+      <label class="f"><span class="lbl">Kick-off call within</span><div class="affix"><select class="in" name="kickoffDays">${integerOptions(0, 30, terms.kickoffDays ?? 1)}</select><span>working days</span></div><span class="help">Counted from the first payment. 0 means the same day.</span></label>
     </div></div>
     <div class="setsec"><div><h3>Delivery estimate</h3><p>Weeks quoted to clients = total project hours ÷ (people × hours per day) ÷ 5 working days, rounded up, at least one week.</p></div><div class="formgrid">
-      <label class="f"><span class="lbl">People working on a project</span><input class="in" name="people" inputmode="numeric" value="${esc(team.people)}"></label>
+      <label class="f"><span class="lbl">People working on a project</span><select class="in" name="people">${integerOptions(1, 200, team.people)}</select></label>
       <label class="f"><span class="lbl">Working hours per person per day</span><input class="in" name="hoursPerDay" inputmode="decimal" value="${esc(team.hoursPerDay)}"></label>
-      <p class="help" data-capacity style="grid-column:1/-1;margin:0"></p>
+      <p class="u-gc-full_m-0 help" data-capacity></p>
     </div></div>
     <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save billing terms</button></div></form>`;
 }
 
+function teamOptions(view, google) {
+  const input = $('[data-members]', view);
+  const host = $('[data-staff-options]', view);
+  const editor = $('[data-staff-add]', view);
+  const person = editor.elements.namedItem('staff');
+  const choices = new Map(google.profiles.map(p => [p.email, p]));
+  const emails = () => [...new Set(input.value.toLowerCase().split(/[\n,]/).map(v => v.trim()).filter(v => v && v !== google.owner))];
+  function render() {
+    host.innerHTML = emails().slice(0, 50).map(email => {
+      const grant = choices.get(email);
+      const value = grant ? `${grant.scope}:${Number(grant.canDraft)}` : 'own:0';
+      return `<div class="staff-rule"><label class="f"><strong>${esc(email)}</strong>
+        <select class="in" data-staff-email="${esc(email)}">${[
+          ['own:0', 'Own submissions · read only'], ['own:1', 'Own submissions · create drafts'],
+          ['workspace:0', 'All records · read only'], ['workspace:1', 'All records · create drafts'],
+        ].map(([id, label]) => `<option value="${id}" ${id === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+        <label class="check"><input type="checkbox" data-invoices ${grant?.canSeeInvoices ? 'checked' : ''}> View invoices &amp; payments</label>
+        <button class="btn sm" type="button" data-remove-staff aria-label="Remove ${esc(email)}">Remove</button>
+        ${grant?.id ? `<small class="muted">Activity ID: ${esc(grant.id.slice(0, 8))}</small>` : ''}</div>`;
+    }).join('') || '<p class="muted">No additional staff yet. Add a team member to set their access.</p>';
+  }
+  input.oninput = render;
+  editor.onsubmit = event => {
+    event.preventDefault();
+    const email = person.value.trim().toLowerCase();
+    const list = emails();
+    if (!email || email === google.owner || list.includes(email)) return toast('Use a new staff email, not the owner address.', 'err');
+    if (list.length >= 50) return toast('Up to 50 staff members are supported.', 'err');
+    input.value = [...list, email].join('\n');
+    person.value = '';
+    render();
+    host.querySelector('.staff-rule:last-child select')?.focus();
+  };
+  function read(row) {
+    const select = $('select', row);
+    const [scope, create] = select.value.split(':');
+    const email = select.dataset.staffEmail;
+    return { ...choices.get(email), email, scope, canDraft: create === '1', canSeeInvoices: $('[data-invoices]', row).checked };
+  }
+  host.onchange = event => {
+    const grant = read(event.target.closest('.staff-rule'));
+    choices.set(grant.email, grant);
+  };
+  host.onclick = event => {
+    const button = event.target.closest('[data-remove-staff]');
+    if (!button) return;
+    const { email } = read(button.closest('.staff-rule'));
+    choices.delete(email);
+    input.value = emails().filter(item => item !== email).join('\n');
+    render();
+  };
+  render();
+  return () => ({ members: emails(), profiles: [...host.querySelectorAll('.staff-rule')].map(read) });
+}
+
+function transactions(data) {
+  if (!data.total) return '<p class="muted">No matching invoice or payment events.</p>';
+  return `<div class="scroll"><table class="list"><thead><tr><th>When</th><th>Document</th><th>Event</th><th>Source</th><th>Amount</th></tr></thead>
+    <tbody>${data.rows.map(row => `<tr><td>${esc(fmtDateTime(row.at))}</td>
+      <td><a href="/api/quotes/${encodeURIComponent(row.quoteId)}/invoice" target="_blank" rel="noopener">${esc(row.invoice)} ↗</a>
+      <br><a href="#quote-${encodeURIComponent(row.quoteId)}">${esc(row.number)}</a></td>
+      <td>${esc(row.event.replaceAll('-', ' '))}</td><td>${esc(row.actor)}</td><td>${bankAmount(row.amount)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+
+function accountPanel(a) {
+  return `<section class="card account-panel"><h2>Admin sessions</h2>
+    <p class="muted">Closing a page or signing out here does not cancel a payment on another screen. Password and sign-in email changes sign out other admins.</p>
+    ${a.devices.map(d => `<div class="account-event"><strong>${esc(d.label)} ${d.current ? '· This device' : ''}</strong>
+      <span>Signed in ${esc(fmtDateTime(d.signedIn))}</span><span>Last active ${esc(fmtDateTime(d.lastActive))}</span></div>`).join('')}
+    <h3>Account changes</h3>
+    ${a.notices.map(row => `<div class="account-event"><strong>${esc(row.text)}</strong><span>${esc(fmtDateTime(row.at))}</span>
+      <span>${row.device ? 'Session ' + esc(row.device) : 'Account recovery'}</span></div>`).join('') || '<p class="muted">No recent changes to sign-in, staff or payment details.</p>'}</section>`;
+}
+
+async function loadActivity(view, financial) {
+  const result = $('[data-activity-rows]', view);
+  const form = $('[data-activity-form]', view);
+  const section = financial ? 'transactionFilter' : 'auditFilter';
+  const saved = recall(section);
+  form.elements.namedItem('filter').value = saved?.query || '';
+  let version = 0;
+  async function page(n) {
+    const id = ++version;
+    const params = new URLSearchParams({ filter: form.elements.namedItem('filter').value, page: n });
+    try {
+      if (financial) params.set('view', 'transactions');
+      const data = await api('/api/admin/activity?' + params);
+      if (id !== version || !result.isConnected) return;
+      remember(section, { query: params.get('filter'), page: data.page });
+      result.innerHTML = `<div class="savebar"><span>${data.total} records · page ${data.page}</span><div>
+        <button type="button" data-prev class="btn sm" ${data.page <= 1 ? 'disabled' : ''}>Previous</button>
+        <button type="button" data-next class="btn sm" ${data.page * 40 >= data.total ? 'disabled' : ''}>Next</button></div></div>
+        ${financial ? transactions(data) : `<div class="scroll"><table class="list"><thead><tr><th>Completed</th><th>Action</th><th>Actor · session</th><th>Network</th><th>Outcome</th></tr></thead>
+        <tbody>${data.rows.map(row => `<tr><td>${esc(fmtDateTime(row.at))}<br><small>${Math.max(0, Date.parse(row.at) - Date.parse(row.started))} ms</small></td>
+        <td>${esc(row.action)}<br><small>${esc(row.record || '')}</small></td><td>${esc(row.actor)}</td><td>${esc(row.ip || '—')}</td><td>${esc(row.outcome)}</td></tr>`).join('')}</tbody></table></div>`}`;
+      $('[data-prev]', result).onclick = () => page(data.page - 1);
+      $('[data-next]', result).onclick = () => page(data.page + 1);
+    } catch (err) { result.textContent = err.message; }
+  }
+  form.onsubmit = e => { e.preventDefault(); page(1); };
+  await page(saved?.page || 1);
+}
+
 export async function admin(view, { sub, setRateCard }) {
   let [a, rc] = await Promise.all([api('/api/admin/settings'), api('/api/ratecard')]);
-  const tab = ['payments', 'business', 'security'].includes(sub) ? sub : 'payments';
+  const confirmChange = options => confirmAdmin({ ...options, appRequired: a.security.authenticator && options.path !== '/api/admin/test-delivery' });
+  const staticSetup = sub === 'business-static';
+  const tab = staticSetup ? 'business' : ['payments', 'business', 'workspace', 'transactions', 'security', 'activity'].includes(sub) ? sub : 'payments';
 
   function draw() {
-    const tabs = [['payments', 'Payments'], ['business', 'Business details'], ['security', 'Security']];
+    const tabs = [['payments', 'Payments'], ['business', 'Business details'], ['workspace', 'Workspace'], ['transactions', 'Transactions'], ['security', 'Security'], ['activity', 'Activity']];
+    const verified = a.security.emailOtp && a.security.mailReady;
+    const locked = verified ? '' : '<p class="notice info">Set up email verification to change the receiving account, staff access, password or sign-in email. A password alone is not enough.</p>';
     let inner = '';
     if (tab === 'payments') {
       const p = a.payment;
       inner = `<form class="card" data-form novalidate>
-        <div class="setsec"><div><h3>UPI for payment QR codes</h3><p>Every invoice gets its own QR for the exact amount due. Payments land in this UPI ID.</p></div><div class="formgrid">
-          <label class="f"><span class="lbl">UPI ID</span><input class="in mono" name="upiId" value="${esc(p.upiId)}" placeholder="business@okhdfcbank" autocomplete="off"><span class="help">${p.upiId ? 'Changing it requires your admin password' : 'Not set yet: clients cannot pay by QR until you add it'}</span></label>
-          <label class="f"><span class="lbl">Name shown to the payer</span><input class="in" name="payeeName" value="${esc(p.payeeName)}" placeholder="Your business name"></label>
-          <label class="f"><span class="lbl">QR works for</span><div class="affix"><input class="in" name="qrMinutes" inputmode="numeric" value="${esc(p.qrMinutes)}"><span>minutes</span></div><span class="help">After this the QR cancels itself and the client makes a new one</span></label>
+        ${locked}<div class="setsec"><div><h3>Payment QR codes</h3><p>${p.gateway === 'razorpay' ? 'Razorpay receives payments through your linked merchant account, not the UPI ID below. Extra captures: ' + (p.autoRefund ? 'automatic refund checks enabled.' : 'manual refund review.') : `Direct UPI · ${p.bankFeed ? 'Bank feed configured. Check unmatched credits manually.' : 'Manual bank verification. No connected bank feed.'} Expiry hides a QR, but saved copies may still work.`}</p></div><div class="formgrid">
+          <label class="f"><span class="lbl">UPI ID</span><input class="in mono" name="upiId" ${verified ? '' : 'readonly'} value="${esc(p.upiId)}" placeholder="business@okhdfcbank" autocomplete="off"><span class="help">${p.upiId ? `Changes apply to new codes only. ${p.pendingDirect} unresolved code(s) keep their original receiving account.` : 'Not set yet: clients cannot pay by QR until you add it'}</span></label>
+          <label class="f"><span class="lbl">Name shown to the payer</span><input class="in" name="payeeName" ${verified ? '' : 'readonly'} value="${esc(p.payeeName)}" placeholder="Your business name"></label>
+          <label class="f"><span class="lbl">QR display time</span><select class="in" name="qrSeconds">
+            ${p.gateway === 'upi' ? `<option value="30" ${p.qrSeconds === 30 ? 'selected' : ''}>30 seconds</option>` : ''}
+            ${Array.from({ length: 9 }, (_, i) => `<option value="${(i + 2) * 60}" ${p.qrMinutes === i + 2 ? 'selected' : ''}>${i + 2} minutes</option>`).join('')}
+          </select><span class="help">One code at a time. Check the last payment before issuing another.</span></label>
+          ${p.gateway === 'razorpay' ? `<label class="f"><span class="lbl">Extra captured payments on the same QR</span>
+            <select class="in" name="refundPolicy" ${verified ? '' : 'disabled'}><option value="review">Review in Razorpay</option>
+            <option value="verified" ${p.refundsConfigured ? '' : 'disabled'} ${p.autoRefund ? 'selected' : ''}>Refund verified duplicates only</option></select>
+            <span class="help">${p.refundsConfigured ? 'Only a later, fully verified charge can be refunded. The first payment stays booked.' : 'Requires merchant approval and server configuration. Extra charges stay in review.'}</span></label>` : ''}
         </div></div>
         <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save payment settings</button></div></form>
         ${termsForm(rc)}`;
@@ -62,33 +273,138 @@ export async function admin(view, { sub, setRateCard }) {
       const c = a.company;
       const f = (k, label, ph, help = '') => `<label class="f"><span class="lbl">${label}</span><input class="in" name="${k}" value="${esc(c[k])}" placeholder="${ph}">${help ? `<span class="help">${help}</span>` : ''}</label>`;
       inner = `<form class="card" data-form novalidate>
-        <div class="setsec"><div><h3>On every quotation, invoice and email</h3><p>Change these here any time. No developer needed.</p></div><div class="formgrid">
+        <div class="setsec"><div><h3>Your business details</h3><p>Printed on quotations and invoices. Set up your services below, then start billing without waiting for a client form.</p></div><div class="formgrid">
           ${f('name', 'Business name', 'Your company name')}${f('gstin', 'GSTIN', '27ABCDE1234F1Z5', '15 characters, printed on tax invoices')}
           ${f('email', 'Contact email', 'accounts@yourcompany.com', 'Client replies go here')}${f('phone', 'Phone', '+91 98765 43210')}
-          <label class="f" style="grid-column:1/-1"><span class="lbl">Address</span><input class="in" name="address" value="${esc(c.address)}" placeholder="Office address, city, PIN"></label>
+          <label class="u-gc-full f"><span class="lbl">Address</span><input class="in" name="address" value="${esc(c.address)}" placeholder="Office address, city, PIN"></label>
         </div></div>
-        <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save business details</button></div></form>`;
+        <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save business details</button></div></form>${serviceSetup(rc)}${ownerCard(a.owner)}`;
+    } else if (tab === 'workspace') {
+      inner = `<section class="card staff-panel"><h2>Workspace members</h2>
+        <p class="muted">Use separate Google sign-ins rather than sharing an admin password. Staff cannot send, set prices, manage accounts or record payments.</p>
+        <p>Workspace owner: <b>${esc(a.google.owner || a.security.email || 'Not set')}</b></p>
+        ${a.google.configured ? '' : '<p class="help">Google sign-in is not connected. Staff cannot sign in until the operator enables it.</p>'}
+        ${locked}
+        <form class="staff-add" data-staff-add><label class="f">Staff email<input class="in" name="staff" type="email" placeholder="team@example.in" maxlength="254" required></label>
+          <button type="submit" class="btn">+ Add staff</button></form>
+        <details><summary>Enter multiple email addresses</summary><label class="f">One per line<textarea class="in" data-members rows="3">${esc(a.google.members.join('\n'))}</textarea></label></details>
+        <div data-staff-options></div>
+        <div class="savebar"><span class="muted">Changes take effect after verification. New staff start with own records only.</span>
+          <button class="primary" type="button" data-members-save ${verified ? '' : 'disabled'}>Save team access</button></div></section>`;
+    } else if (tab === 'transactions') {
+      inner = `<section class="card"><h2>Transactions</h2>
+        <p class="muted">All recorded invoice, payment and return events, newest first. Only recorded payments count as receipts. A return entry does not send money.</p>
+        <form class="row2" data-activity-form><input class="in" type="search" name="filter" maxlength="64" aria-label="Search transactions" placeholder="Invoice, quote, source or event"><button class="btn">Search</button></form>
+        <div data-activity-rows aria-live="polite">Loading…</div></section>`;
+    } else if (tab === 'activity') {
+      inner = `<section class="card"><h2>Workspace activity · 30 days</h2>
+        <p class="muted">Saved changes, unsuccessful workspace edits and account actions, not page views. Session labels distinguish devices. Staff IDs appear under Workspace. Network addresses are masked.</p>
+        <form class="row2" data-activity-form><input class="in" type="search" name="filter" maxlength="64" aria-label="Filter activity" placeholder="Quote number, action or actor"><button type="submit" class="btn">Search</button></form>
+        <div data-activity-rows aria-live="polite">Loading…</div></section>`;
     } else if (tab === 'security') {
       const s = a.security;
-      inner = `<section class="card"><div class="setsec"><div><h3>Sign in</h3><p>${s.emailOtp ? 'Admin email and password, followed by an email code.' : 'Administrator email and password.'}</p></div><div>
+      const status = !s.emailOtp ? 'Off · non-production' : !s.mailReady ? 'Configuration incomplete' : 'Enabled';
+      const recoveryHint = s.recoverySet
+        ? `Your saved code expires ${esc(fmtDateTime(s.recoveryExpiresAt))}.`
+        : 'No active recovery code. Save one before you need it.';
+      inner = `<section class="card"><div class="setsec"><div><h3>Sign in</h3>
+          <p><strong>Email MFA: ${status}</strong></p>${locked}
+          <p>${s.emailOtp ? (s.mandatory ? 'Required for production.' : 'An email code follows your password.') : 'Password-only sign-in for testing.'}</p>
+          ${!s.mailReady ? '<p>Ask the owner to configure the Resend sender and API key.</p>' : ''}
+          ${s.deliveryCheckedAt ? `<p>Last test confirmed ${esc(fmtDateTime(s.deliveryCheckedAt))}</p>` : ''}
+          <button type="button" class="u-mt-12px btn sm" data-test-mail ${s.mailReady ? '' : 'disabled'}>Check email delivery</button>
+        </div><div>
           <dl class="kv"><dt>Admin email</dt><dd>${esc(s.email || '')}</dd>
-          <dt>Password changed</dt><dd>${s.passwordChangedAt ? esc(fmtDateTime(s.passwordChangedAt)) : '—'}</dd><dt>Signed-in devices</dt><dd>${s.activeSessions}</dd></dl>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px"><button class="btn" data-email>Change admin email</button><button class="btn" data-pw>Change password</button><button class="btn" data-all>${I.logout}Sign out everywhere</button></div></div></div>
+          <dt>Password changed</dt><dd>${s.passwordChangedAt ? esc(fmtDateTime(s.passwordChangedAt)) : '—'}</dd><dt>Active admin sessions</dt><dd>${s.activeSessions}</dd></dl>
+          <p class="muted">Admin access ends after 30 minutes of inactivity, after 12 hours, or when the linked account signs out, whichever comes first.</p>
+          <div class="u-d-flex_gap-8px_fw-wrap_mt-16px"><button class="btn" data-email ${verified ? '' : 'disabled'}>Change admin email</button><button class="btn" data-pw ${verified ? '' : 'disabled'}>Change password</button><button class="btn" data-all>${I.logout}Sign out all admin sessions</button></div></div></div>
         </section>
-        <section class="card" style="margin-top:16px"><h2>Google workspace access</h2>
-          <p class="muted">Approved accounts can read all invoices and payments. They cannot make changes without the administrator password.</p>
-          <p>Owner: ${esc(a.google.owner)}</p>
-          <label class="f">Additional approved emails (one per line)<textarea class="in" data-members rows="3">${esc(a.google.members.join('\n'))}</textarea></label>
-          <button class="btn" type="button" data-members-save>Save team access</button></section>
-        <section class="card" style="margin-top:16px"><h2>Security log</h2>${a.audit.length ? `<div class="scroll"><table class="list"><thead><tr><th>When</th><th>Event</th><th>Details</th><th>IP</th></tr></thead><tbody>
-          ${a.audit.map((x) => `<tr><td class="mono" style="white-space:nowrap">${esc(fmtDateTime(x.at))}</td><td>${x.type === 'login_failed' ? `<span style="color:var(--neg)">${esc(AUDIT[x.type])}</span>` : esc(AUDIT[x.type] || x.type)}</td><td class="muted">${esc(x.text)}</td><td class="mono muted">${esc(x.ip)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nothing yet.</p>'}</section>`;
+        <section class="u-mt-16px card"><h2>Forgot password &amp; recovery</h2>
+          ${s.emailOtp ? `<p class="muted">${recoveryHint} Keep it separate from your password. It works once: with your password if email is unavailable, or with an email code to reset a forgotten password.</p>
+            <button class="btn" data-create-backup ${s.mailReady ? '' : 'disabled'}>${s.recoverySet ? 'Replace' : 'Create'} recovery code</button>`
+            : '<p class="muted">Turn on email verification in this test environment to configure recovery.</p>'}
+          <div data-recovery-result role="status"></div></section>
+        <section class="u-mt-16px card"><h2>Authenticator app · ${s.authenticator ? 'Linked' : 'Optional'}</h2>
+          <p class="muted">${s.authenticator ? 'Use a fresh app code at sign-in and for sensitive changes. Lost your phone? Use recovery and your inbox to reset and re-link.' : !s.appAvailable ? 'Setup requires an encryption key on the server. Email verification remains independent.' : 'Save a recovery code first. An app code adds a check to password and email verification.'}</p>
+          <button type="button" class="btn" data-app-change ${s.appAvailable && s.mailReady && (s.authenticator || s.recoverySet) ? '' : 'disabled'}>${s.authenticator ? 'Unlink' : 'Link'} authenticator</button>
+          <div data-app-pending></div></section>
+        ${accountPanel(a)}
+        <section class="u-mt-16px card"><h2>Business email delivery</h2>
+          <p class="muted">${esc(a.deliveries.pending)} pending · ${esc(a.deliveries.due)} ready to retry</p>
+          <p class="help">Retry one due message using its original delivery reference. After three retries or 23 hours, check the provider before sending a new message. Sign-in codes are never queued.</p>
+          <div class="verify-b"><button type="button" class="btn" data-retry-mail ${a.deliveries.due ? '' : 'disabled'}>Retry next due email</button>
+          <button type="button" class="btn" data-refresh-mail>Refresh status</button></div>
+        </section>
+        <section class="u-mt-16px card"><h2>Financial activity</h2><a href="#admin-transactions">Browse all transactions →</a>
+          <p class="help">Recent invoice, payment and refund events. Reconciliation events are not additional revenue.</p>
+          ${a.financialHistory.length ? `<div class="scroll"><table class="list"><thead><tr><th>When</th><th>Invoice</th><th>Activity</th><th>Source</th><th>Amount</th></tr></thead>
+            <tbody>${a.financialHistory.map(row => `<tr><td>${esc(fmtDateTime(row.at))}</td><td>${esc(row.invoice)}</td><td>${esc(row.event.replaceAll('-', ' '))}</td><td>${esc(row.actor)}</td><td class="num">${Number.isInteger(row.amount) ? inr(row.amount) : bankAmount(row.amount)}</td></tr>`).join('')}</tbody></table></div>`
+            : '<p class="muted">New financial events will appear here.</p>'}
+        </section>
+        <section class="u-mt-16px card"><h2>Business backup</h2>
+          <p class="muted">Save an encrypted copy of client details, rate card, quotations, invoices and payments. No sign-in data or payment links. Use managed database backups for full recovery.</p>
+          ${a.archiveStatus ? `<div class="owner-health" data-storage-status>
+            <div><span>Database</span><strong>${esc(a.integrations.storage)}</strong></div>
+            <div><span>Scheduled copy</span><strong>${!a.archiveStatus.days ? 'Off · manual only' : a.archiveStatus.due ? 'Due · not verified' : 'Last run verified'}</strong></div>
+            <div><span>Auto-delete</span><strong>${a.archiveStatus.policy === 'prune' ? 'Eligible drafts only' : 'Off'}</strong></div>
+          </div><form class="fields" data-retention>
+            <label class="f">Scheduled backup<select class="in" name="policy">
+            <option value="manual">Manual copies only</option>
+            <option value="daily" ${a.archiveStatus.policy === 'daily' ? 'selected' : ''}>Daily · keep records</option>
+            <option value="weekly" ${a.archiveStatus.policy === 'weekly' ? 'selected' : ''}>Every 7 days · keep records</option>
+            <option value="backup" ${a.archiveStatus.policy === 'backup' ? 'selected' : ''}>Every 30 days · keep records</option>
+            ${a.integrations.databaseArchives ? `<option value="prune" ${a.archiveStatus.policy === 'prune' ? 'selected' : ''}>Every 30 days · clean up discarded drafts</option>` : ''}</select></label>
+            <p class="help">Saving a preference does not run a backup. An operator must schedule the worker and configure a private destination. ${a.integrations.storage === 'Local files' ? 'Stop the local server before a file backup. ' : ''}A local sync folder does not confirm cloud delivery. Cleanup needs a verified database copy and separate operator approval. Sent documents, invoices and payments stay protected.</p>
+            ${a.archiveStatus.policy !== 'manual' && a.archiveStatus.due ? '<p class="notice">A verified backup is due. Check the worker or make a manual copy now.</p>' : ''}
+            <p class="help">${a.archiveStatus.last ? `Last verified: ${esc(fmtDateTime(a.archiveStatus.last.at))} · ${esc(a.archiveStatus.last.target)}.${a.archiveStatus.next ? ` Next due ${esc(fmtDateTime(a.archiveStatus.next))}.` : ''}` : 'No scheduled copy verified yet.'} Eligible drafts: ${a.archiveStatus.eligible}.</p>
+            <button class="btn sm" type="submit">Save backup preference</button></form>` : ''}
+          <div class="verify-b"><button class="btn" data-export-business>Create backup</button><button class="btn" data-check-business>Check a backup</button>
+            ${a.integrations.databaseArchives ? '<button class="btn" data-database-files>Database copies</button>' : ''}</div></section>
+        <section class="u-mt-16px card"><h2>Security log</h2>${a.audit.length ? `<div class="scroll"><table class="list"><thead><tr><th>When</th><th>Event</th><th>Details</th><th>Network</th></tr></thead><tbody>
+          ${a.audit.map((x) => `<tr><td class="u-ws-nowrap mono">${esc(fmtDateTime(x.at))}</td><td>${x.type === 'login_failed' ? `<span class="u-c-neg">${esc(AUDIT[x.type])}</span>` : esc(AUDIT[x.type] || x.type)}</td><td class="muted">${esc(x.text)}</td><td class="mono muted">${esc(x.ip)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nothing yet.</p>'}</section>`;
     }
-    view.innerHTML = `<div class="head"><div><h1>Admin</h1><p>Settings your team controls without a developer.</p></div></div>
-      <nav class="tabs" aria-label="Admin sections">${tabs.map(([k, l]) => `<a href="#admin${k === 'payments' ? '' : '-' + k}" class="${tab === k ? 'on' : ''}">${l}</a>`).join('')}</nav>${inner}`;
+    view.innerHTML = `<div class="head"><div><h1>Admin</h1><p>Your business, rates, billing and records.</p></div></div>
+      <nav class="tabs admin-tabs" aria-label="Admin sections">${tabs.map(([k, l]) => `<a href="#admin${k === 'payments' ? '' : '-' + k}" class="${tab === k ? 'on' : ''}">${l}</a>`).join('')}</nav>${inner}`;
     bind();
   }
 
   function bind() {
+    if (tab === 'activity' || tab === 'transactions') return loadActivity(view, tab === 'transactions');
+    bindServiceSetup(view, updated => {
+      rc = updated;
+      setRateCard(updated);
+    }, quickAdd);
+    if (staticSetup) {
+      const starter = $('[data-owner-service] [name=starter]', view);
+      const item = Array.from(starter.options).find(option => option.text === 'Static website');
+      if (item) {
+        starter.value = item.value;
+        starter.dispatchEvent(new Event('change'));
+        requestAnimationFrame(() => { if (starter.isConnected) starter.closest('form').scrollIntoView({ block: 'center' }); });
+      }
+    }
+    bindOwner(view, values => confirmChange({
+      title: 'Save private business details?', path: '/api/admin/owner', values,
+      onDone: result => { a = result; draw(); toast('Private details saved'); },
+    }));
+    async function refreshMail(retry) {
+      const buttons = view.querySelectorAll('[data-retry-mail], [data-refresh-mail]');
+      buttons.forEach(button => { button.disabled = true; });
+      try {
+        if (retry) {
+          const result = await api('/api/admin/mail/retry', { method: 'POST' });
+          const labels = { none: 'No retry is due.', accepted: 'Email submitted.', queued: 'Waiting to retry.', held: 'Delivery on hold. Check the provider.' };
+          toast(labels[result.status] || 'Delivery status updated.');
+        }
+        a = await api('/api/admin/settings');
+        if (view.isConnected) draw();
+      } catch (error) {
+        toast(error.message, 'err');
+        buttons.forEach(button => { button.disabled = false; });
+      }
+    }
+    $('[data-retry-mail]', view)?.addEventListener('click', () => refreshMail(true));
+    $('[data-refresh-mail]', view)?.addEventListener('click', () => refreshMail(false));
     const termsEl = $('[data-terms]', view);
     if (termsEl) {
       const rowsOf = () => [...termsEl.querySelectorAll('[data-ms]')].map(r => ({
@@ -119,40 +435,224 @@ export async function admin(view, { sub, setRateCard }) {
         } catch (ex) { toast(ex.message, 'err'); }
       });
     }
+    const archivePhrase = '<label class="f">Backup passphrase<input class="in" type="password" name="phrase" autocomplete="off" minlength="16" required></label>';
+    $('[data-export-business]', view)?.addEventListener('click', () => {
+      let ready = null;
+      openDialog({
+        title: 'Create encrypted business backup', confirm: 'Encrypt and save',
+        body: `<div data-backup-fields><p>Use a separate passphrase of at least 16 characters. Keep it safe. It cannot be recovered.</p>
+          <label class="f">Save to<select class="in" name="destination">
+            <option value="device">Download to this device</option>
+            <option value="drive">Drive or Files · choose on this device</option>
+            ${a.integrations.databaseArchives ? '<option value="database">Private database + download · newest 7 copies</option>' : ''}
+          </select></label>
+          <label class="f">Admin password<input class="in" name="current" type="password" autocomplete="current-password" required></label>${archivePhrase}
+          <label class="f">Confirm passphrase<input class="in" name="repeat" type="password" autocomplete="off" required></label></div>`,
+        onSubmit: async (fd, form) => {
+          if (ready) {
+            try { await shareBackup(ready); }
+            catch (error) {
+              if (error.name === 'AbortError') return KEEP_DIALOG_OPEN;
+              downloadFile(ready);
+              toast('Sharing unavailable. Move the download to your private storage.');
+            }
+            return;
+          }
+          if (!form.reportValidity()) return KEEP_DIALOG_OPEN;
+          const phrase = fd.get('phrase');
+          if (phrase.length < 16 || phrase === fd.get('current')) throw new Error('Use a separate passphrase of at least 16 characters.');
+          if (phrase !== fd.get('repeat')) throw new Error('The backup passphrases do not match.');
+          const records = await api('/api/admin/backup', { method: 'POST', body: { current: fd.get('current') } });
+          const archive = await pack(records, phrase);
+          if (!form.isConnected || !form.closest('dialog')?.open) return;
+          const file = new File([archive], `quotedesk-${records.at.slice(0, 10)}.qdb`, { type: 'application/octet-stream' });
+          if (fd.get('destination') === 'drive') {
+            form.reset();
+            ready = file;
+            $('[data-backup-fields]', form).textContent = 'Encrypted and ready. Choose your private Drive or Files destination. If sharing is unavailable, save the download and move it there.';
+            $('[data-ok]', form).textContent = 'Choose destination';
+            return KEEP_DIALOG_OPEN;
+          }
+          const database = fd.get('destination') === 'database';
+          if (database) {
+            const ciphertext = await encodeBackup(file);
+            await api('/api/admin/archives', { method: 'POST', body: { ciphertext } });
+          }
+          form.reset();
+          downloadFile(file);
+          toast(database ? 'Encrypted copy saved to the database. Verify your download.' : 'Verify the downloaded file before storing it.');
+        },
+      });
+      const dialog = $('#dlg');
+      const active = dialog.querySelector('form');
+      dialog.addEventListener('close', () => {
+        ready = null;
+        active.reset();
+        active.remove();
+      }, { once: true });
+    });
+    $('[data-database-files]', view)?.addEventListener('click', async () => {
+      try {
+        const files = await api('/api/admin/archives');
+        if (!view.isConnected) return;
+        if (!files.length) return toast('No encrypted database copies yet.');
+        openDialog({
+          title: 'Encrypted database copies', confirm: 'Download',
+          body: `<label class="f">Saved backup<select class="in" name="archive">${files.map(row =>
+            `<option value="${esc(row.id)}">${esc(fmtDateTime(row.at))} · ${esc(row.id.slice(0, 8))}</option>`).join('')}</select></label>
+            <p>Only the seven newest copies are kept. Download and use Check a backup to verify a file. This never overwrites the database.</p>`,
+          onSubmit: async fd => {
+            const id = fd.get('archive');
+            const { ciphertext } = await api('/api/admin/archives/download', { method: 'POST', body: { id } });
+            const bytes = Uint8Array.from(atob(ciphertext), value => value.charCodeAt(0));
+            downloadFile(new File([bytes], `quotedesk-${id.slice(0, 8)}.qdb`, { type: 'application/octet-stream' }));
+          },
+        });
+      } catch (error) { toast(error.message, 'err'); }
+    });
+    $('[data-retention]', view)?.addEventListener('submit', e => {
+      e.preventDefault();
+      const policy = e.target.policy.value;
+      confirmChange({ title: 'Update scheduled backup preference?', path: '/api/admin/retention', values: { policy },
+        fields: policy === 'prune' ? '<p>Only drafts discarded at least 30 days ago with no delivery, approval, billing or payment history qualify. This requires a verified database archive.</p>' : '',
+        onDone: result => { a = result; draw(); toast('Preference saved. Check worker status here after its next run.'); },
+      });
+    });
+    $('[data-check-business]', view)?.addEventListener('click', () => openDialog({
+      title: 'Check a backup', confirm: 'Verify locally',
+      body: `<p>This browser checks the encrypted file. For current backups it also checks totals and matches journal entries to invoices and payments. Nothing is uploaded or restored.</p>
+        <label class="f">Backup file<input class="in" name="file" type="file" accept=".qdb" required></label>${archivePhrase}`,
+      onSubmit: async (fd, form) => {
+        const result = await verifyArchive(fd.get('file'), fd.get('phrase'));
+        form.reset();
+        toast(result.reconciled
+          ? `Verified ${fmtDateTime(result.at)}: ${result.invoices} invoices, ${result.payments} payments, ${inr(result.paid)} received.`
+          : `Legacy file opened: ${result.quotes} quotations. No reconciliation totals in this version.`);
+      },
+    }));
+    $('[data-test-mail]', view)?.addEventListener('click', () => confirmChange({
+      title: 'Confirm delivery to your admin inbox', path: '/api/admin/test-delivery',
+      onDone: async () => {
+        a = await api('/api/admin/settings');
+        draw();
+        toast('Test email received and confirmed.');
+      },
+    }));
+    $('[data-create-backup]', view)?.addEventListener('click', async () => {
+      try {
+        const generated = await generateRecovery();
+        const hostBefore = $('[data-recovery-result]', view);
+        if (!hostBefore) return;
+        hostBefore.replaceChildren();
+        confirmChange({
+          title: 'Create a single-use recovery code', path: '/api/admin/recovery-code',
+          fields: '<p>Your previous code will stop working after verification. Have your password manager ready.</p>',
+          values: { verifier: generated.verifier },
+          onClose: () => { generated.display = ''; },
+          onDone: result => {
+            a.security.recoverySet = true;
+          const linkButton = $('[data-app-change]', view);
+          if (linkButton && a.security.appAvailable) linkButton.disabled = false;
+            a.security.recoveryExpiresAt = result.expiresAt;
+            draw();
+            const host = $('[data-recovery-result]', view);
+            host.innerHTML = `<div class="notice info"><b>Save in a password manager. Shown once for one minute.</b>
+              <p><code class="u-ow-anywhere" data-display></code></p>
+              <button type="button" class="btn sm" data-hide-code>Saved · hide code</button></div>`;
+            $('[data-display]', host).textContent = generated.display;
+            const hide = () => host.replaceChildren();
+            $('[data-hide-code]', host).onclick = hide;
+            setTimeout(hide, 60000);
+          },
+        });
+      } catch (ex) { toast(ex.message, 'err'); }
+    });
+    const getTeam = tab === 'workspace' ? teamOptions(view, a.google) : null;
+    $('[data-app-change]', view)?.addEventListener('click', () => confirmChange({
+      title: a.security.authenticator ? 'Unlink this authenticator?' : 'Link an authenticator app',
+      path: '/api/admin/authenticator', values: { operation: a.security.authenticator ? 'remove' : 'enroll' },
+      onDone: async result => {
+        const refresh = async () => {
+          a = await api('/api/admin/settings');
+          draw();
+          toast('Authenticator settings saved. Other administrator sessions ended.');
+        };
+        if (!result.image) return refresh();
+        const mount = $('[data-app-pending]', view);
+        if (!mount?.isConnected) return;
+        mount.innerHTML = `<form class="fields"><p>Scan in your authenticator app. Enter its first code below within five minutes. Do not share this QR.</p>
+          <img alt="Private enrollment QR" class="u-maxw-100pc">
+          <label class="f">App code<input class="in" name="appCode" maxlength="6" inputmode="numeric" pattern="[0-9]{6}" required></label>
+          <button type="submit" class="primary">Verify and link</button><button class="btn" type="button" data-cancel>Cancel</button></form>`;
+        $('img', mount).src = result.image;
+        const hide = () => mount.replaceChildren();
+        const timer = setTimeout(hide, 300000);
+        $('[data-cancel]', mount).onclick = hide;
+        $('form', mount).onsubmit = async e => {
+          e.preventDefault();
+          const appCode = e.target.appCode.value;
+          e.target.appCode.value = '';
+          try {
+            await api('/api/admin/authenticator', { method: 'POST', body: { operation: 'activate', appCode } });
+            clearTimeout(timer);
+            hide();
+            await refresh();
+          } catch (error) { toast(error.message, 'err'); }
+        };
+        $('input', mount).focus();
+      },
+    }));
     $('[data-members-save]', view)?.addEventListener('click', () => {
-      const members = $('[data-members]', view).value.split(/[\n,]/).map(v => v.trim()).filter(Boolean);
-      withPassword('Change Google workspace access?', async current => {
-        a = await api('/api/admin/google-members', { method: 'PUT', body: { members, current } });
-        draw(); toast('Team access updated');
+      const { members, profiles } = getTeam();
+      confirmChange({
+        title: 'Change Google workspace access?', path: '/api/admin/google-members', method: 'PUT', values: { members, profiles },
+        onDone: result => {
+          a = result;
+          draw();
+          toast('Team access updated');
+        },
       });
     });
     const form = $('[data-form]', view);
-    if (form) form.addEventListener('submit', (e) => {
+    if (form) form.addEventListener('submit', e => {
       e.preventDefault();
-      const body = Object.fromEntries(new FormData(form));
-      if (tab === 'payments') {
-        if (body.upiId && !/^[a-z0-9._-]{2,64}@[a-z][a-z0-9.-]{1,40}$/i.test(body.upiId.trim())) return toast('UPI ID should look like name@bank', 'err');
-        withPassword('Save payment settings?', async (current) => { a = await api('/api/admin/payment', { method: 'PUT', body: { ...body, current } }); toast('Payment settings saved'); draw(); });
-      } else {
-        withPassword('Save business details?', async (current) => { a = await api('/api/admin/company', { method: 'PUT', body: { ...body, current } }); toast('Business details saved. New emails and invoices use them.'); draw(); });
+      const values = Object.fromEntries(new FormData(form));
+      const payments = tab === 'payments';
+      if (payments) values.expectedVersion = a.payment.version;
+      if (payments && values.upiId && !/^[a-z0-9._-]{2,64}@[a-z][a-z0-9.-]{1,40}$/i.test(values.upiId.trim())) {
+        return toast('UPI ID should look like name@bank', 'err');
       }
+      confirmChange({
+        title: payments ? 'Save payment settings?' : 'Save business details?',
+        path: payments ? '/api/admin/payment' : '/api/admin/company', method: 'PUT', values,
+        onDone: result => {
+          a = result;
+          toast(payments ? 'Payment settings saved' : 'Business details saved. New emails and invoices use them.');
+          draw();
+        },
+      });
     });
-    $('[data-email]', view)?.addEventListener('click', () => openDialog({
-      title: 'Change admin sign-in email', confirm: 'Change admin email',
-      body: `<p>This changes only the separate administrator login.</p>
-        <label class="f">New admin email<input class="in" type="email" name="next" required></label>
-        <label class="f">Current admin password<input class="in" type="password" name="current" autocomplete="current-password" required></label>`,
-      onSubmit: async fd => { await api('/api/admin/email', { method: 'POST', body: Object.fromEntries(fd) }); location.reload(); },
+    $('[data-email]', view)?.addEventListener('click', () => confirmChange({
+      title: 'Change admin sign-in email', path: '/api/admin/email',
+      fields: `<p>${a.security.emailOtp ? 'Confirm your current inbox, then the new one. Your saved recovery code will expire.' : 'This changes only the administrator login.'}</p>
+        <label class="f">New admin email<input class="in" type="email" name="next" autocomplete="off" required></label>`,
+      onDone: () => location.reload(),
     }));
-    $('[data-pw]', view)?.addEventListener('click', () => openDialog({
-      title: 'Change password',
-      confirm: 'Change password',
-      body: `<label class="f"><span class="lbl">Current password</span><input class="in" type="password" name="current" autocomplete="current-password" required></label>
-        <label class="f"><span class="lbl">New password</span><input class="in" type="password" name="next" autocomplete="new-password" required><span class="help">At least 10 characters, letters and numbers</span></label>`,
-      onSubmit: async (fd) => { await api('/api/admin/password', { method: 'POST', body: Object.fromEntries(fd) }); toast('Password changed'); a = await api('/api/admin/settings'); draw(); },
+    $('[data-pw]', view)?.addEventListener('click', () => confirmChange({
+      title: 'Change password', path: '/api/admin/password',
+      fields: `<label class="f">New password<input class="in" type="password" name="next" autocomplete="new-password" minlength="12" maxlength="256" required>
+        <span class="help">Use 12–256 characters with letters and numbers. Choose a unique password.</span></label>
+        <label class="f">Confirm new password<input class="in" type="password" name="repeat" autocomplete="new-password" required></label>`,
+      onDone: async () => {
+        toast('Password changed');
+        a = await api('/api/admin/settings');
+        draw();
+      },
     }));
     $('[data-all]', view)?.addEventListener('click', () => openDialog({
-      title: 'Sign out on every device?', body: '<p>Everyone signed in, including you, has to sign in again with the admin email and password.</p>', confirm: 'Sign out everywhere', danger: true,
+      title: 'Sign out all admin sessions?',
+      body: '<p>This ends admin access on all devices, including this one. Staff and customer sign-ins stay active.</p>',
+      confirm: 'Sign out all admin sessions', danger: true,
       onSubmit: async () => { await api('/api/admin/logout-all', { method: 'POST' }); location.reload(); },
     }));
   }

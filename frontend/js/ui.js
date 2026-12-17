@@ -1,9 +1,12 @@
+import { notifySessionChange } from './session.js';
 // Shared helpers: API, formatting, icons, the countdown clock, dialogs and toasts.
 
 export const $ = (s, el = document) => el.querySelector(s);
 export const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 export const inr = (n) => '₹' + Math.round(Number(n || 0)).toLocaleString('en-IN');
+// Statement entries can include paise even when the invoice is in whole rupees.
+export const bankAmount = value => value.toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
 export const usd = (n) => (n > 0 && n < 0.01 ? '<$0.01' : '$' + Number(n || 0).toFixed(2));
 export const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
 
@@ -13,18 +16,28 @@ let authCb = () => {};
 export const onOffline = (cb) => { offlineCb = cb; };
 export const onSignedOut = (cb) => { authCb = cb; };
 export async function api(url, opts = {}) {
+  const { keepSession, portalView, headers: extraHeaders, ...request } = opts;
   let r;
   try {
-    // The custom header tells the server this came from the app (other sites cannot send it)
-    r = await fetch(url, { headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'quotedesk' }, credentials: 'same-origin', ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    const headers = { ...extraHeaders, 'Content-Type': 'application/json', 'X-Requested-With': 'quotedesk' };
+    if (portalView) headers['X-QuoteDesk-View'] = portalView;
+    r = await fetch(url, {
+      ...request, mode: 'same-origin', credentials: 'same-origin', redirect: 'error', referrerPolicy: 'same-origin', headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
   } catch {
     offlineCb(true);
     throw new Error('Cannot reach the server');
   }
   offlineCb(false);
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && !url.startsWith('/api/auth/') && !opts.keepSession) authCb();
+  if (r.status === 401 && !url.startsWith('/api/auth/') && !keepSession) authCb();
   if (!r.ok) throw Object.assign(new Error(data.error || 'Something went wrong'), { status: r.status });
+  if (r.ok && typeof window !== 'undefined' && opts.method === 'POST' && (
+    ['/api/team/logout', '/api/auth/logout', '/api/admin/logout-all', '/api/account/logout',
+      '/api/team/google/verify', '/api/auth/recovery/finish'].includes(url) ||
+    (data.ok && /^\/api\/auth\/(direct\/)?(login|email-otp)$/.test(url))
+  )) notifySessionChange();
   return data;
 }
 
@@ -55,7 +68,19 @@ export const isDraft = (q) => q.status === 'needs_review' || q.status === 'ready
 // ---------- icons (lucide, 16px, stroke 1.5) ----------
 const svg = (p) => `<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
 export const I = {
+  receipt: svg('<path d="M5 21V3l3 1.5L12 3l4 1.5L19 3v18l-3-1.5-4 1.5-4-1.5L5 21ZM9 9h6m-6 4h6"/>'),
+  trend: svg('<path d="M3 17l6-6 4 4 8-9m-7 0h7v7"/>'),
+  warning: svg('<path d="M10.3 4.5a2 2 0 0 1 3.4 0L22 18a2 2 0 0 1-1.7 3H3.7A2 2 0 0 1 2 18ZM12 10v4m0 3h.01"/>'),
+  calendar: svg('<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 14h.01M12 14h.01M8 17h.01"/>'),
+  sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>'),
+  moon: svg('<path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/>'),
+  bell: svg('<path d="M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7ZM10 20a2.3 2.3 0 0 0 4 0"/>'),
+  refresh: svg('<path d="M20 5v5h-5M4 19v-5h5M4.2 9a8.4 8.4 0 0 1 15.5 0M4.3 15a8.4 8.4 0 0 0 15.5 0"/>'),
+  arrow: svg('<path d="M4 12h16m-6-6 6 6-6 6"/>'),
+  next: svg('<path d="m9 6 6 6-6 6"/>'),
+  down: svg('<path d="m6 9 6 6 6-6"/>'),
   overview: svg('<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>'),
+  archive: svg('<rect x="3" y="3" width="18" height="5" rx="1.5"/><path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/>'),
   inbox: svg('<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>'),
   file: svg('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 13h8"/><path d="M8 17h5"/>'),
   sliders: svg('<line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/>'),
@@ -119,6 +144,7 @@ export function toast(msg, kind = '') {
 
 // ---------- dialog ----------
 // openDialog({ title, body, confirm, danger, onSubmit(formData) -> Promise|void })
+export const KEEP_DIALOG_OPEN = Symbol('next dialog step');
 export function openDialog({ title, body = '', confirm = 'Confirm', cancel = 'Cancel', danger = false, onSubmit }) {
   const d = $('#dlg');
   d.innerHTML = `<form method="dialog" novalidate>
@@ -132,7 +158,10 @@ export function openDialog({ title, body = '', confirm = 'Confirm', cancel = 'Ca
     const ok = form.querySelector('[data-ok]');
     const err = form.querySelector('[data-err]');
     ok.disabled = true; err.hidden = true;
-    try { await onSubmit?.(new FormData(form), form); d.close(); }
+    try {
+      const result = await onSubmit?.(new FormData(form), form);
+      if (result !== KEEP_DIALOG_OPEN && form.isConnected) d.close();
+    }
     catch (ex) { err.textContent = ex.message; err.hidden = false; }
     finally { ok.disabled = false; }
   };

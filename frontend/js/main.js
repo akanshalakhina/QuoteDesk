@@ -1,6 +1,7 @@
 import { api, esc, I, $, $$, onOffline, onSignedOut, stageOf, isDraft, toast } from './ui.js';
-import { overview } from './views/overview.js';
-import { newQuote } from './views/newquote.js';
+import { overview, bindOverview, profileMarkup } from './views/overview.js';
+import { watchSession, openTab, clearTab, remember, recall } from './session.js';
+import { newQuote, restoreDraft } from './views/newquote.js';
 import { review } from './views/review.js';
 import { quotes } from './views/quotes.js';
 import { detail } from './views/detail.js';
@@ -10,26 +11,54 @@ import { history } from './views/history.js';
 import { admin } from './views/admin.js';
 import { login, adminLogin, personalPortal } from './views/login.js';
 
+// The CSP blocks inline style attributes. Data-driven sizes (progress bars) and
+// chart segments are set through the CSSOM from numeric data attributes only.
+const percentOf = (value) => Math.max(0, Math.min(100, Number(value) || 0));
+function applyGeometry(node) {
+  if (!node || typeof node.querySelectorAll !== 'function' || !node.dataset) return;
+  for (const el of [node, ...node.querySelectorAll('[data-w],[data-ring]')]) {
+    if (el.dataset.w !== undefined) el.style.width = `${percentOf(el.dataset.w)}%`;
+    if (el.dataset.ring !== undefined) {
+      const ends = el.dataset.ring.split(',').filter(Boolean).map(percentOf);
+      let start = 0;
+      const stops = ends.map((end, i) => {
+        const stop = `var(--slice-${i}) ${start}% ${end}%`;
+        start = end;
+        return stop;
+      });
+      el.style.background = stops.length ? `conic-gradient(${stops.join(',')})` : 'var(--ov-track)';
+    }
+  }
+}
+if (typeof MutationObserver === 'function') {
+  new MutationObserver((records) => records.forEach((r) => r.addedNodes.forEach(applyGeometry)))
+    .observe(document.body, { childList: true, subtree: true });
+}
+applyGeometry(document.body);
+
 const view = $('#view');
 let rateCard = null;
 let team = null;
 let current = null; // view handle with optional tick()
 
 // ---------- static chrome ----------
-const NAV = { overview: [I.overview, 'Overview'], review: [I.inbox, 'Review desk'], archive: [I.inbox, 'Archive'], quotes: [I.file, 'Quotes'], history: [I.clock, 'History'], settings: [I.sliders, 'Rate card'], admin: [I.shield, 'Admin'] };
+const NAV = { overview: [I.overview, 'Overview'], review: [I.inbox, 'Review desk'], archive: [I.archive, 'Archive'], quotes: [I.file, 'Quotes'], history: [I.clock, 'History'], settings: [I.sliders, 'Rate card'], admin: [I.shield, 'Admin'] };
 $$('.nav a').forEach((a) => { const [ic, label] = NAV[a.dataset.nav]; a.innerHTML = `${ic}<span>${label}</span>${a.dataset.nav === 'review' ? '<span class="count" data-count></span>' : a.dataset.nav === 'archive' ? '<span class="count" data-archive-count></span>' : ''}`; });
 $('.newbtn').innerHTML = `${I.plus}New quote`;
 $('#openNav').innerHTML = I.menu;
 $('#closeNav').innerHTML = I.x;
 $('#mNew').innerHTML = I.plus;
 $('[data-signout]').innerHTML = `${I.logout}Sign out`;
-$('[data-signout]').addEventListener('click', async () => { if (team?.workspace === 'guest') { location.replace('/'); return; } try { await api('/api/team/logout', { method: 'POST' }); location.replace('/'); } catch (ex) { toast(ex.message, 'err'); } });
+$('[data-signout]').addEventListener('click', async () => { if (team?.workspace === 'guest') { location.replace('/'); return; } try { await api('/api/team/logout', { method: 'POST' }); clearTab(); location.replace('/'); } catch (ex) { toast(ex.message, 'err'); } });
 
 const side = $('#side'), scrim = $('#scrim');
 const setNav = (open) => { side.classList.toggle('open', open); scrim.hidden = !open; };
 $('#openNav').addEventListener('click', () => setNav(true));
 $('#closeNav').addEventListener('click', () => setNav(false));
 scrim.addEventListener('click', () => setNav(false));
+side.addEventListener('click', event => {
+  if (side.classList.contains('open') && event.target.closest('a')) setNav(false);
+});
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && side.classList.contains('open')) setNav(false); });
 
 // rows that link somewhere: click or Enter
@@ -40,6 +69,7 @@ view.addEventListener('click', (e) => {
 });
 view.addEventListener('keydown', (e) => {
   const tr = e.target.closest('[data-href]');
+  if (e.target.closest('a,button,input,select,textarea,label')) return;
   if (tr && e.key === 'Enter') location.hash = tr.dataset.href.slice(1);
 });
 
@@ -50,14 +80,17 @@ onOffline((isOff) => {
   offline = isOff;
   $('#offline').hidden = !isOff;
   clearInterval(retry);
-  if (isOff && team?.workspace === 'team') retry = setInterval(() => api('/api/stats').then(() => route(true)).catch(() => {}), 4000);
+  if (isOff && team?.workspace === 'team') retry = setInterval(() => {
+    if (!document.hidden && !locked.on) api('/api/stats').then(() => route(true)).catch(() => {});
+  }, 15000);
 });
 
 // ---------- sidebar counts ----------
-async function refreshNav() {
+async function refreshNav(records) {
   if (team?.workspace !== 'team') return;
   try {
-    const qs = await api('/api/quotes');
+    const qs = Array.isArray(records) ? records : await api('/api/quotes');
+    if (team?.workspace !== 'team') return;
     const open = qs.filter(q => isDraft(q) && q.reviewBucket !== 'archive');
     $('[data-archive-count]').textContent = qs.filter(q => q.reviewBucket === 'archive').length || '';
     const risk = open.some((q) => stageOf(q) !== 'on_track');
@@ -65,6 +98,7 @@ async function refreshNav() {
     c.textContent = open.length || '';
     c.classList.toggle('risk', risk);
     c.title = risk ? 'Some drafts are past the 40 minute alert' : '';
+    return qs;
   } catch { /* offline banner covers it */ }
 }
 
@@ -85,19 +119,68 @@ function guestView(name) {
   document.title = `${title} · QuoteDesk`;
 }
 
+// Each Overview request renders off-screen first. A slow sync cannot replace
+// a page the user has since opened, or restore the previous user's content.
+let routeVersion = 0;
+async function showOverview(version, soft) {
+  const account = team;
+  const mount = document.createElement('div');
+  const active = () => !locked.on && account === team && routeVersion === version;
+  if (!soft) {
+    document.title = 'Overview · QuoteDesk';
+    view.innerHTML = '<div class="ov-loading" role="status">Loading overview…</div>';
+  }
+  try {
+    let records;
+    if (account.workspace === 'guest') await publicPricing(mount, { overview: true });
+    else if (account.workspace === 'personal') await personalPortal(mount, account, 'overview');
+    else records = await overview(mount, { account, canManage: account.admin === true });
+    if (!active()) return;
+    const previous = soft ? $('[data-ov-list]', view)?.value : recall('overviewList');
+    const keepSetup = soft ? $('details[data-ov-setup]', view)?.open : undefined;
+    const focus = soft && view.contains(document.activeElement) ? document.activeElement?.dataset?.ovFocus : null;
+    view.replaceChildren(mount);
+    if (records) refreshNav(records);
+    bindOverview(mount, () => route(true), previous);
+    const setup = $('details[data-ov-setup]', mount);
+    if (setup) {
+      const open = keepSetup ?? recall('setupOpen');
+      if (open !== undefined) setup.open = open;
+      setup.ontoggle = () => { if (setup.isConnected) remember('setupOpen', setup.open); };
+    }
+    if (focus) $(`[data-ov-focus="${focus}"]`, mount)?.focus({ preventScroll: true });
+    if (!soft) {
+      view.focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    }
+  } catch (error) {
+    if (!active()) return;
+    if (soft) return toast('Could not sync. Still showing the previous overview.', 'err');
+    view.innerHTML = `<div class="card"><div class="empty"><b>Could not load overview</b><span>${esc(error.message)}</span><button class="btn" data-retry>Try again</button></div></div>`;
+    $('[data-retry]', view)?.addEventListener('click', route);
+  }
+}
+
 // ---------- router ----------
 // #overview  #new  #review  #quotes[-filter]  #quote-<id>  #settings[-catalog]
 async function route(soft = false) {
   if (soft instanceof Event) soft = false;
+  const version = ++routeVersion;
   const h = (location.hash || '#overview').slice(1);
   const [name, ...rest] = h.split('-');
   const sub = rest.join('-');
+  // Older #overview-charts bookmarks open the same Overview, with no second dashboard.
+  // Every role uses the administrator's Overview layout inside the usual shell.
+  $('#shell').classList.toggle('is-overview', false);
+  $('#shell').classList.toggle('ov-inline', name === 'overview');
   const key = name === 'quote' ? 'quotes' : name === 'new' ? 'new' : name;
   $$('.nav a, .newbtn').forEach((a) => a.classList.toggle('on', a.dataset.nav === key));
   const label = NAV[key]?.[1] || (name === 'new' ? 'New quote' : 'Overview');
   $('[data-page-name]').textContent = name === 'quote' ? 'Quote detail' : label;
-  setNav(false);
+  if (!soft) setNav(false);
+  current?.dispose?.();
   current = null;
+  if (name === 'overview') return showOverview(version, soft);
   const y = window.scrollY;
   // Render the sign-in flow in its own tab mount. An in-flight verification cannot
   // paint a password form into a different tab after navigation.
@@ -105,7 +188,11 @@ async function route(soft = false) {
     const mount = document.createElement('div');
     view.replaceChildren(mount);
     document.title = 'Admin sign in · QuoteDesk';
-    adminLogin(mount, () => location.reload(), { direct: team?.workspace !== 'team' });
+    adminLogin(mount, () => {
+      const back = takeReturn();
+      if (back) window.history.replaceState(null, '', '/?view=dashboard' + back);
+      location.reload();
+    }, { direct: team?.workspace !== 'team', recoveryEnabled: team?.recoveryEnabled });
     return;
   }
   if (name === 'settings' && sub === 'templates') {
@@ -115,12 +202,12 @@ async function route(soft = false) {
     await templateView(mount, { internal: team?.workspace === 'team', canManage: team?.admin === true });
     return;
   }
-  if ((name === 'settings' && ['guest', 'personal'].includes(team?.workspace)) || (name === 'overview' && team?.workspace === 'guest')) {
+  if (name === 'settings' && ['guest', 'personal'].includes(team?.workspace)) {
     // Isolate a slow pricing request from navigation to the next tab.
     const mount = document.createElement('div');
     view.replaceChildren(mount);
-    document.title = `${name === 'overview' ? 'Overview' : 'Rate card'} · QuoteDesk`;
-    await publicPricing(mount, { sub, overview: name === 'overview' });
+    document.title = 'Rate card · QuoteDesk';
+    await publicPricing(mount, { sub });
     return;
   }
   if (team?.workspace === 'guest') {
@@ -139,41 +226,98 @@ async function route(soft = false) {
     if (!soft) view.focus({ preventScroll: true });
     return;
   }
-  if (!soft) view.innerHTML = '<div class="skel" style="width:30%;height:28px"></div><div class="skel" style="width:60%"></div>';
+  if (!soft) view.innerHTML = '<div class="u-w-30pc_h-28px skel"></div><div class="u-w-60pc skel"></div>';
   try {
-    if (!rateCard) rateCard = await api('/api/ratecard');
-    const ctx = { canManage: team?.admin === true, sub, id: sub, rateCard, refreshNav, setRateCard: (rc) => { rateCard = rc; } };
-    if (locked.on) return;
-    if (name === 'new' && !ctx.canManage) {
-      view.innerHTML = '<div class="head"><div><h1>New quote</h1><p>Creating a team quote requires admin access.</p></div></div>';
+    if (!rateCard || (name === 'new' && (team.admin || team.canDraft))) rateCard = await api('/api/ratecard');
+    const ctx = { canManage: team?.admin === true, canDraft: team?.admin || team?.canDraft, sub, id: sub, rateCard, refreshNav, setRateCard: (rc) => { rateCard = rc; } };
+    if (locked.on || version !== routeVersion) return;
+    if (name === 'new' && !ctx.canManage && !team.canDraft) {
+      view.innerHTML = '<div class="head"><div><h1>New quote</h1><p>Ask the owner for permission to create drafts.</p></div></div>';
       document.title = 'New quote · QuoteDesk';
       return;
     }
-    if (name === 'new') newQuote(view, ctx);
+    // Use the same quote snapshot for the sidebar and service shortcuts.
+    if (name === 'new') newQuote(view, { ...ctx, history: refreshNav() });
     else if (name === 'review' || name === 'archive') await review(view, { ...ctx, archive: name === 'archive' });
     else if (name === 'quotes') await quotes(view, ctx);
-    else if (name === 'quote' && sub) current = await detail(view, ctx);
+    else if (name === 'quote' && sub) {
+      const mounted = await detail(view, ctx);
+      if (locked.on || version !== routeVersion) {
+        mounted?.dispose?.();
+        return;
+      }
+      current = mounted;
+    }
     else if (name === 'settings') await settings(view, ctx);
     else if (name === 'history') await history(view, ctx);
     else if (name === 'admin') await admin(view, ctx);
-    else await overview(view, ctx);
+    else { location.hash = 'overview'; return; }
+    if (locked.on || version !== routeVersion) return;
     document.title = `${{ new: 'New quote', review: 'Review desk', archive: 'Archive', quotes: 'Quotes', quote: 'Quote', history: 'History', settings: 'Rate card', admin: 'Admin' }[name] || 'Overview'} · QuoteDesk`;
   } catch (e) {
-    view.innerHTML = `<div class="card"><div class="empty"><b>Could not load this page</b><span>${esc(e.message)}</span><button class="btn" data-retry style="margin-top:8px">Try again</button></div></div>`;
+    view.innerHTML = `<div class="card"><div class="empty"><b>Could not load this page</b><span>${esc(e.message)}</span><button class="u-mt-8px btn" data-retry>Try again</button></div></div>`;
     $('[data-retry]', view)?.addEventListener('click', route);
   }
   if (soft) window.scrollTo(0, y);
   else { view.focus({ preventScroll: true }); window.scrollTo(0, 0); }
-  refreshNav();
+  if (name !== 'new') refreshNav();
 }
 window.addEventListener('hashchange', () => { if (!locked.on) route(); });
 
 // ---------- sign in ----------
+let stopSession = () => {};
+// After a session ends, signing in again returns to the page the user was on.
+const RETURN_KEY = 'quotedesk-return';
+function rememberReturn() {
+  try { sessionStorage.setItem(RETURN_KEY, location.hash || '#overview'); } catch { /* storage disabled */ }
+}
+function takeReturn() {
+  try {
+    const hash = sessionStorage.getItem(RETURN_KEY) || '';
+    sessionStorage.removeItem(RETURN_KEY);
+    return /^#[\w-]{1,80}$/.test(hash) && hash !== '#admin' ? hash : '';
+  } catch { return ''; }
+}
+function sessionEnded() {
+  if (locked.on) return;
+  const adminWasOpen = team?.admin;
+  rememberReturn();
+  locked.on = true;
+  stopSession();
+  clearTab();
+  restoreDraft();
+  clearInterval(retry);
+  team = null;
+  current?.dispose?.();
+  current = null;
+  rateCard = null;
+  $('#shell').hidden = true;
+  setNav(false);
+  view.replaceChildren();
+  $('[data-who]').textContent = '';
+  $('[data-ov-profile]').replaceChildren();
+  $('#toasts').replaceChildren();
+  const dialog = $('#dlg');
+  if (dialog.open) dialog.close();
+  dialog.replaceChildren();
+  document.title = 'Session ended · QuoteDesk';
+  const host = $('#login');
+  host.innerHTML = `<section class="card session-ended"><h1>Session ended</h1>
+    <p>Sign in again to open your workspace.</p>
+    <button class="primary" type="button" data-return>Sign in again</button></section>`;
+  const button = $('[data-return]', host);
+  button.onclick = () => {
+    window.history.replaceState(null, '', adminWasOpen ? '/?view=dashboard#admin' : '/?access=account');
+    location.reload();
+  };
+  button.focus();
+}
 function locked() {
   if (locked.on) return;
   locked.on = true;
   team = null;
   rateCard = null;
+  current?.dispose?.();
   current = null;
   view.replaceChildren();
   $('#shell').hidden = true;
@@ -181,9 +325,10 @@ function locked() {
   login($('#login'), unlocked);
 }
 function syncRole() {
-  $('.newbtn').hidden = !team?.admin;
-  $('#mNew').hidden = !team?.admin;
-  $('[data-role-label]').textContent = team.admin ? 'Administrator' : team.workspace === 'team' ? 'Team workspace' : team.workspace === 'personal' ? 'Client account' : 'Guest workspace';
+  $('[data-ov-profile]').innerHTML = profileMarkup(team);
+  $('.newbtn').hidden = !(team?.admin || team?.canDraft);
+  $('#mNew').hidden = !(team?.admin || team?.canDraft);
+  $('[data-role-label]').textContent = team.admin ? 'Administrator' : team.workspace === 'team' ? (team.scope === 'own' ? 'My records' : 'Team workspace') : team.workspace === 'personal' ? 'Client account' : 'Guest workspace';
   const guest = team.workspace === 'guest';
   $('[data-who]').textContent = guest ? 'Guest workspace' : `${team.email} · ${team.admin ? 'Admin' : team.workspace === 'team' ? 'Team' : 'My account'}`;
   $('[data-signout]').innerHTML = `${I.logout}${guest ? 'Exit' : 'Sign out'}`;
@@ -192,28 +337,34 @@ function syncRole() {
     $('[data-archive-count]').textContent = '';
   }
 }
-function unlocked(me) {
+async function unlocked(me) {
+  await openTab(me);
+  restoreDraft();
   team = me;
   locked.on = false;
+  const back = me.workspace !== 'guest' ? takeReturn() : '';
+  if (back && location.hash !== back) window.history.replaceState(null, '', location.pathname + location.search + back);
   $('#shell').hidden = false;
   syncRole();
-  route();
+  stopSession();
+  stopSession = watchSession(me, api, sessionEnded, toast);
+  if (!locked.on) route();
 }
-onSignedOut(locked);
+onSignedOut(sessionEnded);
 locked();
 
 // keep clocks honest without re-rendering forms
 setInterval(() => {
-  if (locked.on || team?.workspace !== 'team') return;
+  if (document.hidden || locked.on || team?.workspace !== 'team') return;
   current?.tick?.();
   const name = (location.hash || '#overview').slice(1).split('-')[0];
-  if (['overview', 'review', 'archive', 'quotes', ''].includes(name) && !document.querySelector('input:focus') && !$('#dlg').open) route(true);
+  if (['overview', 'review', 'archive', 'quotes', ''].includes(name) && !document.querySelector('input:focus, select:focus, textarea:focus, [data-select-row]:checked') && !$('#dlg').open) route(true);
   else refreshNav();
 }, 60000);
 
 // keyboard: N for new quote when not typing
 document.addEventListener('keydown', (e) => {
-  if (team?.admin && e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.closest('input,textarea,select,[contenteditable]') && !$('#dlg').open) {
+  if ((team?.admin || team?.canDraft) && e.key.toLowerCase() === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.closest('input,textarea,select,[contenteditable]') && !$('#dlg').open) {
     location.hash = 'new';
   }
 });

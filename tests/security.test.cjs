@@ -10,10 +10,11 @@ const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const scratch = fs.mkdtempSync(path.join(root, '.audit-test-'));
 for (const key of Object.keys(process.env)) {
-  if (/^(VERCEL|GOOGLE_|TEAM_|AUTH0_|ADMIN_|UPSTASH_|KV_REST_|REDIS_|RESEND_|RAZORPAY_|OPENROUTER_|ANTHROPIC_|COMPANY_|UPI_|EMAIL_|INTAKE_SECRET|PUBLIC_URL)/i.test(key)) delete process.env[key];
+  if (/^(VERCEL|GOOGLE_|TEAM_|AUTH0_|ADMIN_|QD_STORAGE|RAILWAY_|SUPABASE_|UPSTASH_|KV_REST_|REDIS_|RESEND_|RAZORPAY_|OPENROUTER_|ANTHROPIC_|COMPANY_|UPI_|EMAIL_|INTAKE_SECRET|PUBLIC_URL)/i.test(key)) delete process.env[key];
 }
 const random = () => crypto.randomBytes(24).toString('hex');
 Object.assign(process.env, {
+  NODE_ENV: 'test', ADMIN_EMAIL_OTP_ENABLED: 'false',
   DATA_DIR: scratch, PUBLIC_URL: 'https://desk.invalid', ADMIN_EMAIL: 'admin@desk.invalid',
   AUTH0_DOMAIN: 'accounts.desk.invalid', AUTH0_CLIENT_ID: 'fixture-app', AUTH0_CLIENT_SECRET: random(),
   ADMIN_ACCOUNT_SUB: 'auth0|owner-fixture',
@@ -343,6 +344,10 @@ const REDIS_MOCK = `
     calls.push({ name, sync: opts.headers['upstash-sync-token'] || null });
     let result = null;
     if (name === 'GET') result = store.has(a[0]) ? store.get(a[0]) : null;
+    else if (name === 'MGET') {
+      assert.deepEqual(a, ['quotedesk:db', 'quotedesk:ratecard', 'quotedesk:rev']);
+      result = a.map(key => store.get(key) ?? null);
+    }
     else if (name === 'SET') { if (a.includes('NX') && store.has(a[0])) result = null; else { store.set(a[0], a[1]); result = 'OK'; } }
     else if (name === 'EVAL') {
       const [script, count, ...rest] = a;
@@ -362,7 +367,13 @@ const REDIS_MOCK = `
           if (script.includes('qd:write-locked') && argv[4] === '1') store.delete(keys[0]);
           result = bump(keys[3]);
         }
-      } else if (script.includes("redis.call('INCR',KEYS[1])")) result = bump(keys[0]) > Number(argv[1]) ? 0 : bump(keys[1]) > Number(argv[2]) ? 0 : 1;
+      } else if (script.includes('qd:limit')) {
+        if (Number(store.get(keys[0]) ?? 0) >= Number(argv[1]) || bump(keys[1]) > Number(argv[2])) result = 0;
+        else {
+          bump(keys[0]);
+          result = 1;
+        }
+      }
       else throw new Error('Unexpected script');
     } else throw new Error('Unexpected command ' + name);
     return Response.json({ result }, { headers: { 'upstash-sync-token': 'sync-' + calls.length } });
@@ -463,7 +474,13 @@ test('Redis write lock: overlapping saves both survive, stale or unlocked writer
 
       calls.length = 0;                             // a new request starts without another request's token
       await db.requestScope(() => db.init());
-      assert.deepEqual(calls.map(c => [c.name, c.sync]), [['GET', null], ['GET', null], ['GET', null]]);
+      assert.deepEqual(calls.map(c => [c.name, c.sync]), [['MGET', null]]);
+
+      const allow = source => db.allow('fixture-mail', source.repeat(64), 1, 2, 60);
+      assert.equal(await allow('a'), true);
+      assert.equal(await allow('a'), false);
+      assert.equal(await allow('b'), true);
+      assert.equal(await allow('c'), false);
 
       store.set('quotedesk:lock', 'held');         // waiting for a held lock gives a retryable error
       await assert.rejects(db.requestScope(() => db.init({ lock: true })), e => e.code === 503);
@@ -553,6 +570,8 @@ test('a serverless deployment without Redis refuses to serve data instead of los
 test('trusted deployment origin works without PUBLIC_URL and never uses request host headers', async () => {
   const saved = process.env.PUBLIC_URL;
   delete process.env.PUBLIC_URL;
+  // This fixture exercises the canonical production alias from a preview build.
+  process.env.VERCEL_ENV = 'preview';
   process.env.VERCEL_PROJECT_PRODUCTION_URL = 'production.desk.invalid';
   process.env.VERCEL = '1';
   try {
@@ -564,12 +583,13 @@ test('trusted deployment origin works without PUBLIC_URL and never uses request 
     assert.ok(html.includes('https://production.desk.invalid/api/public/accept/'));
     assert.ok(!html.includes('untrusted.invalid'));
   } finally {
+    delete process.env.VERCEL_ENV;
     delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
     delete process.env.VERCEL;
     process.env.PUBLIC_URL = saved;
   }
 });
-test('normal public expiry, duplicate UTR protection and manual reconciliation controls', () => {
+test('normal public expiry, duplicate bank-entry protection and manual reconciliation controls', async () => {
   const fixture = { id: 'fixture', number: 'fixture', pricing: { total: 1000 }, invoiceNumber: 'fixture', paidAmount: 0, events: [] };
   db.load().quotes.push(fixture);
   const r = { id: 'plain', gateway: 'upi', amount: 400, status: 'open', expiresAt: new Date(Date.now() - 1000).toISOString() };
@@ -577,9 +597,10 @@ test('normal public expiry, duplicate UTR protection and manual reconciliation c
   assert.equal(pay.refresh(fixture), true);
   assert.equal(r.status, 'expired');
   const ref = '100000000001';
-  pay.claim(fixture, { requestId: r.id, utr: ref });
+  await pay.checkRequest(fixture, r.id, true);
+  assert.equal(r.utr, undefined);
   assert.equal(fixture.paidAmount, 0);
-  pay.verifyClaim(fixture, { requestId: r.id, approve: true });
+  pay.verifyClaim(fixture, { requestId: r.id, approve: true, bankRef: ref });
   assert.equal(fixture.paidAmount, 400);
   assert.throws(() => pay.recordPayment(fixture, { amount: 1, ref }));
   fixture.payRequests.push({ id: 'conflict', amount: 700, status: 'claimed' });
@@ -782,24 +803,42 @@ test('AI text for clients is plain courtesy: links, contacts and payment talk ar
     const assert = require('node:assert/strict');
     let reply;
     global.fetch = async () => Response.json({ choices: [{ message: { content: JSON.stringify(reply) } }], usage: {} });
-    const { extract, askJson } = require('./backend/src/extractor');
+    const { aiBudget, extract, learn, askJson } = require('./backend/src/extractor');
+    const db = require('./backend/src/db');
+    // Earn a credit using ordinary catalogue briefs; the production quota is
+    // shared by extraction and writing, and AI drafts are not auto-learned.
+    async function earnCredit() {
+      const { briefsPerCall } = aiBudget();
+      for (let i = 0; !aiBudget().available && i < briefsPerCall; i++) {
+        await extract('Need 2 page website');
+      }
+      assert.equal(aiBudget().available, 1);
+    }
     const base = { items: [{ id: 'web_pages', qty: 5 }], complexity: 'medium', urgency: 'normal', confidence: 0.9, summary: 'Bakery website', unmatched: [] };
     (async () => {
       reply = { ...base, intro: 'Thank you for telling us about your bakery website and online orders.', brief: ['Wants 5 pages', '<b>Deadline</b> before Diwali', 'Mentions evil.shop'] };
-      let out = await extract('We run a bakery and need a five page website please');
+      const brief = 'We run a bakery and need a five page website please';
+      await earnCredit();
+      let out = await extract(brief, { allowAi: true });
       assert.equal(out.source, 'ai');
       assert.match(out.intro, /bakery website/);
       assert.deepEqual(out.brief, ['Wants 5 pages', 'Deadline before Diwali', 'Mentions [link removed]']);
       for (const intro of ['Thanks! Please pay the advance to abc@okaxis today.', 'Call 9876543210 to confirm.', 'Visit www.evil.shop for details.', 'Thanks, enjoy a 50% discount.']) {
         reply = { ...base, intro, brief: [] };
-        out = await extract('Another enquiry ' + Math.random().toString(36) + ' about gardening tools and plants');
+        await earnCredit();
+        out = await extract('Another enquiry about gardening tools and plants', { allowAi: true });
+        assert.equal(out.source, 'ai');
         assert.equal(out.intro, '', intro);
       }
       reply = { ...base, intro: 'Thank you for telling us about your bakery website and online orders.', brief: ['x'] };
-      const again = await extract('We run a bakery and need a five page website please');
+      assert.ok(!JSON.stringify(db.load().cache).includes('bakery'));
+      learn(brief, base.items, base.complexity, base.urgency);
+      assert.ok(!JSON.stringify(db.load().cache).includes('bakery'));
+      const again = await extract(brief);
       assert.equal(again.source, 'cache-exact');
       assert.equal(again.intro, '');
       assert.deepEqual(again.brief, []);
+      await earnCredit();
       reply = { brief: ['one'] };
       assert.deepEqual(await askJson('system', 'user', '{"brief":[""]}'), { brief: ['one'] });
       process.exit(0);
@@ -973,7 +1012,17 @@ test('all team records are readable without elevation; administrative mutations 
     assert.equal((await httpCall(p, method, method === 'GET' ? undefined : {}, headers)).status, 403);
   }
 });
-test('Google verifies every login; only approved authoritative identities get the shared workspace', async () => {
+// Separate user journeys should not spend each other's one-minute quota.
+// Use the test clock, not looser runtime limits. Every start/verify in one
+// test still shares the same production-style budget and one loopback IP.
+const journeyClock = Date.now;
+let journeyOffset = 0;
+function nextGoogleJourney(t) {
+  journeyOffset += 61000;
+  t.mock.method(Date, 'now', () => journeyClock() + journeyOffset);
+}
+test('Google verifies every login; only approved authoritative identities get the shared workspace', async t => {
+  nextGoogleJourney(t);
   assert.equal((await googleAttempt({ email_verified: false })).status, 401);
   assert.equal((await googleAttempt({ nonce: 'different' })).status, 401);
   assert.equal((await googleAttempt({}, false)).status, 401);
@@ -986,14 +1035,16 @@ test('Google verifies every login; only approved authoritative identities get th
     assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 401);
   } finally { process.env.GOOGLE_OWNER_EMAIL = owner; }
 });
-test('Google rejects a different application, issuer, or expired credential without creating an admin session', async () => {
+test('Google rejects a different application, issuer, or expired credential without creating an admin session', async t => {
+  nextGoogleJourney(t);
   for (const tokenOptions of [{ audience: 'different-fixture-app' }, { issuer: 'https://other-issuer.invalid' }, { expires: '-1h' }]) {
     const response = await googleAttempt({}, true, tokenOptions);
     assert.equal(response.status, 401);
     assert.equal(response.headers.get('set-cookie'), null);
   }
 });
-test('workspace cannot be opened if Google client ID is missing, without fallback to team passwords', async () => {
+test('workspace cannot be opened if Google client ID is missing, without fallback to team passwords', async t => {
+  nextGoogleJourney(t);
   const original = process.env.GOOGLE_CLIENT_ID;
   try {
     delete process.env.GOOGLE_CLIENT_ID;
@@ -1052,7 +1103,8 @@ test('the welcome screen uses the Google button, does not unlock on click alone,
   } finally { global.fetch = originalFetch; global.window = originalWindow; global.location = originalLocation; }
 });
 
-test('owner can use the existing admin email with verified Workspace, without an extra owner or team setting', async () => {
+test('owner can use the existing admin email with verified Workspace, without an extra owner or team setting', async t => {
+  nextGoogleJourney(t);
   const previous = process.env.GOOGLE_OWNER_EMAIL;
   try {
     delete process.env.GOOGLE_OWNER_EMAIL;
@@ -1062,7 +1114,8 @@ test('owner can use the existing admin email with verified Workspace, without an
   } finally { process.env.GOOGLE_OWNER_EMAIL = previous; }
 });
 
-test('any verified Google account can use its personal portal; records belong to the subject and logout revokes access', async () => {
+test('any verified Google account can use its personal portal; records belong to the subject and logout revokes access', async t => {
+  nextGoogleJourney(t);
   const person = { email: 'new-person@desk.invalid', sub: 'personal-fixture-a' };
   const connected = await googleAttempt(person);
   assert.equal(connected.status, 200);
@@ -1262,7 +1315,8 @@ test('published catalogue follows the saved card, exposes only customer pricing,
     assert.equal((await httpCall('/api/ratecard')).status, 401);
   } finally { db.saveRateCard(saved); }
 });
-test('verified team Overview retains saved invoice and payment totals while guest cannot read those records', async () => {
+test('verified team Overview retains saved invoice and payment totals while guest cannot read those records', async t => {
+  nextGoogleJourney(t);
   const teamCookie = await teamSignIn();
   const headers = { cookie: teamCookie };
   const stats = await httpCall('/api/stats', 'GET', undefined, headers);
@@ -1335,7 +1389,7 @@ test('standalone password login works without Google, binds the session to the b
   }
 });
 
-test('Admin tab never opens without a successful password response or asks for a second factor', async () => {
+test('Admin tab in explicit password-only test mode waits for a successful server response', async () => {
   const { adminLogin } = await import('../frontend/js/views/login.js');
   const previous = global.fetch;
   const controls = new Map();
@@ -1360,7 +1414,7 @@ test('Admin tab never opens without a successful password response or asks for a
 });
 
 // Capture only synthetic deliveries in process. No live email provider or inbox is used.
-test('optional admin email OTP: guarded delivery, same-browser verification, atomic one-time use and fail-closed errors', async () => {
+test('admin email OTP: guarded delivery, same-browser verification, atomic one-time use and fail-closed errors', async () => {
   const savedFetch = global.fetch, realNow = Date.now;
   const envKeys = ['ADMIN_EMAIL_OTP_ENABLED', 'RESEND_API_KEY', 'EMAIL_FROM'];
   const savedEnv = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
@@ -1371,8 +1425,8 @@ test('optional admin email OTP: guarded delivery, same-browser verification, ato
   const key = random();
   const codeFrom = msg => msg.text.match(/code is (\d{6})\./)[1];
   const startDirect = body => httpCall('/api/auth/direct/login', 'POST', body || credentials, appHeaders);
-  const deviceFrom = res => res.headers.getSetCookie().find(c => c.startsWith('qd_admin_device=')).split(';')[0];
-  const verifyDirect = (ticket, code, device) => httpCall('/api/auth/direct/email-otp', 'POST', { ticket, code }, { ...appHeaders, cookie: device || '' });
+  const deviceFrom = res => res.headers.getSetCookie().map(item => item.split(';')[0]).join('; ');
+  const verifyDirect = (code, device) => httpCall('/api/auth/direct/email-otp', 'POST', { code }, { ...appHeaders, cookie: device || '' });
   try {
     Date.now = () => clock;
     global.fetch = async (url, opts) => {
@@ -1382,7 +1436,7 @@ test('optional admin email OTP: guarded delivery, same-browser verification, ato
       return Response.json(providerOK ? { id: 'mock-delivery' } : { message: 'mock error' }, { status: providerOK ? 200 : 403 });
     };
     // Password-only sessions created before enabling the feature cannot silently count as 2FA sessions.
-    delete process.env.ADMIN_EMAIL_OTP_ENABLED;
+    process.env.ADMIN_EMAIL_OTP_ENABLED = 'false';
     const old = await startDirect();
     assert.equal(old.status, 200);
     const oldCookies = old.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
@@ -1397,7 +1451,7 @@ test('optional admin email OTP: guarded delivery, same-browser verification, ato
     const first = await startDirect({ ...credentials, to: 'client@unrelated.invalid' });
     assert.equal(first.status, 200);
     assert.equal(first.value.step, 'email-otp');
-    assert.ok(!Object.hasOwn(first.value, 'code') && !Object.hasOwn(first.value, 'ok'));
+    assert.deepEqual(first.value, { step: 'email-otp', expiresInSeconds: 300 });
     assert.ok(!first.headers.getSetCookie().some(c => c.startsWith('qd_session=')));
     assert.equal(mail.length, 1);
     assert.deepEqual(mail[0].to, [credentials.email]);
@@ -1406,13 +1460,13 @@ test('optional admin email OTP: guarded delivery, same-browser verification, ato
     assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: firstDevice })).status, 401);
     assert.equal((await startDirect()).status, 429);
     assert.equal(mail.length, 1);
-    assert.equal((await verifyDirect(first.value.ticket, firstCode)).status, 401);
+    assert.equal((await verifyDirect(firstCode)).status, 401);
     clock += 61000;
     const second = await startDirect();
     assert.equal(second.status, 200);
-    assert.equal((await verifyDirect(first.value.ticket, firstCode, firstDevice)).status, 401);
+    assert.equal((await verifyDirect(firstCode, firstDevice)).status, 401);
     const device = deviceFrom(second), code = codeFrom(mail.at(-1));
-    const attempts = await Promise.all([verifyDirect(second.value.ticket, code, device), verifyDirect(second.value.ticket, code, device)]);
+    const attempts = await Promise.all([verifyDirect(code, device), verifyDirect(code, device)]);
     assert.deepEqual(attempts.map(r => r.status).sort(), [200, 401]);
     const success = attempts.find(r => r.status === 200);
     const signed = { cookie: success.headers.getSetCookie().map(c => c.split(';')[0]).join('; ') };
@@ -1421,13 +1475,13 @@ test('optional admin email OTP: guarded delivery, same-browser verification, ato
     const third = await startDirect();
     const thirdCode = codeFrom(mail.at(-1)), thirdDevice = deviceFrom(third);
     const wrong = thirdCode === '000000' ? '111111' : '000000';
-    for (let i = 0; i < 5; i++) assert.equal((await verifyDirect(third.value.ticket, wrong, thirdDevice)).status, 401);
-    assert.equal((await verifyDirect(third.value.ticket, thirdCode, thirdDevice)).status, 401);
+    for (let i = 0; i < 5; i++) assert.equal((await verifyDirect(wrong, thirdDevice)).status, 401);
+    assert.equal((await verifyDirect(thirdCode, thirdDevice)).status, 401);
     clock += 61000;
     const fourth = await startDirect();
     assert.equal(fourth.status, 200);
     clock += 301000;
-    assert.equal((await verifyDirect(fourth.value.ticket, codeFrom(mail.at(-1)), deviceFrom(fourth))).status, 401);
+    assert.equal((await verifyDirect(codeFrom(mail.at(-1)), deviceFrom(fourth))).status, 401);
     providerOK = false;
     const failed = await startDirect();
     assert.equal(failed.status, 502);
@@ -1439,7 +1493,8 @@ test('optional admin email OTP: guarded delivery, same-browser verification, ato
   }
 });
 
-test('team-bound admin OTP cannot be redeemed by a different team session', async () => {
+test('team-bound admin OTP cannot be redeemed by a different team session', async t => {
+  nextGoogleJourney(t);
   const teamA = await teamSignIn();
   const teamB = await teamSignIn();
   const previous = global.fetch;
@@ -1458,10 +1513,15 @@ test('team-bound admin OTP cannot be redeemed by a different team session', asyn
     const headers = { ...appHeaders, cookie: teamA };
     const challenge = await httpCall('/api/auth/login', 'POST', { email: db.load().admin.email, password: rotatedPassword }, headers);
     assert.equal(challenge.value.step, 'email-otp');
-    assert.equal(challenge.headers.get('set-cookie'), null);
-    const proof = { ticket: challenge.value.ticket, code: otp };
-    assert.equal((await httpCall('/api/auth/email-otp', 'POST', proof, { ...appHeaders, cookie: teamB })).status, 401);
-    assert.equal((await httpCall('/api/auth/email-otp', 'POST', proof, headers)).status, 200);
+    assert.deepEqual(challenge.value, { step: 'email-otp', expiresInSeconds: 300 });
+    const cookies = challenge.headers.getSetCookie();
+    assert.equal(cookies.length, 1);
+    assert.ok(cookies[0].startsWith('qd_mfa_login=') && cookies[0].includes('HttpOnly'));
+    const verify = team => httpCall('/api/auth/email-otp', 'POST', { code: otp }, {
+      ...appHeaders, cookie: [team, cookies[0].split(';')[0]].join('; '),
+    });
+    assert.equal((await verify(teamB)).status, 401);
+    assert.equal((await verify(teamA)).status, 200);
   } finally {
     global.fetch = previous; Date.now = realNow;
     for (const k of names) { if (original[k] === undefined) delete process.env[k]; else process.env[k] = original[k]; }

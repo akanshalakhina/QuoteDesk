@@ -1,0 +1,35 @@
+{
+  "name": "QuoteDesk · Quotes and invoices",
+  "short_name": "QuoteDesk",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f3f6fa",
+  "theme_color": "#15273e",
+  "description": "Manage quotations, approvals, billing and payment milestones.",
+  "icons": [
+    {
+      "src": "/launch-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/launch-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Quotes",
+      "url": "/#quotes"
+    },
+    {
+      "name": "History",
+      "url": "/#history"
+    }
+  ]
+}

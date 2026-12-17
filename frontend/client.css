@@ -1,0 +1,22 @@
+/* Client pages: accept, confirmation and UPI payment (served by the API with a strict CSP). */
+*{box-sizing:border-box}body{margin:0;background:#f3f4f6;font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#171717}
+.top{background:#171717;color:#fff;padding:18px 24px;font-weight:700;font-size:17px}.top .badge{display:inline-block;width:28px;height:28px;line-height:28px;border-radius:7px;background:#2563eb;color:#fff;text-align:center;font-size:15px;margin-right:10px;vertical-align:middle}.top span{float:right;font-weight:400;font-size:13px;color:#d1d5db;margin-top:2px}
+main{max-width:620px;margin:28px auto;padding:0 16px}.card{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:28px;margin-bottom:16px}
+h1{font-size:24px;line-height:1.25;margin:0 0 6px}h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b7280;margin:0 0 12px}
+.muted{color:#6b7280}.facts{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid #e5e7eb;border-radius:10px;background:#f8fafc;margin:20px 0}
+.facts div{padding:12px 14px}.facts div+div{border-left:1px solid #e5e7eb}.facts small{display:block;color:#6b7280;font-size:12px}.facts b{font-size:16px}.facts .hi{color:#1d4ed8}
+.items{list-style:none;margin:0;padding:0}.items li{display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-bottom:1px solid #e5e7eb;font-size:14px}.items li:last-child{border:0}
+.items .tot{font-weight:700;font-size:16px;border-top:1px solid #171717;padding-top:12px}.items .tot span:last-child{color:#1d4ed8}
+.steps{list-style:none;margin:0;padding:0;counter-reset:s}.steps li{position:relative;padding:0 0 16px 40px;font-size:14px}.steps li:before{counter-increment:s;content:counter(s);position:absolute;left:0;top:0;width:26px;height:26px;border-radius:13px;background:#eff6ff;color:#1d4ed8;font-weight:700;font-size:13px;text-align:center;line-height:26px}
+.steps li.done:before{content:"✓";background:#dcfce7;color:#15803d}.steps b{display:block}
+.ok{width:56px;height:56px;border-radius:28px;background:#dcfce7;color:#15803d;font-size:28px;line-height:56px;text-align:center;margin-bottom:16px}
+.b{display:inline-block;font:inherit;font-weight:700;padding:13px 24px;border-radius:8px;border:1px solid #1d4ed8;background:#1d4ed8;color:#fff;cursor:pointer;text-decoration:none;margin:4px 8px 4px 0}
+.b2{background:#fff;color:#171717;border-color:#d1d5db}.note{font-size:13px;color:#6b7280;margin:12px 0 0}
+blockquote{margin:0;border-left:3px solid #1d4ed8;background:#f8fafc;padding:10px 14px;font-style:italic;color:#374151;font-size:14px}
+@media(max-width:520px){.facts{grid-template-columns:1fr}.facts div+div{border-left:0;border-top:1px solid #e5e7eb}.card{padding:20px}}
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:10px;background:#f3f4f6;color:#6b7280}.tag.paid{background:#dcfce7;color:#15803d}.tag.due{background:#eff6ff;color:#1d4ed8}
+.qrbox{text-align:center;padding:8px 0}.qrbox svg,.qrbox img{width:min(100%,256px);height:auto;aspect-ratio:1;border:1px solid #e5e7eb;border-radius:12px;padding:8px;background:#fff}
+.qrbox.dead svg,.qrbox.dead img{opacity:.15;filter:blur(2px)}.timer{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}.timer.low{color:#dc2626}
+.pay-controls{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}.pay-controls .b{margin:0;min-height:44px}.err{color:#991b1b;font-size:14px}.hide{display:none!important}
+#message{padding:12px 16px;border-radius:10px;background:#eef5ff;color:#1e3a5f}#message:empty,.err:empty{display:none}
+.center{text-align:center}.right{text-align:right}.tight{margin:4px 0}.wrap{overflow-wrap:anywhere}.mt20{margin-top:20px}

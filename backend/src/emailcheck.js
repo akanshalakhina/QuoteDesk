@@ -4,6 +4,7 @@
 //  4. the domain must accept mail (DNS MX record)   5. never again after a hard bounce or spam complaint
 const dns = require('dns').promises;
 const db = require('./db');
+const { digest } = require('./operations');
 
 const TYPOS = {
   'gmial.com': 'gmail.com', 'gmai.com': 'gmail.com', 'gamil.com': 'gmail.com', 'gnail.com': 'gmail.com', 'gmail.co': 'gmail.com',
@@ -53,20 +54,31 @@ async function checkEmail(raw) {
   const domain = email.split('@')[1];
   if (TYPOS[domain]) return { ok: false, email, reason: `Did you mean ${email.split('@')[0]}@${TYPOS[domain]}?`, suggestion: `${email.split('@')[0]}@${TYPOS[domain]}` };
   if (THROWAWAY.has(domain)) return { ok: false, email, reason: 'Please use a permanent email address, not a temporary inbox' };
-  const blocked = (db.load().suppressed || []).find((x) => x.email === email);
+  const blocked = suppression(email);
   if (blocked) return { ok: false, email, reason: `Emails to this address ${blocked.why === 'complaint' ? 'were marked as spam' : 'bounced'} earlier, so we do not send to it` };
   const mx = await domainTakesMail(domain);
   if (mx === 'no') return { ok: false, email, reason: `${domain} does not accept email. Check the spelling.` };
   return { ok: true, email, checked: mx === 'yes' ? 'mail server found' : 'format only, DNS did not answer' };
 }
 
-// Called from the Resend webhook (email.bounced / email.complained)
+// Suppression is independent of event receipt expiry. Keep the first
+// complaint even when a later event describes a lower-priority bounce.
+const mailboxKey = email => digest('mailbox', String(email).trim().toLowerCase());
+function suppression(email) {
+  const key = mailboxKey(email);
+  return db.load().suppressed.find(row => row.key === key || (row.email && mailboxKey(row.email) === key));
+}
 function suppress(email, why) {
-  const s = db.load();
-  const e = String(email || '').toLowerCase();
-  if (!e) return;
-  s.suppressed = [{ email: e, why, at: new Date().toISOString() }, ...(s.suppressed || []).filter((x) => x.email !== e)].slice(0, 2000);
+  const address = String(email || '').trim().toLowerCase();
+  if (!address || address.length > 254 || !address.includes('@')) return false;
+  const store = db.load();
+  const previous = suppression(address);
+  if (previous && (previous.why === 'complaint' || previous.why === why)) return false;
+  const key = mailboxKey(address);
+  const row = { key, why, at: new Date().toISOString() };
+  store.suppressed = [row, ...store.suppressed.filter(item => item !== previous)];
   db.save();
+  return true;
 }
 
-module.exports = { checkEmail, suppress };
+module.exports = { checkEmail, suppression, suppress };

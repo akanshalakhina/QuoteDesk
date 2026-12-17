@@ -14,8 +14,8 @@ export async function templateView(root, { internal = false, canManage = false }
         <div class="row2"><label class="f">Complexity<select class="in" data-complexity><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
         <label class="f">Delivery<select class="in" data-urgency><option value="normal">Normal</option><option value="rush">Rush</option></select></label></div>
         <h2>Included services</h2><div class="picker" data-services>${data.services.map(c => `<div class="pick" data-service="${esc(c.id)}">
-          <input type="checkbox" aria-label="Include ${esc(c.name)}"><span><span class="nm">${esc(c.name)}</span><span class="mt">Per ${esc(c.unit)}</span></span>
-          <input class="in" style="max-width:6rem" type="number" min="1" max="1000" step="1" value="${esc(c.defaultQty)}" aria-label="Quantity for ${esc(c.name)}"></div>`).join('')}</div>
+          <input type="checkbox" aria-label="Include ${esc(c.name)}"><span><span class="nm">${esc(c.name)}</span><span class="mt">Per ${esc(c.unit)}${c.category ? ` · ${esc(c.category)}` : ''}</span></span>
+          <input class="u-maxw-6rem in" type="number" min="1" max="1000" step="1" value="${esc(c.defaultQty)}" aria-label="Quantity for ${esc(c.name)}"></div>`).join('')}</div>
         ${canManage ? `<div class="divider"></div><label class="f">Team template name<input class="in" data-name maxlength="80" placeholder="e.g. Starter website with CRM"></label>
         <div class="toolbar"><button class="btn" type="button" data-save disabled>Save team template</button><button class="primary" type="button" data-use disabled>Use in new quote</button></div>` : ''}
         <p class="ferr" data-error role="alert"></p></div></section>
