@@ -65,8 +65,9 @@ before(async () => {
 });
 beforeEach(() => {
   for (const key of ['VERCEL', 'VERCEL_ENV', 'VERCEL_TARGET_ENV']) delete process.env[key];
+  delete process.env.ADMIN_EMAIL_OTP_ENABLED;
   Object.assign(process.env, {
-    NODE_ENV: 'production', ADMIN_EMAIL_OTP_ENABLED: 'false',
+    NODE_ENV: 'production',
     RESEND_API_KEY: mailKey, EMAIL_FROM: sender,
   });
   // Advance past every fixture quota between independent user journeys.
@@ -147,13 +148,18 @@ async function registerCode() {
   return display;
 }
 
-test('production and unknown environments enforce MFA even if the opt-out is set', () => {
+test('production and unknown environments use email codes unless the owner explicitly opts out', () => {
   assert.equal(mfa.policy().mandatory, true);
   assert.equal(mfa.policy().enabled, true);
   delete process.env.NODE_ENV;
   assert.equal(mfa.policy().enabled, true);
   Object.assign(process.env, { VERCEL_ENV: 'production', NODE_ENV: 'development' });
   assert.equal(mfa.policy().enabled, true);
+  process.env.ADMIN_EMAIL_OTP_ENABLED = 'unknown';
+  assert.equal(mfa.policy().enabled, true);
+  process.env.ADMIN_EMAIL_OTP_ENABLED = 'false';
+  assert.equal(mfa.policy().enabled, false, 'An explicit opt-out by the deployment owner is honoured');
+  delete process.env.ADMIN_EMAIL_OTP_ENABLED;
   process.env.VERCEL_ENV = 'preview';
   process.env.VERCEL_TARGET_ENV = 'production';
   assert.equal(mfa.policy().enabled, true);
@@ -176,6 +182,8 @@ test('only an explicit non-production opt-out permits password-only sign-in', as
   assert.equal((await login()).ok, true);
   assert.equal((await adminView()).security.emailOtp, false);
   assert.equal(messages.length, 0);
+  // Turning email codes back on ends sessions that signed in with a password only.
+  delete process.env.ADMIN_EMAIL_OTP_ENABLED;
   process.env.NODE_ENV = 'production';
   const me = await request('/api/team/me', undefined, 200, 'GET');
   assert.equal(me.admin, false);
@@ -248,7 +256,7 @@ test('Resend rejection, incomplete response and network outage do not issue a ch
 });
 
 test('a test email is confirmed by the recipient, not by Resend acceptance', async () => {
-  process.env.NODE_ENV = 'staging';
+  Object.assign(process.env, { NODE_ENV: 'staging', ADMIN_EMAIL_OTP_ENABLED: 'false' });
   await login();
   const route = '/api/admin/test-delivery';
   const start = await request(route, { current: password });

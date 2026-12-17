@@ -17,7 +17,7 @@ function mailConfig() {
   return { key, from };
 }
 
-// An unknown runtime, production marker or unrecognised switch can never opt out.
+// Unknown runtimes and unrecognised values keep the code on; only an explicit 'false' opts out.
 // Vercel identifies Preview explicitly even when its build runs in production mode.
 function policy() {
   const deployment = value('VERCEL_ENV');
@@ -27,8 +27,10 @@ function policy() {
   const nonProduction = hosted
     ? ['preview', 'development'].includes(deployment) && target !== 'production'
     : ['development', 'staging', 'test'].includes(node);
+  // On by default everywhere. The deployment owner can explicitly switch the
+  // login email code off with ADMIN_EMAIL_OTP_ENABLED=false (e.g. for testing).
   const mandatory = !!value('RAILWAY_ENVIRONMENT_ID') || !nonProduction;
-  const enabled = mandatory || value('ADMIN_EMAIL_OTP_ENABLED') !== 'false';
+  const enabled = value('ADMIN_EMAIL_OTP_ENABLED') !== 'false';
   return { mandatory, enabled, mailReady: !!mailConfig() };
 }
 

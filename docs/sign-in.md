@@ -23,7 +23,7 @@ Open **Admin** in the sidebar, or use `/?view=dashboard#admin`. Enter the curren
 
 | Environment | Administrator policy |
 |---|---|
-| Production, including Vercel Production and deployed Railway environments | Required. Setting `ADMIN_EMAIL_OTP_ENABLED=false` does not disable it. |
+| Production, including Vercel Production and deployed Railway environments | On by default. The deployment owner can switch the login code off with `ADMIN_EMAIL_OTP_ENABLED=false` (for example while someone tests the app); remove the variable and redeploy to turn it back on. |
 | Vercel Preview / Development or local `NODE_ENV=development`, `staging` or `test` | Required by default. Only an explicit `ADMIN_EMAIL_OTP_ENABLED=false` enables password-only testing. Use an isolated database and synthetic accounts. |
 | Missing or unrecognized deployment identity | Required. Do not treat a missing flag as permission to skip verification. |
 
