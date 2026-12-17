@@ -128,9 +128,19 @@ const COOKIE = 'qd_session';
 // is kept only as a hash in storage and can be changed from the Admin panel.
 function adminRecord() {
   const s = db.load();
-  if (s.admin) return s.admin;
   const email = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   const pw = process.env.ADMIN_PASSWORD || '';
+  if (s.admin) {
+    // One-time owner handover, set only by whoever controls the deployment's
+    // environment: ADMIN_RESET_FROM must equal the saved admin email. The next
+    // sign-in with the new ADMIN_EMAIL / ADMIN_PASSWORD replaces the account.
+    // Once moved, the saved email no longer matches, so it cannot repeat.
+    const from = (process.env.ADMIN_RESET_FROM || '').trim().toLowerCase();
+    if (from && email && pw && from === String(s.admin.email || '').toLowerCase() && from !== email) {
+      return { email, bootstrap: true, resetFrom: s.admin.email };
+    }
+    return s.admin;
+  }
   if (!email || !pw) return null;
   return { email, bootstrap: true };
 }
@@ -532,9 +542,16 @@ async function loginPassword(body, req, res) {
     throw bad('Email or password is not correct', 401);
   }
   if (a.bootstrap) {
+    const resetFrom = a.resetFrom;
     a = { email: a.email, passHash: hashPassword(pw), createdAt: new Date().toISOString() };
     s.admin = a;
-    audit('admin_created', 'Administrator account initialized', req);
+    if (resetFrom) {
+      // The previous mailbox, password, recovery code and authenticator no longer apply.
+      s.sessions = [];
+      audit('admin_reset', `Administrator moved from ${resetFrom} to ${a.email} by the deployment owner`, req);
+    } else {
+      audit('admin_created', 'Administrator account initialized', req);
+    }
   }
   if (!req.team) req.newAdminDevice = crypto.randomBytes(32).toString('hex');
   confirmApp(a, body, req);

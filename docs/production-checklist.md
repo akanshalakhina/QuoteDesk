@@ -21,6 +21,7 @@ QuoteDesk is delivered as **one isolated instance per customer**: its own Vercel
 | `RESEND_WEBHOOK_SECRET` | Recommended | Bounce and complaint tracking, and enquiries by email. Resend webhook: `<site>/api/intake/resend` with `email.received`, `email.bounced`, `email.complained`. |
 | `GOOGLE_CLIENT_ID` | For Google sign-in | Shows **Continue with Google**. Setup is in `E:\Invoice\QuoteDesk\docs\sign-in.md`. No client secret is used. |
 | `INTAKE_SECRET` | Optional generic mail forwarder | Use the `X-Intake-Secret` header only at `<site>/api/intake/email`. Supply a stable `Idempotency-Key` per message. Without an ID, the same content is recognized for 15 minutes. |
+| `ADMIN_RESET_FROM` | Only for a one-time handover | Set to the currently saved admin email (for example a placeholder address) together with the new `ADMIN_EMAIL` and `ADMIN_PASSWORD`. The next sign-in with the new email and password moves the account, ends old admin sessions and records `admin_reset`. Remove it afterwards. |
 | `GOOGLE_OWNER_EMAIL` | Optional | Only when the owner's Google address differs from `ADMIN_EMAIL`. |
 | `OPENROUTER_API_KEY` | Optional | Only for explicitly requested admin assistance. Public enquiries use the local catalogue and keyword logic. |
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` | Optional | Automatic payment confirmation. Webhook: `<site>/api/payments/razorpay`. |
