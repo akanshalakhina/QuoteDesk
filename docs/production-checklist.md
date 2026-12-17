@@ -81,3 +81,7 @@ In **Admin** set the business details (name, GSTIN, address) and the UPI ID that
 - Changes are saved one at a time per workspace. This suits a small team; while one long request is saving, another may be asked to retry.
 - AI assistance is optional. The shared cap is one attempted request per 21 free-text briefs, including failed calls and optional drafting tools.
 - One administrator account per instance. Approved Google staff can be restricted to their own submissions or read the workspace, with a separate opt-in right to submit drafts for review.
+
+## Content Security Policy note
+
+The static app page allows `'unsafe-inline'` in `style-src` only because Google Identity Services (the Sign in with Google button) injects its own `<style>` element and inline style attributes. Without it the button renders unstyled. QuoteDesk's own markup uses no inline styles, scripts stay restricted to `'self'` and Google's client, and the server-rendered client pages (invoice, accept, pay) keep a strict `style-src 'self'`. ZAP will report this one Medium item for the app page; it is an accepted, documented exception.
