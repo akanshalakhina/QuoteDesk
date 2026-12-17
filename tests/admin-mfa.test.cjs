@@ -192,6 +192,34 @@ test('correct credentials in production wait for a confirmed email; wrong creden
   assert.equal(db.load().sessions[0].factor, 'email');
 });
 
+test('the deployment owner can move a saved administrator to a new mailbox once', async () => {
+  await enterAdmin();
+  const moved = 'new.owner@fixture.invalid';
+  const movedPassword = random() + 'Q9';
+  Object.assign(process.env, { ADMIN_RESET_FROM: admin, ADMIN_EMAIL: moved, ADMIN_PASSWORD: movedPassword });
+  try {
+    jar = new Map();
+    await request('/api/auth/direct/login', { email: moved, password: random() }, 401);
+    assert.equal(db.load().admin.email, admin, 'A wrong deployment password must not move the account');
+    advance(16 * 60000);
+    const start = await request('/api/auth/direct/login', { email: moved, password: movedPassword });
+    assert.equal(start.step, 'email-otp');
+    assert.deepEqual(mailRequests().at(-1).to, [moved], 'The code goes to the new mailbox');
+    await request('/api/auth/direct/email-otp', { code: readCode() });
+    assert.equal(db.load().admin.email, moved);
+    assert.equal(db.load().sessions.length, 1, 'Earlier administrator sessions end');
+    assert.ok(db.load().audit.some(row => row.type === 'admin_reset'));
+    jar = new Map();
+    await request('/api/auth/direct/login', { email: admin, password }, 401);
+    advance(16 * 60000);
+    assert.equal((await request('/api/auth/direct/login', { email: moved, password: movedPassword })).step, 'email-otp');
+    assert.equal(db.load().audit.filter(row => row.type === 'admin_reset').length, 1, 'The switch runs once');
+  } finally {
+    Object.assign(process.env, { ADMIN_EMAIL: admin, ADMIN_PASSWORD: password });
+    delete process.env.ADMIN_RESET_FROM;
+  }
+});
+
 test('missing key, missing sender or malformed sender blocks admin login', async () => {
   delete process.env.RESEND_API_KEY;
   await login(502);
