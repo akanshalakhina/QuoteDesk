@@ -100,11 +100,12 @@ function welcome(root) {
 export async function login(root, onDone) {
   const params = new URLSearchParams(globalThis.location?.search || '');
   const guestDashboard = params.get('access') !== 'account' && params.get('view') === 'dashboard';
-  if (!guestDashboard) welcome(root);
+  // Ask the server first, so a signed-in user never sees the welcome card flash on reload.
   let me = null;
-  try { me = await api('/api/team/me', { keepSession: true }); } catch { /* the welcome screen stays usable */ }
+  try { me = await api('/api/team/me', { keepSession: true }); } catch { /* show the welcome screen below */ }
   if (me?.email && ['team', 'personal'].includes(me.workspace)) { root.replaceChildren(); onDone(me); return; }
   if (guestDashboard) { root.replaceChildren(); onDone({ workspace: 'guest', admin: false, ...(me?.recoveryEnabled ? { recoveryEnabled: true } : {}) }); return; }
+  welcome(root);
   let google = false;
   try { google = await showGoogleButton(root, '/'); } catch { google = false; } // blocked network, for example
   if (!google) {

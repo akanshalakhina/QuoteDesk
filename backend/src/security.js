@@ -395,9 +395,12 @@ async function manageAuthenticator(body, req, res) {
   return { ok: true };
 }
 
+// Sensitive changes always need the current password. When email codes are on,
+// they also need a fresh code, so mail delivery must work. If the deployment
+// owner explicitly switched email codes off, the current password authorises it.
 function requireSecondFactor() {
   const { enabled, mailReady } = mfa.policy();
-  if (!enabled || !mailReady) throw bad('Set up email verification first. A password alone cannot authorise this change.', 403);
+  if (enabled && !mailReady) throw bad('Set up email verification first. A password alone cannot authorise this change.', 403);
 }
 
 async function authorizeChange(action, details, body, req, res, newAddress = null) {

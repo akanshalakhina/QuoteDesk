@@ -249,13 +249,14 @@ export async function admin(view, { sub, setRateCard }) {
 
   function draw() {
     const tabs = [['payments', 'Payments'], ['business', 'Business details'], ['workspace', 'Workspace'], ['transactions', 'Transactions'], ['security', 'Security'], ['activity', 'Activity']];
-    const verified = a.security.emailOtp && a.security.mailReady;
-    const locked = verified ? '' : '<p class="notice info">Set up email verification to change the receiving account, staff access, password or sign-in email. A password alone is not enough.</p>';
+    // Email codes on: changes need working mail. Codes switched off by the owner: the current password is enough.
+    const verified = !a.security.emailOtp || a.security.mailReady;
+    const locked = verified ? '' : '<p class="notice info">Set up email delivery to change the receiving account, staff access, password or sign-in email.</p>';
     let inner = '';
     if (tab === 'payments') {
       const p = a.payment;
       inner = `<form class="card" data-form novalidate>
-        ${locked}<div class="setsec"><div><h3>Payment QR codes</h3><p>${p.gateway === 'razorpay' ? 'Razorpay receives payments through your linked merchant account, not the UPI ID below. Extra captures: ' + (p.autoRefund ? 'automatic refund checks enabled.' : 'manual refund review.') : `Direct UPI · ${p.bankFeed ? 'Bank feed configured. Check unmatched credits manually.' : 'Manual bank verification. No connected bank feed.'} Expiry hides a QR, but saved copies may still work.`}</p></div><div class="formgrid">
+        ${locked}<div class="setsec"><div><h3>Payment QR codes</h3>${p.gateway === 'razorpay' ? `<p>Razorpay receives payments through your linked merchant account, not the UPI ID below. Extra captures: ${p.autoRefund ? 'automatic refund checks enabled.' : 'manual refund review.'}</p>` : ''}</div><div class="formgrid">
           <label class="f"><span class="lbl">UPI ID</span><input class="in mono" name="upiId" ${verified ? '' : 'readonly'} value="${esc(p.upiId)}" placeholder="business@okhdfcbank" autocomplete="off"><span class="help">${p.upiId ? `Changes apply to new codes only. ${p.pendingDirect} unresolved code(s) keep their original receiving account.` : 'Not set yet: clients cannot pay by QR until you add it'}</span></label>
           <label class="f"><span class="lbl">Name shown to the payer</span><input class="in" name="payeeName" ${verified ? '' : 'readonly'} value="${esc(p.payeeName)}" placeholder="Your business name"></label>
           <label class="f"><span class="lbl">QR display time</span><select class="in" name="qrSeconds">
