@@ -1,37 +1,111 @@
-// Small store with two backends:
+// Small workspace store with a common revision and lease contract:
+//  - Supabase Postgres, only when QD_STORAGE=supabase and the project RPC is provisioned.
 //  - Redis (Upstash REST) when KV_REST_API_URL / UPSTASH_REDIS_REST_URL is set. Use this on Vercel,
 //    where every request can land on a different serverless instance and /tmp is not shared.
-//  - JSON files otherwise (local `npm start`).
+//  - JSON files for single-process local development.
 // The rest of the code reads and writes the in-memory copy synchronously; the server calls
 // init() before each request and flush() before answering.
 const fs = require('fs');
 const path = require('path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { randomUUID } = require('node:crypto');
+const sessions = require('./sessions');
+const { providerFetch, storageConfig } = require('./urls');
+const ops = require('./operations');
+const ledger = require('./ledger');
 
 const BUNDLED = path.join(__dirname, '..', 'data');
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : process.env.VERCEL ? '/tmp/invoice-data' : BUNDLED;
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const RATECARD_FILE = path.join(DATA_DIR, 'ratecard.json');
 
-const REDIS_URL = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '');
-const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
-const useRedis = !!(REDIS_URL && REDIS_TOKEN);
-const PREFIX = process.env.REDIS_PREFIX || 'quotedesk';
+const config = storageConfig();
+const { origin: REDIS_URL, token: REDIS_TOKEN, prefix: PREFIX } = config;
+const useRedis = config.backend === 'redis';
+const usePostgres = config.backend === 'supabase';
+const remote = useRedis || usePostgres;
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-if (!useRedis && !fs.existsSync(RATECARD_FILE)) fs.copyFileSync(path.join(BUNDLED, 'ratecard.json'), RATECARD_FILE);
+if (config.valid && !remote) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(RATECARD_FILE)) fs.copyFileSync(path.join(BUNDLED, 'ratecard.json'), RATECARD_FILE);
+}
 
 const empty = () => ({ quotes: [], cache: [], counters: { quote: 0, invoice: 0 }, aiUsage: { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, usd: 0 } });
-const bundledRateCard = () => JSON.parse(fs.readFileSync(path.join(BUNDLED, 'ratecard.json'), 'utf8'));
+const starters = JSON.parse(fs.readFileSync(path.join(BUNDLED, 'ratecard.json'), 'utf8'));
+const bundledRateCard = () => structuredClone(starters);
+// Upgrade metadata on existing cards without adding deleted services, changing
+// customer hours or making a private price list publicly available by accident.
+function catalogDefaults(rc) {
+  rc.autoSend.maxServices ??= 6;
+  rc.autoSend.maxCategories ??= 3;
+  rc.autoSend.maxBriefWords ??= 100;
+  rc.aiAssist ??= true;
+  for (const service of rc.catalog) {
+    const starter = starters.catalog.find(s => s.id === service.id);
+    service.category ||= starter?.category || 'Other';
+    service.maxAutoQty ??= starter?.maxAutoQty || Math.max(1, service.defaultQty || 1);
+    service.scopeNote ??= service.name === starter?.name ? starter.scopeNote : '';
+  }
+  return rc;
+}
+function missingServices(rc) {
+  return bundledRateCard().catalog.filter(s => !rc.catalog.some(c => c.id === s.id || c.name.toLowerCase() === s.name.toLowerCase()));
+}
 
 // Each request gets its own snapshot and dirty flags. Requests that change data also take
 // one write lock per workspace, so two saves can never overwrite each other (see init/flush).
 const scope = new AsyncLocalStorage();
-const newState = () => ({ db: null, rateCard: null, dirtyDb: false, dirtyRc: false, lock: null, rev: '0', sync: '' });
+const newState = () => ({
+  db: null, rateCard: null, dirtyDb: false, dirtyRc: false, lock: null, rev: '0', sync: '',
+  business: false, afterCommit: [],
+});
 const local = newState();
-const state = () => useRedis ? scope.getStore() : local;
-const requestScope = fn => useRedis ? scope.run(newState(), fn) : fn();
+const state = () => scope.getStore() || local;
+const requestScope = fn => scope.run(newState(), fn);
+
+// The file adapter is for one Node process. Give each HTTP request its own
+// working copy; a reader never sees an in-progress invoice or payment.
+async function initLocal(st, lock) {
+  if (st === local) { load(); return; }
+  if (lock && !st.lock) {
+    const deadline = performance.now() + LOCK_WAIT_MS;
+    while (local.lock) {
+      if (performance.now() >= deadline) throw busy('The workspace is busy. Try again in a moment.');
+      await sleep(10);
+    }
+    st.lock = local.lock = randomUUID();
+  }
+  local.db ||= readLocal();
+  st.db = structuredClone(local.db);
+  st.rev = local.rev;
+}
+
+function publishLocal(data) {
+  // Keep stable references for local observers, but never share a mutable
+  // object between the committed store and a request still in progress.
+  const copy = structuredClone(data);
+  const previous = new Map(local.db.quotes.map(q => [q.id, q]));
+  copy.quotes = copy.quotes.map(q => {
+    const target = previous.get(q.id);
+    if (!target) return q;
+    for (const field of Object.keys(target)) if (!Object.hasOwn(q, field)) delete target[field];
+    return Object.assign(target, q);
+  });
+  for (const field of Object.keys(local.db)) if (!Object.hasOwn(copy, field)) delete local.db[field];
+  Object.assign(local.db, copy);
+}
+
+function flushLocal(st) {
+  if (st.lock && (local.lock !== st.lock || local.rev !== st.rev)) throw busy('The workspace has changed. Refresh and retry.');
+  if (!st.lock && (local.lock || local.rev !== st.rev)) return;
+  if (st.dirtyDb) {
+    atomicJson(DB_FILE, st.db);
+    publishLocal(st.db);
+  }
+  if (st.dirtyRc) atomicJson(RATECARD_FILE, st.rateCard);
+  st.rev = local.rev = String(Number(local.rev) + 1);
+}
+
 function atomicJson(file, obj) {
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
@@ -40,18 +114,56 @@ function atomicJson(file, obj) {
   } finally { fs.rmSync(tmp, { force: true }); }
 }
 
+// One tightly scoped Data API request per atomic database operation. Never
+// forward database error text or configuration values into an application log.
+async function postgres(action, data = {}) {
+  requireStorage();
+  if (!usePostgres) throw busy('The private database is not configured.');
+  try {
+    const response = await providerFetch('supabase', `${config.origin}/rest/v1/rpc/quotedesk_store`, {
+      method: 'POST', signal: AbortSignal.timeout(6500),
+      headers: { apikey: config.token, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ p_scope: PREFIX, p_action: action, p_data: data }),
+    });
+    if (response.ok) return await response.json();
+  } catch { /* Never fall back to a different workspace. */ }
+  throw busy('The private database is temporarily unavailable. Check the record before retrying.');
+}
+
+async function saveArchive(ciphertext) {
+  if (typeof ciphertext !== 'string' || ciphertext.length > 2800000 || ciphertext.length < 72 ||
+      !/^[a-zA-Z0-9+/]+={0,2}$/.test(ciphertext)) throw Object.assign(new Error('Invalid encrypted backup.'), { code: 400 });
+  const bytes = Buffer.from(ciphertext, 'base64');
+  if (bytes.toString('base64') !== ciphertext || bytes.toString('utf8', 0, 7) !== 'QDESK01') {
+    throw Object.assign(new Error('Choose an encrypted QuoteDesk backup.'), { code: 400 });
+  }
+  const id = randomUUID();
+  if (await postgres('archive-save', { id, ciphertext }) !== true) throw busy('Backup was not confirmed.');
+  return id;
+}
+async function listArchives() {
+  const items = await postgres('archive-list');
+  if (!Array.isArray(items)) throw busy('Backup list is unavailable.');
+  return items.map(({ id, at }) => ({ id, at }));
+}
+async function readArchive(id) {
+  if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw Object.assign(new Error('Choose a backup.'), { code: 400 });
+  const data = await postgres('archive-read', { id });
+  if (typeof data !== 'string') throw Object.assign(new Error('This backup is not available.'), { code: 400 });
+  return data;
+}
+
 async function redis(cmd) {
-  if (new URL(REDIS_URL).protocol !== 'https:') throw new Error('Redis requires HTTPS');
   // Upstash may answer reads from a replica. Passing back the token of this request's last
   // answer keeps every later read in the request at least as fresh as that point.
   const st = scope.getStore();
   const headers = { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' };
   if (st?.sync) headers['upstash-sync-token'] = st.sync;
-  const r = await fetch(REDIS_URL, { redirect: 'error', signal: AbortSignal.timeout(10000), method: 'POST', headers, body: JSON.stringify(cmd) });
+  const r = await providerFetch('redis', REDIS_URL, { signal: AbortSignal.timeout(10000), method: 'POST', headers, body: JSON.stringify(cmd) });
   const sync = r.headers?.get?.('upstash-sync-token');
   if (st && sync && /^[\x21-\x7e]{1,512}$/.test(sync)) st.sync = sync;
   const out = await r.json().catch(() => ({}));
-  if (!r.ok || out.error || !Object.hasOwn(out, 'result')) throw new Error(`Storage error: ${out.error || r.status}`);
+  if (!r.ok || out.error || !Object.hasOwn(out, 'result')) throw busy('Storage is temporarily unavailable.');
   return out.result;
 }
 
@@ -70,7 +182,9 @@ function normalize(d) {
 
 // A serverless deployment without Redis would keep every record in a per-instance temp
 // folder and lose it. Refuse to serve private data that way instead of failing silently.
-const MISCONFIGURED = !!process.env.VERCEL && !useRedis;
+function requireStorage() {
+  if (!config.valid) throw busy('Storage configuration is incomplete or conflicting. Contact the owner.');
+}
 const busy = (message) => Object.assign(new Error(message), { code: 503 });
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -114,7 +228,8 @@ async function lockAndRead() {
   const token = randomUUID();
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
-    const got = await redis(['EVAL', LOCK_AND_READ, 4, ...KEYS, token, LOCK_MS]);
+    const got = usePostgres ? await postgres('lock', { lease: token }) :
+      await redis(['EVAL', LOCK_AND_READ, 4, ...KEYS, token, LOCK_MS]);
     if (Array.isArray(got)) return { token, snapshot: got };
     if (Date.now() >= deadline) throw busy('The workspace is busy saving another change. Please try again in a moment.');
     await sleep(100 + Math.random() * 150);
@@ -123,32 +238,58 @@ async function lockAndRead() {
 
 // Load fresh data for this request. A request that will change data passes { lock: true }.
 async function init({ lock = false } = {}) {
-  if (MISCONFIGURED) throw busy('Storage is not configured for this deployment. Contact the owner.');
+  requireStorage();
   const st = state();
   st.dirtyDb = false; st.dirtyRc = false;
-  if (!useRedis) { load(); return; }
+  if (!remote) return initLocal(st, lock);
   let snapshot;
   if (lock && !st.lock) {
     const got = await lockAndRead();
     st.lock = got.token;
     snapshot = got.snapshot;
   } else {
-    snapshot = await Promise.all([redis(['GET', DB_KEY]), redis(['GET', RC_KEY]), redis(['GET', REV_KEY])]);
+    // A reader must not pair an old workspace with a newer revision during a write.
+    snapshot = usePostgres ? await postgres('read') : await redis(['MGET', DB_KEY, RC_KEY, REV_KEY]);
   }
+  if (!Array.isArray(snapshot) || snapshot.length !== 3) throw busy('Could not read a complete workspace snapshot.');
   const [d, rc, rev] = snapshot;
   st.db = normalize(d ? JSON.parse(d) : empty());
-  st.rateCard = rc ? JSON.parse(rc) : bundledRateCard();
+  st.rateCard = rc ? catalogDefaults(JSON.parse(rc)) : bundledRateCard();
+  if (!rc && st.lock) st.dirtyRc = true; // seed only an empty rate card, inside the first durable write
   st.rev = String(rev || '0');
 }
 
 // Save pending changes. { release: true } also frees the write lock, in the same step when there is something to save.
 async function flush({ release: free = false } = {}) {
-  if (!useRedis) return;
   const st = state();
+  if (!remote && st === local) return;
   if (!st.dirtyDb && !st.dirtyRc) { if (free) await release(); return; }
+  if (st.dirtyDb) {
+    prepare(st.db);
+  }
+  if (!remote) {
+    try {
+      flushLocal(st);
+    } finally {
+      st.dirtyDb = false;
+      st.dirtyRc = false;
+      if (free) await release();
+    }
+    return;
+  }
   const dbJson = st.dirtyDb ? JSON.stringify(st.db) : '';
   const rcJson = st.dirtyRc ? JSON.stringify(st.rateCard) : '';
   st.dirtyDb = false; st.dirtyRc = false;
+  if (usePostgres) {
+    const saved = await postgres('save', {
+      lease: st.lock, records: dbJson, card: rcJson, revision: st.rev, release: free,
+    });
+    if (saved === 0 && !st.lock) return; // stale reader; derived state will be recomputed
+    if (!Number.isSafeInteger(saved) || saved <= 0) throw busy('The workspace changed. Refresh before retrying.');
+    st.rev = String(saved);
+    if (free) st.lock = null;
+    return;
+  }
   if (st.lock) {
     // A request that lost its lock, or was handed an older copy, must not write stale data.
     const saved = Number(await redis(['EVAL', WRITE_LOCKED, 4, ...KEYS, st.lock, dbJson, rcJson, st.rev, free ? '1' : '0']));
@@ -164,105 +305,225 @@ async function flush({ release: free = false } = {}) {
 }
 
 async function release() {
-  const st = useRedis ? scope.getStore() : null;
+  const st = scope.getStore();
   if (!st?.lock) return;
+  if (!remote) {
+    if (local.lock === st.lock) local.lock = null;
+    st.lock = null;
+    return;
+  }
   const token = st.lock;
   st.lock = null;
-  try { await redis(['EVAL', RELEASE, 1, LOCK_KEY, token]); } catch { /* the lock expires on its own */ }
+  try {
+    if (usePostgres) await postgres('release', { lease: token });
+    else await redis(['EVAL', RELEASE, 1, LOCK_KEY, token]);
+  } catch { /* the lock expires on its own */ }
 }
 
-// Called before every response: save, and never keep the lock past the answer. A serverless
-// host may pause the process as soon as the response is sent, so nothing can be left for later.
-async function settle() {
-  try { await flush({ release: true }); } finally { await release(); }
+// Failed business requests discard their working copy. Authentication
+// failures still persist their attempt counters and security audit entries.
+function track(command) { state().command = command; }
+function noteActor(actor) {
+  const current = state().command;
+  if (current) current.actor = actor;
+}
+function beginBusiness() { state().business = true; }
+function cancelBusiness() {
+  const st = scope.getStore();
+  if (!st) return;
+  st.afterCommit.length = 0;
+  if (st.business) {
+    st.dirtyDb = false;
+    st.dirtyRc = false;
+  }
+}
+function afterCommit(dispatch) {
+  const st = scope.getStore();
+  if (!st?.lock) throw busy('A delivery requires a locked business transaction.');
+  st.afterCommit.push(dispatch);
 }
 
+// Save the ledger and pending deliveries together first. Only after that
+// commit may an external message be sent. Keep the workspace lock until
+// the provider result is recorded, then release it before the HTTP response.
+async function settle(code = 200, outcome = '') {
+  const st = state();
+  let committed = false;
+  try {
+    // A refused operator edit belongs in the timeline, but its working copy
+    // must never be saved just to record a failure. Reload the last committed
+    // snapshot under this same lock. Keep independent verification counters.
+    const failedEdit = code >= 400 && st.command?.operator;
+    if (st.lock && failedEdit && (st.business || (!st.dirtyDb && !st.dirtyRc))) {
+      st.afterCommit.length = 0;
+      await init();
+    }
+    if (st.lock && st.command && (st.dirtyDb || st.dirtyRc || failedEdit || (code < 400 && st.command.interactive))) {
+      const { interactive, operator, ...command } = st.command;
+      ops.activity(st.db, command, code >= 400 ? 'Not completed' : outcome || (code === 201 ? 'Created' : 'Completed'));
+      st.dirtyDb = true;
+      st.command = null;
+    }
+    const pending = st.afterCommit.splice(0);
+    if (pending.length) {
+      if (!st.lock || !st.dirtyDb) throw busy('Delivery could not be reserved.');
+      await flush();
+      committed = true;
+      for (const dispatch of pending) await dispatch();
+    }
+    await flush({ release: true });
+  } catch (error) {
+    st.dirtyDb = false;
+    st.dirtyRc = false;
+    if (committed) {
+      throw Object.assign(busy('The record was saved. Email confirmation is pending. Do not submit it again.'), { committed: true });
+    }
+    throw error;
+  } finally {
+    await release();
+  }
+}
+
+function readLocal() {
+  try { return normalize(JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); }
+  catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    return normalize(empty());
+  }
+}
 function load() {
-  if (state().db) return state().db;
-  try { state().db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
-  catch (err) { if (err.code !== 'ENOENT') throw err; state().db = empty(); }
-  return normalize(state().db);
+  requireStorage();
+  const st = state();
+  if (!st.db && remote) throw busy('A fresh workspace snapshot is required.');
+  return st.db ||= readLocal();
+}
+function prepare(store) {
+  ledger.validate(store);
+  ops.retain(store);
+  store.sessions = store.sessions.filter(row => sessions.bounds('admin', row));
+  for (const row of store.sessions) if (row.enrollment?.until <= Date.now()) delete row.enrollment;
+  if (store.teamSessions) store.teamSessions = store.teamSessions.filter(row => sessions.bounds('team', row));
 }
 function save() {
-  if (useRedis) { state().dirtyDb = true; return; }
-  atomicJson(DB_FILE, state().db);
+  requireStorage();
+  if (remote || scope.getStore()) { state().dirtyDb = true; return; }
+  prepare(local.db);
+  atomicJson(DB_FILE, local.db);
 }
 
 function getRateCard() {
-  if (useRedis) return JSON.parse(JSON.stringify(state().rateCard || bundledRateCard()));
-  return JSON.parse(fs.readFileSync(RATECARD_FILE, 'utf8'));
+  requireStorage();
+  if (remote || state().rateCard) return structuredClone(state().rateCard || bundledRateCard());
+  return catalogDefaults(JSON.parse(fs.readFileSync(RATECARD_FILE, 'utf8')));
 }
 // The public catalogue needs only the pricing key, never the client database.
 async function readCatalogCard() {
-  if (!useRedis) return getRateCard();
-  const value = await redis(['GET', `${PREFIX}:ratecard`]);
-  return value ? JSON.parse(value) : bundledRateCard();
+  requireStorage();
+  if (!remote) return getRateCard();
+  const value = usePostgres ? await postgres('catalog') : await redis(['GET', RC_KEY]);
+  return value ? catalogDefaults(JSON.parse(value)) : bundledRateCard();
 }
 function saveRateCard(rc) {
-  if (useRedis) { state().rateCard = rc; state().dirtyRc = true; return; }
+  requireStorage();
+  if (remote || scope.getStore()) { state().rateCard = rc; state().dirtyRc = true; return; }
   atomicJson(RATECARD_FILE, rc);
 }
 
-function nextQuoteNumber() {
-  load();
-  state().db.counters.quote += 1;
+function allocate(type) {
+  const number = ledger.nextNumber(load(), type);
   state().dirtyDb = true;
-  return `QT-${new Date().getFullYear()}-${String(state().db.counters.quote).padStart(4, '0')}`;
+  return number;
 }
-
-// Tax invoices get their own unbroken series, as GST requires
-function nextInvoiceNumber() {
-  load();
-  state().db.counters.invoice += 1;
-  state().dirtyDb = true;
-  return `INV-${new Date().getFullYear()}-${String(state().db.counters.invoice).padStart(4, '0')}`;
-}
+const nextQuoteNumber = () => allocate('quote');
+const nextInvoiceNumber = () => allocate('invoice');
 
 // Customer sessions expire separately from staff sessions and financial records.
 // Local dev uses memory (restart signs customers out); Redis uses isolated TTL keys.
 const customerSessions = new Map();
-const sessionTTL = 8 * 3600;
 let lastCustomerSweep = 0;
 function customerKey(hash) {
   if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid session key');
   return `${PREFIX}:customer-session:${hash}`;
 }
-async function putCustomer(hash, identity) {
+async function putCustomer(hash, identity, kind = 'google') {
   const key = customerKey(hash);
-  if (useRedis) {
-    await redis(['SET', key, JSON.stringify(identity), 'EX', sessionTTL]);
-    return;
-  }
   const now = Date.now();
+  const record = { kind, ...sessions.create(kind), identity };
+  if (remote) {
+    const ttl = sessions.bounds(kind, record, now).end - now;
+    if (usePostgres) await postgres('customer-new', { key, record, ttl });
+    else await redis(['SET', key, JSON.stringify(record), 'PX', ttl]);
+    return record;
+  }
   if (now - lastCustomerSweep > 60000) {
-    for (const [k, row] of customerSessions) if (row.until <= now) customerSessions.delete(k);
+    for (const [k, row] of customerSessions) {
+      if (!sessions.bounds(row.kind, row, now)) customerSessions.delete(k);
+    }
     lastCustomerSweep = now;
   }
   if (customerSessions.size >= 10000) throw Object.assign(new Error('Please try signing in later'), { code: 429 });
-  customerSessions.set(key, { identity, until: now + sessionTTL * 1000 });
+  customerSessions.set(key, record);
+  return record;
 }
-async function getCustomer(hash) {
+
+async function getCustomer(hash, kind = 'google') {
   const key = customerKey(hash);
-  if (useRedis) {
-    const value = await redis(['GET', key]);
-    return value ? JSON.parse(value) : null;
+  const record = usePostgres ? await postgres('customer-read', { key }) :
+    useRedis ? JSON.parse(await redis(['GET', key]) || 'null') : customerSessions.get(key);
+  // Legacy markers without trustworthy timing metadata require one fresh login.
+  if (record?.kind !== kind || !sessions.bounds(kind, record)) return null;
+  return record;
+}
+
+// Keep the fixed deadline and never recreate a key removed by logout. A late
+// activity sample cannot overwrite a newer one from another serverless worker.
+async function touchCustomer(hash, record) {
+  const key = customerKey(hash);
+  const now = Date.now();
+  const { kind } = record;
+  const updated = { ...record };
+  if (!sessions.touch(kind, updated, now)) return record;
+  if (usePostgres) {
+    const ttl = sessions.bounds(kind, updated, now).end - now;
+    if (!await postgres('customer-touch', { key, previous: record, record: updated, ttl })) return getCustomer(hash, kind);
+  } else if (useRedis) {
+    const ttl = sessions.bounds(kind, updated, now).end - now;
+    const script = `-- qd:portal-activity
+      if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
+      redis.call('SET',KEYS[1],ARGV[2],'PX',ARGV[3],'XX')
+      return 1`;
+    const changed = await redis(['EVAL', script, 1, key, JSON.stringify(record), JSON.stringify(updated), ttl]);
+    if (Number(changed) !== 1) return getCustomer(hash, kind);
+  } else {
+    if (customerSessions.get(key) !== record) return getCustomer(hash, kind);
+    customerSessions.set(key, updated);
   }
-  const entry = customerSessions.get(key);
-  return entry && entry.until > Date.now() ? entry.identity : null;
+  return updated;
 }
 async function dropCustomer(hash) {
   const key = customerKey(hash);
-  if (useRedis) await redis(['DEL', key]);
+  if (usePostgres) await postgres('customer-drop', { key });
+  else if (useRedis) await redis(['DEL', key]);
   else customerSessions.delete(key);
 }
 
-// Shared attempt limits: per visitor and overall, counted in Redis so every serverless
-// instance sees the same numbers (in memory for local development).
+// Shared attempt limits: atomically counted by the configured database, or in memory locally.
 const localWindows = new Map();
 async function allow(bucket, source, perSource, overall, seconds) {
+  requireStorage();
   if (!/^[a-z-]{3,24}$/.test(bucket) || !/^[a-f0-9]{64}$/.test(source)) throw new Error('Invalid rate-limit key');
+  if (usePostgres) return await postgres('limit', { bucket, source, perSource, overall, seconds }) === true;
   if (useRedis) {
-    const script = "local a=redis.call('INCR',KEYS[1]); if a==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; if a>tonumber(ARGV[2]) then return 0 end; local b=redis.call('INCR',KEYS[2]); if b==1 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end; if b>tonumber(ARGV[3]) then return 0 end; return 1";
+    // A refused source must not spend the shared budget. Keep both
+    // counters in one script and one Redis hash slot.
+    const script = `-- qd:limit
+      if tonumber(redis.call('GET', KEYS[1]) or '0') >= tonumber(ARGV[2]) then return 0 end
+      local source=redis.call('INCR',KEYS[2])
+      if source==1 then redis.call('EXPIRE',KEYS[2],ARGV[1]) end
+      if source>tonumber(ARGV[3]) then return 0 end
+      local total=redis.call('INCR',KEYS[1])
+      if total==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end
+      return 1`;
     const prefix = `${PREFIX}:{${bucket}}`;
     return Number(await redis(['EVAL', script, 2, `${prefix}:all`, `${prefix}:src:${source}`, seconds, overall, perSource])) === 1;
   }
@@ -274,17 +535,37 @@ async function allow(bucket, source, perSource, overall, seconds) {
     localWindows.set(key, entry);
     return entry.hits;
   };
-  return count(`${bucket}:all`) <= overall && count(`${bucket}:${source}`) <= perSource;
+  const totalKey = `${bucket}:all`;
+  if (localWindows.get(totalKey)?.hits >= overall) return false;
+  return count(`${bucket}:${source}`) <= perSource && count(totalKey) <= overall;
 }
 // Standalone administrator sign-in: 10 tries per visitor and 100 overall in 15 minutes.
 const allowDirectAdmin = (source) => allow('admin-auth', source, 10, 100, 15 * 60);
 
 // One administrator per namespace. Reserve before sending; count guesses and consume
 // a correct challenge atomically, even across different serverless instances.
-const otpKeys = ['challenge', 'cooldown', 'sends'].map(k => `${PREFIX}:{admin-email-otp}:${k}`);
+function otpStore(purpose) {
+  return {
+    keys: ['challenge', 'cooldown', 'sends'].map(k => `${PREFIX}:{${purpose}}:${k}`),
+    local: { row: null, pauseUntil: 0, windowUntil: 0, sends: 0 },
+  };
+}
+const otpStores = new Map([
+  ['login', otpStore('admin-email-otp')],
+  ['recovery', otpStore('admin-recovery-otp')],
+  ['change', otpStore('admin-change-otp')],
+  ['address', otpStore('admin-address-otp')],
+  ['test', otpStore('admin-mail-check')],
+]);
+function otpState(purpose) {
+  const selected = otpStores.get(purpose);
+  if (!selected) throw new Error('Unknown verification purpose');
+  return selected;
+}
 const otpLife = 300, otpPause = 60, otpWindow = 900, otpMaxSends = 5, otpMaxGuesses = 5;
-const localOtp = { row: null, pauseUntil: 0, windowUntil: 0, sends: 0 };
-async function reserveOtp(id, context, proof) {
+async function reserveOtp(id, context, proof, purpose = 'login') {
+  const { keys: otpKeys, local: localOtp } = otpState(purpose);
+  if (usePostgres) return await postgres('code-new', { purpose, id, context, proof }) === true;
   if (useRedis) {
     const script = `
       if redis.call('EXISTS',KEYS[2]) == 1 then return 0 end
@@ -301,12 +582,16 @@ async function reserveOtp(id, context, proof) {
   localOtp.row = { id, context, proof, until: now + otpLife * 1000, left: otpMaxGuesses };
   return true;
 }
-async function cancelOtp(id) {
+async function cancelOtp(id, purpose = 'login') {
+  const { keys: otpKeys, local: localOtp } = otpState(purpose);
+  if (usePostgres) return postgres('code-cancel', { purpose, id });
   if (useRedis) {
     await redis(['EVAL', "if redis.call('HGET',KEYS[1],'id') == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0", 1, otpKeys[0], id]);
   } else if (localOtp.row?.id === id) { localOtp.row = null; }
 }
-async function consumeOtp(id, context, proof) {
+async function consumeOtp(id, context, proof, purpose = 'login') {
+  const { keys: otpKeys, local: localOtp } = otpState(purpose);
+  if (usePostgres) return await postgres('code-check', { purpose, id, context, proof }) === true;
   if (useRedis) {
     const script = `
       if redis.call('HGET',KEYS[1],'id') ~= ARGV[1] or redis.call('HGET',KEYS[1],'ctx') ~= ARGV[2] then return 0 end
@@ -321,4 +606,4 @@ async function consumeOtp(id, context, proof) {
   return false;
 }
 
-module.exports = { release, settle, allow, reserveOtp, cancelOtp, consumeOtp, allowDirectAdmin, putCustomer, getCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, storage: useRedis ? 'redis' : 'file' };
+module.exports = { track, noteActor, beginBusiness, cancelBusiness, afterCommit, otpLife, missingServices, release, settle, allow, reserveOtp, cancelOtp, consumeOtp, allowDirectAdmin, putCustomer, getCustomer, touchCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, saveArchive, listArchives, readArchive, storage: config.backend || 'unavailable' };

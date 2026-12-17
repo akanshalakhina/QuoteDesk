@@ -22,7 +22,7 @@ function scope(body, rc) {
   return { items, complexity: body.complexity, urgency: body.urgency };
 }
 function list(rc, internal = false) {
-  const services = rc.catalog.map(c => ({ id: c.id, name: c.name, unit: c.unit, defaultQty: Math.min(1000, Math.max(1, c.defaultQty || 1)) }));
+  const services = rc.catalog.map(c => ({ id: c.id, name: c.name, unit: c.unit, category: c.category, defaultQty: Math.min(1000, Math.max(1, c.defaultQty || 1)) }));
   const active = new Set(services.map(c => c.id));
   const starters = bundles.filter(b => b[4].every(([id]) => active.has(id))).map(([id, name, complexity, urgency, picks]) => ({
     id: 'bundle_' + id, name, group: 'Project templates', complexity, urgency, items: picks.map(([id, qty]) => ({ id, qty })),

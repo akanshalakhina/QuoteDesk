@@ -4,10 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QuoteDesk</title>
+<meta name="theme-color" content="#15273e">
+<meta name="apple-mobile-web-app-title" content="QuoteDesk">
+<link rel="manifest" href="/quotedesk.webmanifest">
+<link rel="apple-touch-icon" href="/launch-192.png">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/fonts.css">
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="overview.css">
+<link rel="stylesheet" href="newquote.css">
 </head>
 <body>
 <div class="shell" id="shell" hidden>
@@ -17,6 +22,7 @@
       <span>Quote<span class="brand-accent">Desk</span></span>
       <button class="iconbtn only-mobile" id="closeNav" aria-label="Close menu"></button>
     </div>
+    <div class="ov-profile" data-ov-profile></div>
     <a class="primary newbtn" href="#new" data-nav="new"></a>
     <nav class="nav" aria-label="Main">
       <span class="nav-label">Workspace</span>
@@ -29,7 +35,6 @@
       <a href="#settings" data-nav="settings"></a>
       <a href="#admin" data-nav="admin"></a>
     </nav>
-    <a class="side-link" href="/enquiry.html" target="_blank" rel="noopener">Client enquiry form ↗</a>
     <div class="side-user"><span class="muted" data-who></span><button class="ghostbtn sm" data-signout type="button"></button></div>
   </aside>
   <div class="scrim" id="scrim" hidden></div>
@@ -43,6 +48,9 @@
     </header>
     <div class="offline" id="offline" hidden>Cannot reach the server. Start it with <code>npm start</code> and this page reconnects on its own.</div>
     <main id="view" tabindex="-1"></main>
+    <aside id="session-notice" role="status" hidden>
+      <span></span><button type="button" class="primary">Stay signed in</button>
+    </aside>
   </div>
 </div>
 

@@ -1,7 +1,17 @@
 // Deterministic pricing engine. Same input -> same price, every time. No AI here.
 const round = (n) => Math.round(n);
 
-function price({ items, custom = [], complexity = 'medium', urgency = 'normal', returning = false }, rc) {
+// A single explicit adjustment replaces loyalty; never stack the two.
+function parseDiscount(input) {
+  if (input == null || input.kind === 'none') return null;
+  const { kind, value } = input;
+  const valid = kind === 'percent' ? Number.isFinite(value) && value > 0 && value < 100 && Math.round(value * 100) / 100 === value
+    : kind === 'fixed' && Number.isSafeInteger(value) && value > 0 && value <= 1e8;
+  if (!valid) throw Object.assign(new Error('Enter a positive whole rupee amount or a percentage below 100 with up to two decimal places.'), { code: 400 });
+  return { kind, value };
+}
+
+function price({ items, custom = [], complexity = 'medium', urgency = 'normal', returning = false, adjustment = null }, rc) {
   const mult = rc.complexityMultiplier[complexity] || 1;
   const r = rc.rates;
   const o = rc.overheads;
@@ -12,6 +22,14 @@ function price({ items, custom = [], complexity = 'medium', urgency = 'normal', 
     const c = rc.catalog.find((x) => x.id === it.id);
     if (!c) continue;
     const qty = Math.max(0, Number(it.qty) || 0);
+    const fixedRate = it.unitPrice ?? c.fixedPrice;
+    if (fixedRate) {
+      const hours = Object.values(c.hours).reduce((sum, h) => sum + h, 0) * qty;
+      lines.push({ id: c.id, description: c.name, scopeNote: c.scopeNote || '', category: c.category, qty,
+        unit: c.unit, hours: +hours.toFixed(1), rate: fixedRate, amount: fixedRate * qty, fixed: true,
+        ...(it.unitPrice != null ? { priceOverride: true } : {}) });
+      continue;
+    }
     let amount = 0, hours = 0;
     for (const [role, h] of Object.entries(c.hours)) {
       const hh = (it.hoursOverride?.[role] ?? h) * qty * mult;
@@ -20,13 +38,15 @@ function price({ items, custom = [], complexity = 'medium', urgency = 'normal', 
       if (role === 'dev') devHours += hh;
     }
     allHours += hours;
-    lines.push({ id: c.id, description: c.name, qty, unit: c.unit, hours: +hours.toFixed(1), rate: round(amount / (hours || 1)), amount: round(amount) });
+    lines.push({ id: c.id, description: c.name, scopeNote: c.scopeNote || '', category: c.category, qty, unit: c.unit, hours: +hours.toFixed(1), rate: round(amount / (hours || 1)), amount: round(amount) });
   }
 
   // Custom lines typed in by the team for work that is not in the rate card (fixed price, no complexity factor)
   for (const c of custom || []) {
     const amount = round(Math.max(0, Number(c.amount) || 0));
-    if (amount > 0 && c.description) lines.push({ id: c.id, description: c.description, qty: 1, unit: 'lot', hours: 0, rate: amount, amount, custom: true });
+    const qty = c.qty ?? 1;
+    if (amount > 0 && c.description) lines.push({ id: c.id, description: c.description, qty,
+      unit: c.unit || 'lot', hours: 0, rate: amount / qty, amount, custom: true });
   }
 
   const add = (description, hours, rate) => {
@@ -41,8 +61,13 @@ function price({ items, custom = [], complexity = 'medium', urgency = 'normal', 
   const base = lines.reduce((s, l) => s + l.amount, 0);
   const contingency = round(base * o.contingencyPercent / 100);
   const rush = urgency === 'rush' ? round((base + contingency) * o.rushPercent / 100) : 0;
-  const discount = returning ? round((base + contingency + rush) * o.returningClientDiscountPercent / 100) : 0;
-  const subtotal = base + contingency + rush - discount;
+  const gross = base + contingency + rush;
+  const override = parseDiscount(adjustment);
+  const percent = override?.kind === 'percent' ? override.value : returning ? o.returningClientDiscountPercent : 0;
+  const discount = override?.kind === 'fixed' ? override.value : round(gross * percent / 100);
+  if (discount && discount >= gross) throw Object.assign(new Error('The discount must leave a positive pre-tax balance.'), { code: 400 });
+  const discountLabel = override ? (override.kind === 'fixed' ? 'Fixed discount' : `Discount (${percent}%)`) : 'Returning client discount';
+  const subtotal = gross - discount;
   const gst = round(subtotal * rc.gstPercent / 100);
   const total = subtotal + gst;
   const totalHours = lines.reduce((s, l) => s + l.hours, 0);
@@ -50,7 +75,7 @@ function price({ items, custom = [], complexity = 'medium', urgency = 'normal', 
 
   return {
     lines, complexity, multiplier: mult, urgency,
-    base, contingency, rush, discount, subtotal,
+    base, contingency, rush, discount, discountLabel, subtotal,
     gstPercent: rc.gstPercent, gst, total,
     totalHours: +totalHours.toFixed(1),
     timelineWeeks: Math.max(1, Math.ceil(days / 5)),
@@ -58,4 +83,4 @@ function price({ items, custom = [], complexity = 'medium', urgency = 'normal', 
   };
 }
 
-module.exports = { price };
+module.exports = { price, parseDiscount };

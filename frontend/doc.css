@@ -1,0 +1,6 @@
+/* Quotation / tax invoice document page (served by the API with a strict CSP). */
+body{font:14px/1.5 "IBM Plex Sans",system-ui,sans-serif;color:#171717;max-width:820px;margin:32px auto;padding:0 24px}
+h1{font-size:28px;font-weight:500;margin:0}table{width:100%;border-collapse:collapse;margin-top:16px}td,th{padding:8px;border-bottom:1px solid #e5e5e5;text-align:left}
+th{font-weight:500;color:#525252;font-size:13px}.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}.top{display:flex;justify-content:space-between;gap:24px;flex-wrap:wrap}.muted{color:#525252}
+.tot td{font-weight:600;font-size:16px;border-top:2px solid #171717}button{font:inherit;padding:8px 16px;border-radius:8px;border:1px solid #d4d4d4;background:#fff;cursor:pointer}@media print{button{display:none}}
+.paylink{display:inline-block;padding:8px 16px;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;margin-right:8px}

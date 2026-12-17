@@ -5,7 +5,20 @@
   "main": "backend/server.js",
   "scripts": {
     "start": "node backend/server.js",
-    "test": "node --test tests/security.test.cjs"
+    "backup:plan": "node scripts/archive.cjs",
+    "backup:due": "node scripts/archive.cjs --apply",
+    "test": "node --test tests/security.test.cjs tests/workflow.test.cjs tests/admin-mfa.test.cjs tests/sessions.test.cjs tests/authorization.test.cjs tests/defenses.test.cjs tests/operations.test.cjs tests/meeting.test.cjs",
+    "test:meeting": "node --test tests/meeting.test.cjs",
+    "docs:build": "node scripts/architecture.cjs",
+    "docs:check": "node scripts/architecture.cjs --check",
+    "test:platform": "node tests/platform.cjs database && node tests/platform.cjs browser",
+    "test:operations": "node --test tests/operations.test.cjs",
+    "test:recovery": "node --test --test-name-pattern=isolated.recovery.drill tests/operations.test.cjs",
+    "test:defenses": "node --test tests/authorization.test.cjs tests/defenses.test.cjs",
+    "test:authorization": "node --test tests/authorization.test.cjs",
+    "test:sessions": "node --test tests/sessions.test.cjs",
+    "test:mfa": "node --test tests/admin-mfa.test.cjs",
+    "test:workflow": "node --test tests/workflow.test.cjs"
   },
   "optionalDependencies": {
     "@anthropic-ai/sdk": "1.17.0"

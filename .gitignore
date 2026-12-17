@@ -31,3 +31,5 @@ Thumbs.db
 
 # Disposable data created only by local security tests
 .audit-test-*/
+*.qdb
+*.qdb.tmp

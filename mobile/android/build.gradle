@@ -1,0 +1,22 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+android {
+    namespace 'app.quotedesk.owner'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'app.quotedesk.owner'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0-pilot'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+}
+dependencies {
+    implementation 'com.google.zxing:core:3.5.3'
+}

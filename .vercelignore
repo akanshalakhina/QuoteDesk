@@ -1,0 +1,12 @@
+# Never ship development records, mail or business archives to a deployment.
+backend/data/*
+!backend/data/ratecard.json
+.audit-test-*/
+*.qdb
+*.qdb.tmp
+*.log
+.env
+.env.*
+
+# Private native pilots, per-owner pairing and device state are never web assets.
+mobile/

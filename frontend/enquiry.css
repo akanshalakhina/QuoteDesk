@@ -1,0 +1,61 @@
+:root{--ink:#171717;--ink2:#525252;--mute:#737373;--line:rgba(23,23,23,.14);--accent:#2447c9;--accent-ink:#1e3aa8;--neg:#dc2626;--pos:#16a34a}
+*{box-sizing:border-box}
+body{margin:0;background:#fafafa;font:15px/1.6 "IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink)}
+main{max-width:600px;margin:0 auto;padding:48px 20px 64px}
+h1{font-size:28px;font-weight:600;letter-spacing:-.01em;margin:0 0 8px}
+.lead{color:var(--ink2);margin:0 0 28px}
+form{background:#fff;border:1px solid var(--line);border-radius:12px;padding:24px;display:grid;gap:16px}
+.row,.row2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.row2>*{min-width:0} [hidden]{display:none!important}
+[data-onboarding],.client-more[open]{display:grid;gap:14px}
+.client-more{border-block:1px solid var(--line);padding:12px 0}
+.client-more summary{cursor:pointer;font-weight:500;color:var(--accent-ink)}
+.client-more .row2{margin-top:12px}.muted,.help{color:var(--mute);font-size:13px}
+.service-scope{display:grid;grid-template-columns:minmax(100px,1fr) 2fr;gap:14px;align-items:center;background:#eff6ff;padding:12px;border-radius:10px}
+.service-scope .help{color:var(--ink2)}
+label{display:grid;gap:6px;font-size:13px;font-weight:500;color:var(--ink2)}
+.opt{font-weight:400;color:var(--mute)}
+input,textarea,select{font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:#fff;width:100%}
+textarea{min-height:150px;resize:vertical}
+input:focus,textarea:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px;border-color:transparent}
+.hint{font-size:12px;font-weight:400;color:var(--mute)}
+.hp{position:absolute;left:-9999px}
+button{font:inherit;font-weight:600;border:0;border-radius:8px;padding:12px 20px;background:var(--accent);color:#fff;cursor:pointer;justify-self:start}
+button:hover{background:var(--accent-ink)}
+button[disabled]{opacity:.6;cursor:wait}
+.err{color:var(--neg);font-size:14px;min-height:1em}
+.done{background:#fff;border:1px solid var(--line);border-radius:12px;padding:28px}
+.done h2{font-size:22px;margin:0 0 8px}
+.done p{color:var(--ink2);margin:0 0 8px}
+.steps{margin:24px 0 0;padding:0;list-style:none;display:grid;gap:10px;color:var(--ink2);font-size:14px}
+.steps b{color:var(--ink);font-weight:500}
+@media (max-width:560px){
+  .row,.row2,.service-scope{grid-template-columns:minmax(0,1fr);gap:12px}
+  form{padding:16px;grid-template-columns:minmax(0,1fr)}
+  input,textarea,select{font-size:16px;min-height:44px}
+  main{padding:24px 12px}button{width:100%}
+}
+.scope-builder,[data-scope-rows],.scope-entry,.scope-assist{display:grid;gap:12px;min-width:0}
+.scope-entry{padding:14px;border:1px solid var(--line);border-radius:12px}
+.scope-entry .service-scope{padding:10px;gap:12px}
+.scope-tools{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.scope-tools strong{font-size:13px;font-weight:600;color:var(--ink2)}
+.scope-tools button{width:auto;max-width:100%;font-size:13px;line-height:1.4;white-space:normal;min-height:40px;overflow-wrap:anywhere}
+.scope-tools [data-remove]{background:none;border:0;color:var(--neg);padding:6px 8px}
+.scope-assist [data-ideas]:empty{display:none}
+.scope-assist [data-ideas]{padding:12px 14px;border:1px solid var(--line);border-radius:10px;font-size:14px}
+.scope-assist [data-ideas] ul{padding-left:18px;margin-bottom:0}
+.scope-assist [data-suggested-items]{justify-content:flex-start}
+[data-onboarding] select,[data-onboarding] input{min-width:0;width:100%;max-width:100%}
+[data-onboarding] .f,[data-onboarding] .row2>*{min-width:0}
+@media(max-width:740px){
+[data-onboarding] .row2,.scope-entry .service-scope{grid-template-columns:minmax(0,1fr)}
+[data-onboarding] select,.scope-tools button,.client-more summary{min-height:44px;touch-action:manipulation}
+[data-onboarding] select,.scope-entry input{font-size:16px}
+.scope-entry{padding:12px}
+.scope-tools,.scope-assist [data-ideas]{overflow-wrap:anywhere}
+}
+.scope-tools .btn{color:var(--accent-ink);border:1px solid var(--line);background:#f7f9ff;padding:8px 12px}
+.scope-tools .btn:hover{background:#eff6ff}.scope-tools button:disabled{opacity:.48;cursor:default}
+.client-more summary{display:list-item;line-height:1.5;padding:8px 0}
+form>*{min-width:0}

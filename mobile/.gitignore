@@ -1,0 +1,11 @@
+# Local owner pairing and encrypted server material stay on their respective devices.
+.link-state/
+android/src/main/assets/link.json
+android/.gradle/
+android/build/
+android/local.properties
+**/xcuserdata/
+.DS_Store
+*.apk
+*.zip
+*.ipa

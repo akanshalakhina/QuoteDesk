@@ -1,27 +1,63 @@
 // Security helpers: input sanitization, admin email/password login, sessions and an audit log.
-// No SQL database is used (data is JSON in Redis), so SQL injection cannot reach storage, but every input is
-// still cleaned here so scripts, control characters, spreadsheet formulas and oversized values never get stored.
+// Validate request structure here. Renderers still encode for their own output contexts.
 const crypto = require('crypto');
 const db = require('./db');
+const ops = require('./operations');
+const mfa = require('./admin-mfa');
+const authenticator = require('./authenticator');
+const sessions = require('./sessions');
+const { providerFetch } = require('./urls');
 
 const bad = (msg, code = 400) => Object.assign(new Error(msg), { code });
 
 // ---------- Sanitization ----------
 const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F​‪-‮⁦-⁩]/g;
 const TAGS = /<\/?[a-z!][^>]*>/gi;
-const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+// Browser forms send scalars except for these structured fields. Reject bad
+// shapes before any field reaches numeric conversion, rendering or persistence.
+const OBJECT_FIELDS = new Set(['client', 'adjustment', 'addItem', 'rates', 'overheads', 'autoSend', 'terms', 'team', 'hours']);
+const ROW_FIELDS = new Set(['items', 'custom', 'catalog', 'milestones', 'selections', 'records', 'profiles', 'benchmarks']);
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function checkField(key, value) {
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(key) || key === 'prototype' || Object.hasOwn(Object.prototype, key)) {
+    throw bad('Invalid request field');
+  }
+  if (value === null) return;
+  if (key === 'autoSend' && typeof value === 'boolean') return;
+  if (key === 'keywords' && typeof value === 'string') return;
+  if (OBJECT_FIELDS.has(key)) {
+    if (!isRecord(value)) throw bad('Expected a settings object');
+  } else if (ROW_FIELDS.has(key)) {
+    if (!Array.isArray(value) || !value.every(isRecord)) throw bad('Expected a list of records');
+  } else if (key === 'members' || key === 'keywords') {
+    if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw bad('Expected a list of names');
+  } else if (typeof value === 'object') {
+    throw bad('Expected a simple field value');
+  }
+}
 
-// Applied to every JSON body: strips control/bidi characters, caps sizes, drops prototype-pollution keys
-function sanitize(v, depth = 0) {
-  if (depth > 6) return undefined;
-  if (typeof v === 'string') return v.normalize('NFC').replace(CONTROL, '').slice(0, 10000);
-  if (Array.isArray(v)) return v.slice(0, 200).map((x) => sanitize(x, depth + 1));
-  if (v && typeof v === 'object') {
+function sanitize(value, depth = 0) {
+  if (depth > 6) throw bad('Too many nested fields');
+  if (typeof value === 'string') {
+    if (value.length > 10000) throw bad('Field is too long');
+    return value.normalize('NFC').replace(CONTROL, '');
+  }
+  if (Array.isArray(value)) {
+    if (value.length > 200) throw bad('Too many list entries');
+    return value.map(item => sanitize(item, depth + 1));
+  }
+  if (isRecord(value)) {
+    const fields = Object.entries(value);
+    if (fields.length > 100) throw bad('Too many request fields');
     const out = {};
-    for (const [k, x] of Object.entries(v).slice(0, 100)) if (!BLOCKED_KEYS.has(k)) out[k] = sanitize(x, depth + 1);
+    for (const [key, item] of fields) {
+      checkField(key, item);
+      out[key] = sanitize(item, depth + 1);
+    }
     return out;
   }
-  return typeof v === 'number' || typeof v === 'boolean' || v == null ? v : undefined;
+  if (value === null || typeof value === 'boolean' || Number.isFinite(value)) return value;
+  throw bad('Invalid field value');
 }
 
 // One-line fields (names, company, references): no tags, no angle brackets, no leading formula characters
@@ -36,11 +72,13 @@ function cleanText(s, max = 6000) {
     .replace(/\r\n?/g, '\n').replace(/\n{4,}/g, '\n\n\n').trim().slice(0, max);
 }
 
-// CSV cell that Excel and Sheets will never run as a formula
-function csvCell(v) {
-  let s = String(v ?? '');
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+// Frame line breaks and quotes as one field. Treat leading spreadsheet
+// operators as text even after spaces, control marks or Unicode formatting.
+function csvCell(value) {
+  let text = String(value ?? '').replace(CONTROL, '');
+  const prefix = text.normalize('NFKC');
+  if (/^[\s\p{Cf}]*[=+@\-\t\r\n]/u.test(prefix)) text = "'" + text;
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
 // ---------- Passwords ----------
@@ -61,9 +99,19 @@ const sameText = (a, b) => { const x = Buffer.from(sha(a)), y = Buffer.from(sha(
 
 // ---------- Audit log ----------
 function audit(type, text, req) {
-  const s = db.load();
-  s.audit = [{ at: new Date().toISOString(), type, text, ip: req ? clientIp(req) : '' }, ...(s.audit || [])].slice(0, 300);
+  const store = db.load();
+  ops.audit(store, type, text, req ? clientIp(req) : '');
+  if (['password', 'upi', 'settings', 'recovery', 'finance'].includes(type)) {
+    const label = req && adminRecordFor(req)?.label;
+    if (label) store.audit[0].device = label;
+  }
   db.save();
+}
+
+function accountNotices() {
+  const sensitive = /^(UPI receiving account changed|UPI payee name changed|Password changed|Password reset verified|Admin sign-in email changed|Google workspace access list updated|Duplicate payment policy changed)/;
+  return (db.load().audit || []).filter(row => sensitive.test(row.text)).slice(0, 20)
+    .map(({ at, text, device }) => ({ at, text, device: device || '' }));
 }
 // Only a platform proxy can be trusted to report the visitor's address: Vercel's edge overwrites these
 // headers. Anywhere else a visitor could type them to dodge the sign-in and enquiry limits, so the
@@ -73,7 +121,6 @@ const clientIp = (req) => String((trustProxy() && (req.headers['x-vercel-forward
   || req.socket?.remoteAddress || '').split(',')[0].trim().slice(0, 64);
 
 // ---------- Administrator password login ----------
-const SESSION_HOURS = 12;
 const MAX_FAILS = 5, LOCK_MIN = 15;
 const COOKIE = 'qd_session';
 
@@ -109,21 +156,24 @@ function googleClientId() {
 }
 const ownerMail = () => String(process.env.GOOGLE_OWNER_EMAIL || process.env.ADMIN_EMAIL || '').trim().toLowerCase();
 const approved = email => email === ownerMail() || (db.load().settings.googleMembers || []).includes(email);
-const cookieToken = (req, name) => (String(req.headers.cookie || '').match(new RegExp(`(?:^|;\\s*)${name}=([a-f0-9]{64})(?:;|$)`)) || [])[1];
+const cookieToken = sessions.token;
 const teamToken = req => cookieToken(req, 'qd_team');
 function teamOf(req) {
   const token = teamToken(req);
   if (!token || !googleClientId()) return null;
   const digest = sha(token);
-  const found = (db.load().teamSessions || []).find(x => x.hash === digest && x.until > Date.now() && x.googleSub && x.aud === googleClientId());
-  return found && approved(found.email) ? { email: found.email, sid: digest } : null;
+  const found = (db.load().teamSessions || []).find(x => x.hash === digest && sessions.bounds('team', x) && x.googleSub && x.aud === googleClientId());
+  return found && approved(found.email) ? { email: found.email, sid: digest, timing: found } : null;
 }
 const customerToken = req => cookieToken(req, 'qd_google_user');
 async function googleCustomerOf(req) {
   const token = customerToken(req);
   if (!token || !googleClientId()) return null;
-  const user = await db.getCustomer(sha(token));
-  return user && user.aud === googleClientId() && user.iss === 'https://accounts.google.com' ? user : null;
+  const portalKey = sha(token);
+  const timing = await db.getCustomer(portalKey);
+  const user = timing?.identity;
+  if (!user || user.aud !== googleClientId() || user.iss !== 'https://accounts.google.com') return null;
+  return { ...user, portalKey, timing };
 }
 function googleChallenge(req, res) {
   const clientId = googleClientId();
@@ -140,7 +190,7 @@ async function teamGoogle(body, req, res) {
   }
   const lib = await import('jose');
   googleKeys ||= lib.createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'), {
-    timeoutDuration: 5000, [lib.customFetch]: (...args) => fetch(...args),
+    timeoutDuration: 5000, [lib.customFetch]: (...args) => providerFetch('google', ...args),
   });
   let claims;
   try {
@@ -165,25 +215,56 @@ async function teamGoogle(body, req, res) {
   // Changing accounts must discard any old elevated, staff and customer sessions in this browser.
   await teamLogout(req, res, isStaff ? 'team' : 'personal');
   const personal = crypto.randomBytes(32).toString('hex');
-  await db.putCustomer(sha(personal), { iss: 'https://accounts.google.com', sub: claims.sub, email, aud });
-  setCookie(req, res, personal, 8 * 3600, 'qd_google_user');
+  const portal = await db.putCustomer(sha(personal), { iss: 'https://accounts.google.com', sub: claims.sub, email, aud });
+  setCookie(req, res, personal, sessions.remainingSeconds(portal), 'qd_google_user');
   if (isStaff) {
     if (!pin) (store.googleBindings ||= []).push({ email, sub: claims.sub });
-    const token = crypto.randomBytes(32).toString('hex'), now = Date.now();
-    store.teamSessions = [...(store.teamSessions || []).filter(x => x.until > now && x.googleSub),
-      { hash: sha(token), email, googleSub: claims.sub, aud, until: now + 8 * 3600000 }].slice(-50);
+    const token = crypto.randomBytes(32).toString('hex');
+    const timing = sessions.create('team', portal.until);
+    store.teamSessions = [
+      ...(store.teamSessions || []).filter(x => sessions.bounds('team', x) && x.googleSub),
+      { hash: sha(token), email, googleSub: claims.sub, aud, viewSeed: crypto.randomBytes(32).toString('base64'), label: crypto.randomBytes(3).toString('hex'), ...timing },
+    ].slice(-50);
     audit('login', 'Approved Google account signed in to team workspace', req);
-    setCookie(req, res, token, 8 * 3600, 'qd_team');
+    setCookie(req, res, token, sessions.remainingSeconds(timing), 'qd_team');
   }
   return { email, workspace: isStaff ? 'team' : 'personal', admin: false };
 }
-function googleMembers() { return { owner: ownerMail(), members: db.load().settings.googleMembers || [] }; }
-function setGoogleMembers(body, req) {
+// Access is read from the current workspace on every request, never from the browser.
+function staffRights(email) {
+  const profile = (db.load().settings.staff || []).find(row => row.email === email);
+  return { scope: profile?.scope === 'own' ? 'own' : 'workspace', canDraft: profile?.canDraft === true,
+    canSeeInvoices: profile?.canSeeInvoices ?? approved(email),
+    id: profile?.id || ops.digest('original staff', email).slice(0, 24) };
+}
+function googleMembers() {
+  const members = db.load().settings.googleMembers || [];
+  return { configured: !!googleClientId(), owner: ownerMail(), members, profiles: members.map(email => ({ email, ...staffRights(email) })) };
+}
+function canRead(staff, quote) {
+  if (!staff) return true;
+  if (staff.scope !== 'workspace' && quote?.staffId !== staff.id) return false;
+  return staff.canSeeInvoices || !(quote?.invoiceNumber || quote?.acceptedAt || quote?.payments?.length);
+}
+async function setGoogleMembers(body, req, res) {
+  requireSecondFactor();
   if (!Array.isArray(body.members) || body.members.length > 50) throw bad('Up to 50 team emails are allowed');
   const members = [...new Set(body.members.map(v => String(v).trim().toLowerCase()).filter(v => v && v !== ownerMail()))];
   if (members.some(v => v.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(v))) throw bad('Enter valid team email addresses');
-  requirePassword(body.current, req, 'change Google workspace access');
+  const profiles = members.map(email => {
+    const row = body.profiles?.find(person => person.email === email);
+    if (row && !['own', 'workspace'].includes(row.scope)) throw bad('Choose the records this team member can see.');
+    const current = staffRights(email);
+    return { email, scope: row?.scope || (approved(email) ? current.scope : 'own'),
+      canDraft: row ? row.canDraft === true : current.canDraft,
+      canSeeInvoices: row && Object.hasOwn(row, 'canSeeInvoices') ? row.canSeeInvoices === true : current.canSeeInvoices };
+  });
+  const pending = await authorizeChange('change Google workspace access', profiles, body, req, res);
+  if (pending) return pending;
   const store = db.load();
+  const previous = store.settings.staff || [];
+  store.settings.staff = profiles.map(row => ({ ...row,
+    id: previous.find(old => old.email === row.email)?.id || crypto.randomBytes(12).toString('hex') }));
   store.settings.googleMembers = members;
   store.googleBindings = (store.googleBindings || []).filter(x => approved(x.email));
   store.teamSessions = (store.teamSessions || []).filter(x => approved(x.email));
@@ -221,44 +302,219 @@ async function directBudget(req) {
   if (!await db.allowDirectAdmin(sha(clientIp(req)))) throw bad('Too many sign-in attempts. Try again in 15 minutes.', 429);
 }
 
-// Explicit opt-in; any non-empty non-false value enforces the challenge rather than
-// silently falling back to password-only. Never write login codes to the dev outbox.
-const emailOtpEnabled = () => !['', '0', 'false', 'off', 'no'].includes((process.env.ADMIN_EMAIL_OTP_ENABLED || '').trim().toLowerCase());
-const otpContext = (a, req) => sha(JSON.stringify([binding(req), a.email, a.passHash, a.authEpoch || '']));
-const otpProof = (ticket, code) => crypto.createHmac('sha256', ticket).update(`quotedesk:admin-email-otp:${code}`).digest('hex');
-async function challengeAdmin(a, req, res) {
-  const apiKey = (process.env.RESEND_API_KEY || '').trim().replace(/^['"]|['"]$/g, '').replace(/^Bearer\s+/i, '');
-  const from = (process.env.EMAIL_FROM || '').trim();
-  if (!apiKey || !from) throw bad('Admin email verification is unavailable. Contact the owner.', 502);
-  const ticket = crypto.randomBytes(32).toString('hex');
-  const id = sha(ticket);
-  const code = crypto.randomInt(1000000).toString().padStart(6, '0');
-  if (!await db.reserveOtp(id, otpContext(a, req), otpProof(ticket, code))) {
-    throw bad('A code was requested recently. Use the latest email or try again later.', 429);
-  }
-  try {
-    const sent = await fetch('https://api.resend.com/emails', {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(12000),
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'Idempotency-Key': `admin-otp-${id}` },
-      body: JSON.stringify({ from, to: [a.email], subject: 'QuoteDesk admin sign-in code',
-        text: `Your QuoteDesk admin sign-in code is ${code}. It expires in 5 minutes. Do not share it. If you did not request this code, contact the owner.` }),
-    });
-    if (!sent.ok || !(await sent.json()).id) throw new Error('Delivery not accepted');
-  } catch {
-    await db.cancelOtp(id);
-    throw bad('Could not send the admin sign-in code. Check the sender configuration and try again later.', 502);
-  }
-  if (!req.team) setCookie(req, res, deviceToken(req), 300, 'qd_admin_device');
-  return { step: 'email-otp', ticket, expiresInSeconds: 300 };
+// Administrator MFA. The policy is enforced here for both login paths, not by the UI.
+const emailOtpEnabled = () => mfa.policy().enabled;
+const stateOf = a => [a.email, a.passHash, a.authEpoch || '', a.recoveryHash || ''];
+const loginContext = (a, req) => [stateOf(a), binding(req)];
+const recoveryContext = a => [stateOf(a), a.recoveryExpiresAt || ''];
+const promptCookie = purpose => `qd_mfa_${purpose}`;
+
+async function challenge(purpose, context, address, req, res) {
+  const nonce = await mfa.issue(purpose, context, address);
+  setCookie(req, res, nonce, mfa.ttl, promptCookie(purpose));
+  return { step: purpose === 'address' ? 'new-email-otp' : 'email-otp', expiresInSeconds: mfa.ttl };
 }
+
+async function confirm(purpose, context, req, res, submitted, errorStatus = 400) {
+  const name = promptCookie(purpose);
+  const ok = await mfa.verify(purpose, context, cookieToken(req, name), submitted);
+  if (!ok) throw bad('Code invalid or expired. Use the latest email in this browser or start again.', errorStatus);
+  setCookie(req, res, '', 0, name);
+}
+
 async function verifyEmailOtp(body, req, res) {
   const a = db.load().admin;
-  if (!emailOtpEnabled() || !a || !binding(req) || typeof body.ticket !== 'string' || !/^[a-f0-9]{64}$/.test(body.ticket)) throw bad('Code invalid or expired. Sign in again.', 401);
-  const code = typeof body.code === 'string' && /^\d{6}$/.test(body.code) ? body.code : 'invalid';
-  if (!await db.consumeOtp(sha(body.ticket), otpContext(a, req), otpProof(body.ticket, code))) {
-    throw bad('Code invalid or expired. Use the latest code or sign in again.', 401);
+  if (!emailOtpEnabled() || !a || !binding(req)) throw bad('Code invalid or expired. Sign in again.', 401);
+  const context = loginContext(a, req);
+  await confirm('login', context, req, res, body.code, 401);
+  if (!sameText(JSON.stringify(context), JSON.stringify(loginContext(a, req)))) throw bad('Sign in again.', 401);
+  return issueAdminSession(a, req, res, 'email');
+}
+
+// Only a current-password check can start the challenge. Verification uses
+// the single-use, session/action/value-bound proof without resending that password.
+function confirmAdministrator(req) {
+  if (!sessionOf(req)) throw bad('Please sign in', 401);
+  if (lockedOut(db.load())) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`);
+}
+function confirmApp(a, body, req) {
+  if (!a.authenticator) return;
+  if (!authenticator.verify(a.authenticator, body.appCode)) {
+    fail(db.load(), req, 'Authenticator confirmation incomplete');
+    throw bad('Enter a fresh code from your authenticator app.', sessionOf(req) ? 400 : 401);
   }
-  return issueAdminSession(a, req, res, true);
+  db.save();
+}
+
+async function manageAuthenticator(body, req, res) {
+  confirmAdministrator(req);
+  const store = db.load();
+  const a = store.admin;
+  const session = adminRecordFor(req);
+  if (!emailOtpEnabled()) throw bad('Enable email verification first.');
+  const { operation } = body;
+  if (operation === 'activate') {
+    const draft = session.enrollment;
+    if (!draft || a.authenticator || draft.until <= Date.now() || draft.context !== sha(JSON.stringify(stateOf(a)))) {
+      throw bad('Restart authenticator setup.');
+    }
+    if (!authenticator.verify(draft, body.appCode)) {
+      if (++draft.failed >= 5) delete session.enrollment;
+      db.save();
+      throw bad('That code did not match. Check the time on your device or restart setup.');
+    }
+    a.authenticator = { encrypted: draft.encrypted, used: draft.used };
+  } else {
+    if (operation !== (a.authenticator ? 'remove' : 'enroll')) throw bad('Refresh authenticator settings.');
+    if (operation === 'enroll' && !adminSecurity(a).recoverySet) throw bad('Save a recovery code first.');
+    const pending = await authorizeChange('change authenticator', operation, body, req, res);
+    if (pending) return pending;
+    if (operation === 'enroll') {
+      const { image, encrypted } = await authenticator.enroll(a.email);
+      session.enrollment = { encrypted, until: Date.now() + 300000, failed: 0, context: sha(JSON.stringify(stateOf(a))) };
+      db.save();
+      return { ok: true, image };
+    }
+    delete a.authenticator;
+  }
+  a.authEpoch = crypto.randomBytes(16).toString('hex');
+  delete session.enrollment;
+  delete session.deleteUntil;
+  store.sessions = [session];
+  audit('settings', a.authenticator ? 'Authenticator enabled; other admin sessions ended' : 'Authenticator removed; other admin sessions ended', req);
+  return { ok: true };
+}
+
+function requireSecondFactor() {
+  const { enabled, mailReady } = mfa.policy();
+  if (!enabled || !mailReady) throw bad('Set up email verification first. A password alone cannot authorise this change.', 403);
+}
+
+async function authorizeChange(action, details, body, req, res, newAddress = null) {
+  const proceeding = emailOtpEnabled() && (Object.hasOwn(body, 'code') || (newAddress && Object.hasOwn(body, 'addressCode')));
+  if (!proceeding || Object.hasOwn(body, 'current')) requirePassword(body.current, req, action);
+  else confirmAdministrator(req);
+  if (!proceeding) confirmApp(db.load().admin, body, req);
+  if (!emailOtpEnabled()) return null;
+  const a = db.load().admin;
+  const context = [stateOf(a), sha(cookieOf(req)), action, details];
+  if (newAddress && Object.hasOwn(body, 'addressCode')) {
+    await confirm('address', context, req, res, body.addressCode);
+    return null;
+  }
+  if (!Object.hasOwn(body, 'code')) return challenge('change', context, a.email, req, res);
+  await confirm('change', context, req, res, body.code);
+  // A change of sign-in mailbox requires proof of access to both mailboxes.
+  if (newAddress) return challenge('address', context, newAddress, req, res);
+  return null;
+}
+
+async function testDelivery(body, req, res) {
+  if (Object.hasOwn(body, 'code') && !Object.hasOwn(body, 'current')) confirmAdministrator(req);
+  else requirePassword(body.current, req, 'check email delivery');
+  const a = db.load().admin;
+  const context = [stateOf(a), sha(cookieOf(req))];
+  if (!Object.hasOwn(body, 'code')) return challenge('test', context, a.email, req, res);
+  await confirm('test', context, req, res, body.code);
+  a.deliveryCheckedAt = new Date().toISOString();
+  audit('settings', 'Administrator confirmed receipt of a test email', req);
+  return { ok: true };
+}
+
+const recoveryLifetime = 365 * 24 * 60 * 60 * 1000;
+function recoveryExpiry(a) {
+  if (!a?.recoveryHash) return 0;
+  if (a.recoveryExpiresAt) return Date.parse(a.recoveryExpiresAt) || 0;
+  // Previously issued codes were random 160-bit values with a SHA-256 verifier.
+  // Preserve their original issue date; never extend a code on each read.
+  if (!/^[a-f0-9]{64}$/.test(a.recoveryHash)) return 0;
+  const issued = db.load().audit.find(row => row.type === 'recovery' && row.text?.startsWith('New single-use recovery code'));
+  const stamp = Date.parse(issued?.at || a.createdAt);
+  return Number.isFinite(stamp) ? stamp + recoveryLifetime : 0;
+}
+
+function adminSecurity(a) {
+  const { mandatory, enabled, mailReady } = mfa.policy();
+  const expiry = recoveryExpiry(a);
+  return {
+    emailOtp: enabled, mandatory, mailReady,
+    authenticator: !!a.authenticator, appAvailable: authenticator.ready(),
+    recoverySet: expiry > Date.now(),
+    recoveryExpiresAt: expiry ? new Date(expiry).toISOString() : null,
+    deliveryCheckedAt: a.deliveryCheckedAt || null,
+  };
+}
+
+function matchesRecovery(a, supplied) {
+  if (typeof supplied !== 'string' || supplied.length > 100 || recoveryExpiry(a) <= Date.now()) return false;
+  const raw = supplied.replace(/[\s-]/g, '').toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(raw)) return false;
+  const digest = sha(`qd-recovery:${raw}`);
+  if (a.recoveryHash.startsWith('scrypt$')) return checkPassword(`recovery:v2:${digest}`, a.recoveryHash);
+  return sameText(a.recoveryHash, digest);
+}
+
+function retireRecovery(a) {
+  delete a.recoveryHash;
+  delete a.recoveryExpiresAt;
+  a.authEpoch = crypto.randomBytes(16).toString('hex');
+}
+
+// Enrollment uses a browser-generated code. The clear code never comes from the
+// service. Only a verifier is submitted, then salted and stretched before storage.
+async function createRecoveryCode(body, req, res) {
+  if (!emailOtpEnabled()) throw bad('Enable administrator email verification before setting up recovery.');
+  if (typeof body.verifier !== 'string' || !/^[a-f0-9]{64}$/.test(body.verifier)) {
+    throw bad('Use Admin → Security to generate a new recovery code.');
+  }
+  const pending = await authorizeChange('set up password recovery', body.verifier, body, req, res);
+  if (pending) return pending;
+  const a = db.load().admin;
+  retireRecovery(a);
+  a.recoveryHash = hashPassword(`recovery:v2:${body.verifier}`);
+  a.recoveryExpiresAt = new Date(Date.now() + recoveryLifetime).toISOString();
+  audit('recovery', 'New single-use recovery code created; prior code retired', req);
+  const notified = await mfa.notify(a.email, 'created');
+  return { ok: true, expiresAt: a.recoveryExpiresAt, notified };
+}
+
+async function requestRecovery(body, req, res) {
+  const a = db.load().admin;
+  if (!emailOtpEnabled() || !a || !sameText(a.email, String(body.email || '').trim().toLowerCase()) ||
+      !matchesRecovery(a, body.backup)) {
+    throw bad('Check your saved recovery details or contact the workspace owner.');
+  }
+  return challenge('recovery', recoveryContext(a), a.email, req, res);
+}
+
+function newPassword(pw) {
+  if (typeof pw !== 'string' || pw.length < 12 || pw.length > 256 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) {
+    throw bad('Use 12–256 characters with letters and numbers.');
+  }
+  return pw;
+}
+
+async function finishRecovery(body, req, res) {
+  const store = db.load();
+  const a = store.admin;
+  const next = newPassword(body.next);
+  if (!emailOtpEnabled() || recoveryExpiry(a) <= Date.now()) throw bad('Start recovery again.');
+  const context = recoveryContext(a);
+  await confirm('recovery', context, req, res, body.code);
+  if (recoveryExpiry(a) <= Date.now() || !sameText(JSON.stringify(context), JSON.stringify(recoveryContext(a)))) {
+    throw bad('Start recovery again.');
+  }
+  a.passHash = hashPassword(next);
+  a.passChangedAt = new Date().toISOString();
+  retireRecovery(a);
+  delete a.authenticator;
+  a.authEpoch = crypto.randomBytes(16).toString('hex');
+  store.sessions = [];
+  store.loginFails = null;
+  store.loginTicket = store.directAdminTicket = store.rotation = null;
+  clearAdminCookies(req, res);
+  audit('recovery', 'Password reset verified; recovery code consumed and admin devices signed out', req);
+  return { ok: true, notified: await mfa.notify(a.email, 'reset') };
 }
 
 // Always verify the password first, regardless of whether email verification is enabled.
@@ -268,7 +524,7 @@ async function loginPassword(body, req, res) {
   let a = adminRecord();
   if (!a) throw bad('Admin sign-in is not configured. Contact the owner.', 401);
   const email = String(body.email || '').trim().toLowerCase();
-  const pw = String(body.password || '');
+  const pw = typeof body.password === 'string' ? body.password : '';
   const ok = sameText(email, a.email) && (a.bootstrap ? sameText(pw, process.env.ADMIN_PASSWORD || '') : checkPassword(pw, a.passHash));
   if (!ok) {
     if (req.team) throw fail(s, req, 'Incorrect administrator credentials');
@@ -281,10 +537,22 @@ async function loginPassword(body, req, res) {
     audit('admin_created', 'Administrator account initialized', req);
   }
   if (!req.team) req.newAdminDevice = crypto.randomBytes(32).toString('hex');
-  if (emailOtpEnabled()) return await challengeAdmin(a, req, res);
-  return issueAdminSession(a, req, res, false);
+  confirmApp(a, body, req);
+  if (!emailOtpEnabled()) return issueAdminSession(a, req, res, 'password');
+  // Explicit alternative second factor for a mail outage. No automatic fallback.
+  if (Object.hasOwn(body, 'backup')) {
+    if (!matchesRecovery(a, body.backup)) throw fail(s, req, 'Administrator recovery sign-in did not complete');
+    retireRecovery(a);
+    audit('recovery', 'Offline second factor used; create a new recovery code', req);
+    const result = issueAdminSession(a, req, res, 'recovery');
+    const notified = await mfa.notify(a.email, 'used');
+    return { ...result, replaceRecovery: true, notified };
+  }
+  const pending = await challenge('login', loginContext(a, req), a.email, req, res);
+  if (!req.team) setCookie(req, res, deviceToken(req), mfa.ttl, 'qd_admin_device');
+  return pending;
 }
-function issueAdminSession(a, req, res, emailOtp) {
+function issueAdminSession(a, req, res, method) {
   const s = db.load();
   s.loginFails = null;
   // Old, uncompleted enrollment/recovery challenges cannot be resumed.
@@ -292,29 +560,115 @@ function issueAdminSession(a, req, res, emailOtp) {
   s.directAdminTicket = null;
   s.rotation = null;
   const token = crypto.randomBytes(32).toString('hex');
-  s.sessions = [...(s.sessions || []).filter(x => x.until > Date.now() && x.hash !== sha(cookieOf(req) || '')),
-    { ...binding(req), emailOtp, hash: sha(token), until: Date.now() + SESSION_HOURS * 3600000, at: new Date().toISOString(), ip: clientIp(req) }].slice(-20);
+  const parent = req.team?.timing || req.account?.timing;
+  const parentDeadline = parent ? sessions.bounds(req.team ? 'team' : parent.kind, parent)?.hard : Infinity;
+  if (!parentDeadline) throw bad('Sign in again before opening Admin.', 401);
+  const timing = sessions.create('admin', parentDeadline);
+  const seconds = sessions.remainingSeconds(timing);
+  const previous = sha(cookieOf(req) || '');
+  s.sessions = [
+    ...s.sessions.filter(row => row.hash !== previous && sessions.bounds('admin', row)),
+    { ...binding(req), viewSeed: crypto.randomBytes(32).toString('base64'), label: crypto.randomBytes(3).toString('hex'), emailOtp: method === 'email', factor: method, hash: sha(token),
+      ...timing, at: new Date(timing.issuedAt).toISOString(), ip: ops.networkLabel(clientIp(req)) },
+  ].slice(-20);
+  db.noteActor('Admin · ' + s.sessions.at(-1).label);
   audit('login', 'Administrator signed in', req);
-  db.save();
-  setCookie(req, res, token, SESSION_HOURS * 3600);
-  if (!req.team) setCookie(req, res, deviceToken(req), SESSION_HOURS * 3600, 'qd_admin_device');
+  setCookie(req, res, token, seconds);
+  if (!req.team) setCookie(req, res, deviceToken(req), seconds, 'qd_admin_device');
   return { ok: true, email: a.email };
 }
 
 function setCookie(req, res, value, maxAge, name = COOKIE) {
-  const secure = (process.env.VERCEL || req.socket?.encrypted || String(req.headers['x-forwarded-proto'] || '') === 'https') ? '; Secure' : '';
-  res.appendHeader('Set-Cookie', `${name}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
+  sessions.setCookie(res, name, value, maxAge, req.canonicalBase, req.socket?.encrypted);
 }
-const cookieOf = (req) => (String(req.headers.cookie || '').match(new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`)) || [])[1];
+const cookieOf = req => cookieToken(req, COOKIE);
 
-// Returns the admin email when the request carries a live session, else null
-function sessionOf(req) {
+function clearAdminCookies(req, res) {
+  setCookie(req, res, '', 0);
+  setCookie(req, res, '', 0, 'qd_admin_device');
+  for (const purpose of ['login', 'recovery', 'change', 'address', 'test']) {
+    const name = promptCookie(purpose);
+    if (cookieToken(req, name)) setCookie(req, res, '', 0, name);
+  }
+}
+
+function activeAdmin(row) {
+  return sessions.bounds('admin', row) && (!emailOtpEnabled() || row.emailOtp === true || row.factor === 'recovery');
+}
+
+function activeDevices() {
+  const s = db.load();
+  const staff = new Set((s.teamSessions || []).filter(row => sessions.bounds('team', row) &&
+    approved(row.email) && row.aud === googleClientId() && row.googleSub).map(row => row.hash));
+  return s.sessions.filter(row => activeAdmin(row) && (!row.accountSid || staff.has(row.accountSid)));
+}
+
+function activeAdminCount() {
+  return activeDevices().length;
+}
+
+function adminDevices(req) {
+  const current = adminRecordFor(req);
+  return activeDevices().map(row => ({
+    label: row.label || 'Earlier login', current: row === current,
+    signedIn: row.issuedAt || row.at, lastActive: row.lastActive || row.at,
+    expires: sessions.bounds('admin', row)?.end,
+  })).reverse();
+}
+
+// Only used to separate browser UI preferences per login. Not an authentication credential.
+function tabIdentity(req) {
+  const row = adminRecordFor(req) || req.team?.timing;
+  if (!row) return {};
+  const viewTag = ops.digest('tab navigation', row.label, row.issuedAt).slice(0, 24);
+  return { viewTag, viewSeed: row.viewSeed };
+}
+
+function adminRecordFor(req) {
   const token = cookieOf(req);
   if (!token) return null;
   const s = db.load();
-  const h = sha(token);
-  const hit = (s.sessions || []).find((x) => matchesBinding(x, req) && x.hash === h && x.until > Date.now() && (!emailOtpEnabled() || x.emailOtp === true));
-  return hit && s.admin ? s.admin.email : null;
+  if (!s.admin) return null;
+  const hash = sha(token);
+  return s.sessions.find(row => row.hash === hash && activeAdmin(row) && matchesBinding(row, req)) || null;
+}
+
+function sessionOf(req) {
+  return adminRecordFor(req) ? db.load().admin.email : null;
+}
+
+// The client receives durations only. A derived admin session ends at the
+// earlier of its own deadline and that of the identity it is bound to.
+function sessionStatus(req) {
+  const elevated = adminRecordFor(req);
+  const parent = req.team?.timing || req.account?.timing;
+  const kind = req.team ? 'team' : parent?.kind;
+  const limits = parent && sessions.bounds(kind, parent);
+  if (parent && !limits) return null;
+  const clock = elevated ? sessions.summary('admin', elevated, limits) : parent && sessions.summary(kind, parent);
+  if (!clock) return null;
+  return { role: elevated ? 'admin' : req.team ? 'team' : 'personal', ...clock };
+}
+
+// A read, countdown, refresh, or check of the remaining lifetime is not activity.
+// Only this authenticated action is allowed to advance lastActive.
+async function noteActivity(req, role) {
+  const status = sessionStatus(req);
+  if (!status || status.role !== role) throw bad('Session ended. Sign in again.', 401);
+  const elevated = adminRecordFor(req);
+  if (req.account) {
+    const account = req.account;
+    const fresh = await db.touchCustomer(account.portalKey, account.timing);
+    if (!fresh) throw bad('Session ended. Sign in again.', 401);
+    account.timing = fresh;
+  }
+  const current = sessionStatus(req);
+  if (!current || current.role !== role) throw bad('Session ended. Sign in again.', 401);
+  const now = Date.now();
+  const teamChanged = req.team && sessions.touch('team', req.team.timing, now);
+  const adminChanged = elevated && sessions.touch('admin', elevated, now);
+  if (teamChanged || adminChanged) db.save();
+  return sessionStatus(req);
 }
 
 // Expire stale, unrecognized or differently bound admin cookies as well (e.g. shared browser).
@@ -326,10 +680,7 @@ function endBrowserSession(req, res) {
   }
   const token = cookieOf(req);
   if (token && db.load().sessions.some(s => s.hash === sha(token))) logout(req, res);
-  else {
-    setCookie(req, res, '', 0);
-    setCookie(req, res, '', 0, 'qd_admin_device');
-  }
+  else clearAdminCookies(req, res);
 }
 
 function logout(req, res, all = false) {
@@ -339,8 +690,7 @@ function logout(req, res, all = false) {
   s.sessions = all ? [] : (s.sessions || []).filter((x) => x.hash !== h);
   audit('logout', all ? 'Signed out on every device' : 'Signed out', req);
   db.save();
-  setCookie(req, res, '', 0);
-  setCookie(req, res, '', 0, 'qd_admin_device');
+  clearAdminCookies(req, res);
 }
 
 // Prevent a stale or unattended browser session from changing payment or account details.
@@ -355,42 +705,71 @@ function requirePassword(password, req, what) {
   }
 }
 
-function changePassword(body, req) {
-  const a = db.load().admin;
-  requirePassword(body.current, req, 'change the password');
-  const pw = String(body.next || '');
-  if (pw.length < 10 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) throw bad('Use at least 10 characters with letters and numbers');
+function deletionExpiry(req) {
+  const row = adminRecordFor(req);
+  return row && row.deleteUntil > Date.now() ? row.deleteUntil : 0;
+}
+function confirmDeletion(body, req) {
+  confirmAdministrator(req);
+  if (body.useWindow === true && deletionExpiry(req)) return deletionExpiry(req);
+  requirePassword(body.current, req, 'delete unbilled quotations');
+  const row = adminRecordFor(req);
+  row.deleteUntil = body.remember === true ? Date.now() + 600000 : 0;
+  return row.deleteUntil;
+}
+
+async function changePassword(body, req, res) {
+  requireSecondFactor();
+  const s = db.load();
+  const a = s.admin;
+  const pw = newPassword(body.next);
+  const pending = await authorizeChange('change the password', pw, body, req, res);
+  if (pending) return pending;
+  for (const row of s.sessions) delete row.deleteUntil;
   a.passHash = hashPassword(pw);
   a.passChangedAt = new Date().toISOString();
-  const s = db.load();
+  a.authEpoch = crypto.randomBytes(16).toString('hex');
   const current = sha(cookieOf(req) || '');
   s.sessions = (s.sessions || []).filter(session => session.hash === current);
   s.loginTicket = null;
   s.directAdminTicket = null;
   audit('password', 'Password changed', req);
-  db.save();
+  return { ok: true, notified: await mfa.notify(a.email, 'password') };
 }
 
-function changeEmail(body, req) {
+async function changeEmail(body, req, res) {
+  requireSecondFactor();
   const s = db.load(), a = s.admin;
-  requirePassword(body.current, req, 'change the admin email');
-  const next = String(body.next || '').trim().toLowerCase();
-  if (next.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(next)) throw bad('Enter a valid admin email');
+  const next = typeof body.next === 'string' ? body.next.trim().toLowerCase() : '';
+  if (!mfa.validAddress(next)) throw bad('Enter a valid admin email');
   if (next === req.team?.email) throw bad('Choose a different email from your normal account');
+  if (next === a.email) throw bad('Enter a different admin email');
+  const previous = a.email;
+  const pending = await authorizeChange('change the admin email', next, body, req, res, next);
+  if (pending) return pending;
   a.email = next;
-  a.authEpoch = crypto.randomBytes(16).toString('hex');
+  for (const row of s.sessions) delete row.deleteUntil;
+  retireRecovery(a);
+  delete a.deliveryCheckedAt;
   const current = sha(cookieOf(req) || '');
   s.sessions = s.sessions.filter(session => session.hash === current);
   s.loginTicket = null;
   s.directAdminTicket = null;
   audit('settings', 'Admin sign-in email changed', req);
-  db.save();
+  return { ok: true, notified: await mfa.notify(previous, 'email') };
 }
 
-// Browser forms on other sites cannot add this header, so with SameSite=Strict cookies this blocks CSRF
-const fromApp = (req) => req.method === 'GET' || req.headers['x-requested-with'] === 'quotedesk';
-
 module.exports = {
+  activityActor(req, role) {
+    const session = role === 'admin' ? adminRecordFor(req) : req.team?.timing;
+    const device = session?.label ? ' · ' + session.label : '';
+    if (role === 'admin') return 'Admin' + device;
+    if (req.team) return 'Staff · ' + staffRights(req.team.email).id.slice(0, 8) + device;
+    return req.account ? 'Client portal' : 'Sign-in';
+  },
+  sessionStatus, noteActivity, activeAdminCount, staffRights, canRead,
+  tabIdentity, requireSecondFactor, adminDevices, accountNotices,
+  deletionExpiry, confirmDeletion, adminSecurity, manageAuthenticator, testDelivery, authorizeChange, createRecoveryCode, requestRecovery, finishRecovery,
   sanitize, cleanLine, cleanText, csvCell, bad,
-  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, directBudget, teamOf, teamLogout, changeEmail, configured, emailOtpEnabled, loginPassword, verifyEmailOtp, sessionOf, endBrowserSession, logout, requirePassword, changePassword, audit, fromApp, clientIp,
+  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, directBudget, teamOf, teamLogout, changeEmail, configured, emailOtpEnabled, loginPassword, verifyEmailOtp, sessionOf, endBrowserSession, logout, requirePassword, changePassword, audit, clientIp,
 };

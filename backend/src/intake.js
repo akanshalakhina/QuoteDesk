@@ -3,6 +3,7 @@
 //    we fetch the email body and turn it into a quote (cache -> rules -> AI).
 //  - Any other forwarder (Zapier, Make, Gmail script): POST {from, name, subject, text} with INTAKE_SECRET.
 const crypto = require('crypto');
+const { providerFetch } = require('./urls');
 
 const RESEND_KEY = process.env.RESEND_API_KEY || '';
 const WEBHOOK_SECRET = process.env.RESEND_WEBHOOK_SECRET || '';
@@ -15,7 +16,7 @@ const bad = (msg, code = 400) => Object.assign(new Error(msg), { code });
 function verifySvix(raw, headers) {
   if (!WEBHOOK_SECRET) throw bad('RESEND_WEBHOOK_SECRET is not set', 401);
   const id = headers['svix-id'], ts = headers['svix-timestamp'], sig = headers['svix-signature'];
-  if (!id || !ts || !sig) throw bad('Missing webhook signature', 401);
+  if (!id || id.length > 200 || !ts || !sig) throw bad('Missing webhook signature', 401);
   if (!/^\d{1,12}$/.test(ts) || Math.abs(Date.now() / 1000 - Number(ts)) > 300) throw bad('Webhook timestamp too old', 401);
   const key = Buffer.from(WEBHOOK_SECRET.replace(/^whsec_/, ''), 'base64');
   const expected = crypto.createHmac('sha256', key).update(`${id}.${ts}.${raw}`).digest();
@@ -28,8 +29,8 @@ function verifySvix(raw, headers) {
   if (!ok) throw bad('Webhook signature does not match', 401);
 }
 
-function checkSecret(headers, url) {
-  const given = headers['x-intake-secret'] || url.searchParams.get('secret') || '';
+function checkSecret(headers) {
+  const given = headers['x-intake-secret'] || '';
   if (!INTAKE_SECRET || Buffer.byteLength(given) !== Buffer.byteLength(INTAKE_SECRET) || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(INTAKE_SECRET))) throw bad('Wrong or missing intake secret', 401);
 }
 
@@ -70,9 +71,12 @@ function cleanBody(text) {
 
 async function fetchReceived(emailId) {
   if (!RESEND_KEY) throw bad('RESEND_API_KEY is not set', 500);
-  const r = await fetch(`https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}`, { headers: { Authorization: `Bearer ${RESEND_KEY}` } });
+  if (typeof emailId !== 'string' || !/^[a-zA-Z\d_-]{1,128}$/.test(emailId)) throw bad('Invalid email reference');
+  const r = await providerFetch('resend', `https://api.resend.com/emails/receiving/${emailId}`, {
+    headers: { Authorization: `Bearer ${RESEND_KEY}` },
+  });
   const out = await r.json().catch(() => ({}));
-  if (!r.ok) throw bad(`Could not read the received email: ${out.message || r.status}`, 502);
+  if (!r.ok) throw bad('The incoming email could not be read.', 502);
   return out;
 }
 
