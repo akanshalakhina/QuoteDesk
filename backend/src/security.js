@@ -121,7 +121,7 @@ const clientIp = (req) => String((trustProxy() && (req.headers['x-vercel-forward
   || req.socket?.remoteAddress || '').split(',')[0].trim().slice(0, 64);
 
 // ---------- Administrator password login ----------
-const MAX_FAILS = 5, LOCK_MIN = 15;
+const MAX_FAILS = 5, LOCK_MIN = 15, MAX_DIRECT_FAILS = 10;
 const COOKIE = 'qd_session';
 
 // The first admin comes from ADMIN_EMAIL / ADMIN_PASSWORD (set in Vercel). After the first login the password
@@ -539,11 +539,17 @@ async function loginPassword(body, req, res) {
   const email = String(body.email || '').trim().toLowerCase();
   const pw = typeof body.password === 'string' ? body.password : '';
   const ok = sameText(email, a.email) && (a.bootstrap ? sameText(pw, process.env.ADMIN_PASSWORD || '') : checkPassword(pw, a.passHash));
+  // Standalone password guesses are capped per account, across every source, without
+  // locking the Google/team sign-in path: a stranger can pause only this form.
+  const direct = !req.team && s.directFails && Date.now() - s.directFails.at < LOCK_MIN * 60000 ? s.directFails : { count: 0 };
+  if (!req.team && direct.count >= MAX_DIRECT_FAILS) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 429);
   if (!ok) {
     if (req.team) throw fail(s, req, 'Incorrect administrator credentials');
+    s.directFails = { count: direct.count + 1, at: direct.at || Date.now() };
     audit('login_failed', 'Incorrect standalone administrator credentials', req);
     throw bad('Email or password is not correct', 401);
   }
+  if (!req.team) delete s.directFails;
   if (a.bootstrap) {
     const resetFrom = a.resetFrom;
     a = { email: a.email, passHash: hashPassword(pw), createdAt: new Date().toISOString() };

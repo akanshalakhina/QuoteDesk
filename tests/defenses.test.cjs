@@ -87,11 +87,25 @@ test('local dashboard and enquiry pages serve the hosted frontend script policy'
     const response = await transport(origin + page);
     assert.equal(response.status, 200);
     const policy = response.headers.get('content-security-policy');
-    assert.match(policy, /script-src 'self' https:\/\/accounts.google.com\/gsi\/client;/);
+    if (page === '/') assert.match(policy, /script-src 'self' https:\/\/accounts.google.com\/gsi\/client;/);
+    else {
+      // The public form never loads Google sign-in: no third-party script, no inline styles.
+      assert.match(policy, /script-src 'self';/);
+      assert.match(policy, /style-src 'self';/);
+      assert.doesNotMatch(policy, /unsafe-inline|accounts\.google\.com/);
+    }
     assert.match(policy, /script-src-attr 'none'/);
     assert.match(policy, /object-src 'none'/);
     await response.text();
   }
+});
+
+test('missing static files return a typed, headered 404', async () => {
+  const response = await transport(origin + '/robots.txt');
+  assert.equal(response.status, 404);
+  assert.match(response.headers.get('content-type'), /^text\/plain/);
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  await response.text();
 });
 
 test('print view encodes client, service and reference text separately from document markup', () => {

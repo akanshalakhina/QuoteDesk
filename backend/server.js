@@ -34,6 +34,10 @@ const staticHeaders = require('../vercel.json').headers.find(group =>
 // Provider QR images allowed by urls.qrImage(); keep both lists in step.
 const QR_IMAGE_HOSTS = 'https://rzp.io https://*.rzp.io https://*.razorpay.com https://*.razorpaycdn.com';
 const FRONTEND_HEADERS = Object.fromEntries(staticHeaders.map(({ key, value }) => [key, value]));
+// The public enquiry page never loads Google sign-in, so it keeps the strict policy without
+// 'unsafe-inline' styles (same per-page rule as vercel.json).
+const ENQUIRY_HEADERS = { ...FRONTEND_HEADERS, ...Object.fromEntries(require('../vercel.json').headers
+  .find(group => group.source === '/enquiry.html').headers.map(({ key, value }) => [key, value])) };
 const SLA_MIN = 60;
 const ALERT_MIN = 40;    // ping the owner
 const ESCALATE_MIN = 55; // escalate to team lead
@@ -1274,12 +1278,15 @@ async function handler(req, res) {
     req.canonicalBase = base;
     if (!p.startsWith('/api/')) {
       const file = path.join(FRONTEND, p === '/' ? 'index.html' : path.normalize(p).replace(/^([\\/])+/, ''));
-      if (!file.startsWith(FRONTEND) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); return res.end('Not found'); }
+      if (!file.startsWith(FRONTEND + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+        res.writeHead(404, { ...SECURE, 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end('Not found');
+      }
       const ext = path.extname(file);
       const publicAsset = ['.js', '.css', '.svg', '.woff2'].includes(ext);
       const cache = publicAsset ? 'public, max-age=0, s-maxage=60, must-revalidate' : 'no-cache';
       const type = MIME[ext] || 'text/plain';
-      res.writeHead(200, { ...SECURE, ...FRONTEND_HEADERS, 'Content-Type': type.startsWith('font/') ? type : type + '; charset=utf-8', 'Cache-Control': cache });
+      res.writeHead(200, { ...SECURE, ...(file === path.join(FRONTEND, 'enquiry.html') ? ENQUIRY_HEADERS : FRONTEND_HEADERS), 'Content-Type': type.startsWith('font/') ? type : type + '; charset=utf-8', 'Cache-Control': cache });
       return fs.createReadStream(file).pipe(res);
     }
 

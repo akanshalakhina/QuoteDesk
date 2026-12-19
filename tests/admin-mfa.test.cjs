@@ -400,3 +400,17 @@ test('an opted-in owner pairs an app after recovery and email verification', asy
   assert.equal((await request('/api/auth/direct/email-otp', { code:readCode() })).ok,true);
   delete process.env.QD_TOTP_KEY;
 });
+
+test('standalone password guesses are capped per account without locking team sign-in', async () => {
+  clock = 30000000000000;
+  for (let i = 0; i < 10; i++) await request('/api/auth/direct/login', { email: admin, password: random() }, 401);
+  assert.equal(db.load().directFails.count, 10);
+  assert.equal(db.load().loginFails?.count || 0, 0, 'shared account lockout is untouched');
+  advance(16 * 60000);
+  db.load().directFails = { count: 10, at: clock };
+  const blocked = await request('/api/auth/direct/login', { email: admin, password }, 429);
+  assert.match(blocked.error, /Too many wrong attempts/);
+  advance(16 * 60000);
+  assert.equal((await login()).step, 'email-otp');
+  assert.equal(db.load().directFails, undefined);
+});
