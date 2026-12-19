@@ -57,8 +57,7 @@ async function request(browser, method, route, expected = 200, body = {}, header
   return data;
 }
 
-async function google(email, subject = 'fixture-' + email) {
-  const browser = new Map();
+async function google(email, subject = 'fixture-' + email, browser = new Map()) {
   const challenge = await request(browser, 'POST', '/api/team/google/start');
   const { SignJWT } = await import('jose');
   const token = await new SignJWT({ email, email_verified: true, nonce: challenge.nonce })
@@ -74,7 +73,9 @@ before(async () => {
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
   process.env.PUBLIC_URL = origin;
-  await request(admin, 'POST', '/api/auth/direct/login', 200, credentials);
+  // Email codes are off: the owner's Google account plus the password opens Admin.
+  await google(process.env.GOOGLE_OWNER_EMAIL, undefined, admin);
+  await request(admin, 'POST', '/api/auth/login', 200, credentials);
   staff = await google(process.env.GOOGLE_OWNER_EMAIL);
   customer = await google('customer@fixture.invalid');
   const created = await request(customer, 'POST', '/api/account/enquiries', 201, {
@@ -263,15 +264,16 @@ test('all quote and payment changes are checked before business processing', asy
   assert.deepEqual(db.load().quotes, before);
 });
 
-test('standalone administration permits business operations, not a portal or staff identity', async () => {
+test('with email codes off, the password alone cannot open Admin; the owner Google account plus password can', async () => {
+  const stranger = new Map();
+  await request(stranger, 'POST', '/api/auth/direct/login', 403, credentials);
+  await request(stranger, 'GET', '/api/admin/settings', 401);
   await request(admin, 'GET', '/api/admin/settings');
   await request(admin, 'GET', '/api/history.csv');
   const draft = await request(admin, 'POST', '/api/inquiries', 201, {
     name: 'Workspace draft', mode: 'catalog', items: [{ id: 'web_pages', qty: 1 }], autoSend: false,
   });
   await request(admin, 'POST', `/api/quotes/${draft.id}/discard`);
-  await request(admin, 'GET', '/api/account/enquiries', 403);
-  await request(admin, 'POST', '/api/auth/login', 403);
   await request(customer, 'POST', '/api/auth/login', 403);
   await request(staff, 'POST', '/api/auth/direct/login', 400);
 });
@@ -298,17 +300,18 @@ test('admin inactivity drops privileges while the underlying staff session is ac
   assert.equal((await request(browser, 'GET', '/api/team/me')).admin, false);
 });
 
-test('removing staff approval ends both shared access and its bound elevation', async () => {
+test('staff cannot unlock Admin with the password when email codes are off; removing approval ends shared access', async () => {
   const member = 'temporary-staff-fixture@gmail.com';
   const update = members => request(admin, 'PUT', '/api/admin/google-members', 200, {
     current: credentials.password, members,
   });
   await update([member]);
   const browser = await google(member);
-  await request(browser, 'POST', '/api/auth/login', 200, credentials);
-  await request(browser, 'GET', '/api/admin/settings');
-  await update([]);
+  await request(browser, 'GET', '/api/history');
+  // Only the owner's Google account is a second factor; a staff member who learns the password gains nothing.
+  await request(browser, 'POST', '/api/auth/login', 403, credentials);
   await request(browser, 'GET', '/api/admin/settings', 403);
+  await update([]);
   await request(browser, 'GET', '/api/history', 403);
   assert.equal((await request(browser, 'GET', '/api/team/me')).session.role, 'personal');
 });

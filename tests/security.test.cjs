@@ -129,9 +129,18 @@ test('team-bound admin login cannot be initiated without a provisioned internal 
   assert.equal(res.headers.get('set-cookie'), null);
 });
 test('standalone bootstrap checks env credentials and creates a browser-bound password session', async () => {
-  const attempt = await httpCall('/api/auth/direct/login', 'POST', {
+  const direct = () => httpCall('/api/auth/direct/login', 'POST', {
     email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD,
   }, appHeaders);
+  // Email codes are off and Google sign-in is configured: the owner's Google account is required.
+  const refused = await direct();
+  assert.equal(refused.status, 403);
+  assert.equal(refused.headers.get('set-cookie'), null);
+  // Without Google sign-in configured, the password-only fallback still bootstraps.
+  const googleId = process.env.GOOGLE_CLIENT_ID;
+  delete process.env.GOOGLE_CLIENT_ID;
+  let attempt;
+  try { attempt = await direct(); } finally { process.env.GOOGLE_CLIENT_ID = googleId; }
   assert.equal(attempt.status, 200);
   assert.deepEqual(attempt.value, { ok: true, email: process.env.ADMIN_EMAIL });
   const cookies = attempt.headers.getSetCookie().map(line => line.split(';')[0]);
@@ -1437,7 +1446,10 @@ test('admin email OTP: guarded delivery, same-browser verification, atomic one-t
     };
     // Password-only sessions created before enabling the feature cannot silently count as 2FA sessions.
     process.env.ADMIN_EMAIL_OTP_ENABLED = 'false';
-    const old = await startDirect();
+    const googleId = process.env.GOOGLE_CLIENT_ID;
+    delete process.env.GOOGLE_CLIENT_ID; // password-only fallback exists only without Google sign-in
+    let old;
+    try { old = await startDirect(); } finally { process.env.GOOGLE_CLIENT_ID = googleId; }
     assert.equal(old.status, 200);
     const oldCookies = old.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
     process.env.ADMIN_EMAIL_OTP_ENABLED = 'true';

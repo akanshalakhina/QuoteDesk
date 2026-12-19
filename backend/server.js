@@ -1119,7 +1119,7 @@ async function adminRoute(req, res, p) {
     }
     const payeeName = sec.cleanLine(b.payeeName ?? existing.payeeName, 60);
     if (before !== upiId || payeeName !== existing.payeeName || refundPolicy !== existing.refundPolicy || db.load().admin?.authenticator) {
-      sec.requireSecondFactor();
+      sec.requireSecondFactor(req);
       // A saved QR is immutable: never rebuild its destination from current settings.
       if (before !== upiId && db.load().quotes.some(q => {
         const open = pay.bankCheck(q);

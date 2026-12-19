@@ -15,13 +15,24 @@
 |---|---|---|---|---|
 | ZAP, before fixes | 0 | 3 (one rule on 3 pages) | 0 | 60 |
 | ZAP, after fixes | 0 | 2 (accepted, see F-2) | 0 | 29 |
-| Code review | 1 (configuration-dependent; **accepted for now**, see F-1) | 1 (fixed) | 5 | – |
+| Code review | 1 (configuration-dependent; **fixed**, see F-1) | 1 (fixed) | 5 | – |
 
 ## 3. Findings
 
-### F-1 · HIGH (when `ADMIN_EMAIL_OTP_ENABLED=false`): the password alone can redirect payments · **ACCEPTED RISK (temporary)**
+### F-1 · HIGH (when `ADMIN_EMAIL_OTP_ENABLED=false`): the password alone can redirect payments · **FIXED: Google OAuth is the second factor**
 
-> **Owner decision, 19 Dec 2026:** email codes are switched off on purpose because no working admin mailbox exists yet. Accepted until one does. Until then: use a long, unique admin password that is not used anywhere else; check the UPI ID in Admin regularly; and set `ADMIN_EMAIL_OTP_ENABLED=true` (or remove it) as soon as the admin mailbox works.
+> **Background:** email codes are off on purpose because no working admin mailbox exists yet.
+>
+> **Fix:** while email codes are off and Google sign-in is configured, the owner's Google account (OAuth, verified ID token, pinned Google subject) replaces the email code:
+> - Admin opens only after **Google sign-in as `GOOGLE_OWNER_EMAIL` + the admin password**.
+> - The password-only form returns 403. This check runs *before* the password check, so the form cannot be used to guess the password.
+> - Approved staff who learn the password still cannot open Admin.
+> - Changing the UPI ID/payee, admin email/password or the staff list requires an admin session opened through the owner's Google account.
+> - The password-only fallback remains only when Google sign-in is not configured at all.
+>
+> **Deployment requirements (Vercel):** `GOOGLE_CLIENT_ID` set; `GOOGLE_OWNER_EMAIL` = the owner's Gmail. Turn on Google 2-Step Verification for that account. When an admin mailbox exists, set `ADMIN_EMAIL_OTP_ENABLED=true` to use email codes instead.
+>
+> **Tests:** `tests/authorization.test.cjs` (password alone refused; owner Google + password allowed; staff with the password refused) and `tests/security.test.cjs` (password-only fallback only without Google).
 `backend/src/admin-mfa.js:33`, `backend/src/security.js` (`requireSecondFactor`), `backend/server.js` (`PUT /api/admin/payment`)
 
 Since commits 5b60489/4cf910c, setting `ADMIN_EMAIL_OTP_ENABLED=false` switches off the email code **in production as well** (`mandatory` is still computed but no longer enforced). In that mode:
