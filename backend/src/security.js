@@ -257,7 +257,7 @@ function canRead(staff, quote) {
   return staff.canSeeInvoices || !(quote?.invoiceNumber || quote?.acceptedAt || quote?.payments?.length);
 }
 async function setGoogleMembers(body, req, res) {
-  requireSecondFactor(req);
+  requireSecondFactor();
   if (!Array.isArray(body.members) || body.members.length > 50) throw bad('Up to 50 team emails are allowed');
   const members = [...new Set(body.members.map(v => String(v).trim().toLowerCase()).filter(v => v && v !== ownerMail()))];
   if (members.some(v => v.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(v))) throw bad('Enter valid team email addresses');
@@ -396,20 +396,12 @@ async function manageAuthenticator(body, req, res) {
 }
 
 // Sensitive changes always need the current password. When email codes are on,
-// they also need a fresh code, so mail delivery must work. If the deployment owner
-// explicitly switched email codes off, an admin session opened through the owner's
-// Google account is the second factor (password alone only when Google is not set up).
-function requireSecondFactor(req) {
+// they also need a fresh code, so mail delivery must work. If the deployment
+// owner explicitly switched email codes off, the current password authorises it.
+function requireSecondFactor() {
   const { enabled, mailReady } = mfa.policy();
   if (enabled && !mailReady) throw bad('Set up email verification first. A password alone cannot authorise this change.', 403);
-  if (googleFactor() && !(googleOwner(req) && adminRecordFor(req)?.factor === 'google')) {
-    throw bad("Sign in with the owner's Google account to make this change.", 403);
-  }
 }
-// With email codes off, the owner's verified Google account (pinned subject, owner address)
-// replaces the email code: admin access then needs that Google session AND the password.
-const googleFactor = () => !emailOtpEnabled() && !!googleClientId();
-const googleOwner = req => !!(req?.team && req.team.email === ownerMail());
 
 async function authorizeChange(action, details, body, req, res, newAddress = null) {
   const proceeding = emailOtpEnabled() && (Object.hasOwn(body, 'code') || (newAddress && Object.hasOwn(body, 'addressCode')));
@@ -544,8 +536,6 @@ async function loginPassword(body, req, res) {
   if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
   let a = adminRecord();
   if (!a) throw bad('Admin sign-in is not configured. Contact the owner.', 401);
-  // Checked before the password, so the password form is not a guessing oracle for anyone else.
-  if (googleFactor() && !googleOwner(req)) throw bad("Sign in with the owner's Google account first, then enter the admin password.", 403);
   const email = String(body.email || '').trim().toLowerCase();
   const pw = typeof body.password === 'string' ? body.password : '';
   const ok = sameText(email, a.email) && (a.bootstrap ? sameText(pw, process.env.ADMIN_PASSWORD || '') : checkPassword(pw, a.passHash));
@@ -574,7 +564,7 @@ async function loginPassword(body, req, res) {
   }
   if (!req.team) req.newAdminDevice = crypto.randomBytes(32).toString('hex');
   confirmApp(a, body, req);
-  if (!emailOtpEnabled()) return issueAdminSession(a, req, res, googleFactor() ? 'google' : 'password');
+  if (!emailOtpEnabled()) return issueAdminSession(a, req, res, 'password');
   // Explicit alternative second factor for a mail outage. No automatic fallback.
   if (Object.hasOwn(body, 'backup')) {
     if (!matchesRecovery(a, body.backup)) throw fail(s, req, 'Administrator recovery sign-in did not complete');
@@ -755,7 +745,7 @@ function confirmDeletion(body, req) {
 }
 
 async function changePassword(body, req, res) {
-  requireSecondFactor(req);
+  requireSecondFactor();
   const s = db.load();
   const a = s.admin;
   const pw = newPassword(body.next);
@@ -774,7 +764,7 @@ async function changePassword(body, req, res) {
 }
 
 async function changeEmail(body, req, res) {
-  requireSecondFactor(req);
+  requireSecondFactor();
   const s = db.load(), a = s.admin;
   const next = typeof body.next === 'string' ? body.next.trim().toLowerCase() : '';
   if (!mfa.validAddress(next)) throw bad('Enter a valid admin email');
