@@ -18,7 +18,7 @@ const scratch = fs.mkdtempSync(path.join(__dirname, '..', '.audit-test-sessions-
 const localFetch = global.fetch;
 global.fetch = async () => { throw new Error('External services are not used by the session suite'); };
 Object.assign(process.env, {
-  DATA_DIR: scratch, ADMIN_EMAIL: 'owner@fixture.invalid', ADMIN_PASSWORD: crypto.randomBytes(32).toString('hex'),
+  DATA_DIR: scratch, ADMIN_EMAIL: 'owner@fixture.invalid',
   NODE_ENV: 'test', ADMIN_EMAIL_OTP_ENABLED: 'false',
 });
 const fixture = require('./owner-fixture.cjs');
@@ -73,9 +73,8 @@ async function call(route, body) {
 }
 async function signIn() {
   await identity.google(call);
-  const password = process.env.ADMIN_PASSWORD;
-  const saved = db.load().admin ? await call('/api/auth/login', { password, appCode: fixture.appCode() }) :
-    await fixture.enroll(call, password);
+  const saved = db.load().admin ? await call('/api/auth/login', { appCode: fixture.appCode() }) :
+    await fixture.enroll(call);
   assert.equal(saved.ok, true);
   return call('/api/team/me');
 }

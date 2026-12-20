@@ -1,4 +1,4 @@
-import { api, $, esc, inr, setWorkspaceContext } from '../ui.js';
+import { api, $, esc, inr, setWorkspaceContext, authenticatorField } from '../ui.js';
 import { personalOverview } from './overview.js';
 
 function renderForm(root, inner) {
@@ -112,15 +112,6 @@ export function renderGooglePlaceholder(target) {
   return target.firstElementChild;
 }
 
-// A previous Google session can still be valid when the separate admin
-// session ends. Do not display the previous identity or any business data.
-function resumeLogin(root, me) {
-  if (root.ownerDocument) root.ownerDocument.title = 'Log in · QuoteDesk';
-  renderEntry(root, 'Continue signing in to open your workspace.',
-    '<button type="button" class="login-action" data-resume>Log in</button>');
-  $('[data-resume]', root).onclick = () => ownerGate(root, me);
-}
-
 export async function login(root, onDone) {
   const params = new URLSearchParams(globalThis.location?.search || '');
   const hash = globalThis.location?.hash || '';
@@ -135,7 +126,6 @@ export async function login(root, onDone) {
   }
   setWorkspaceContext(me?.workspaceContext);
   if (me?.workspace === 'owner' && me.ownerAccess) {
-    if (me.ownerAccess.step === 'login') return resumeLogin(root, me);
     return ownerGate(root, me);
   }
   // A browser signed in under the old client-only default needs a fresh
@@ -219,15 +209,12 @@ export async function showGoogleButton(root, destination, access) {
   return true;
 }
 
-// No editable owner identity or local credentials. The server authorizes each transition.
+// Google has identified the account, but the business remains locked until
+// the server has verified the authenticator for this exact Google session.
 function ownerGate(root, me) {
   const access = me.ownerAccess;
   const post = (path, body) => api('/api/auth/' + path, { method: 'POST', keepSession: true, body });
-  const appCode = `<label class="f">Authenticator code<input class="in mono" type="text" name="appCode" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label>`;
   const backup = `<label class="f">Saved recovery code<input class="in" name="backup" maxlength="100" autocomplete="off" required></label>`;
-  const passwords = `<label class="f">New admin password<input class="in" type="password" name="next" minlength="12" maxlength="256" autocomplete="new-password" required>
-    <span class="help">Use 12 or more characters, including letters and numbers.</span></label>
-    <label class="f">Confirm password<input class="in" type="password" name="repeat" minlength="12" maxlength="256" autocomplete="new-password" required></label>`;
   const emailCode = `<label class="f">Email code<input class="in mono" type="text" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label>`;
   let expires;
   function draw(title, detail, fields = '', label = '', submit, links = [], switchLabel = 'Back to sign-in') {
@@ -252,8 +239,6 @@ function ownerGate(root, me) {
     form.onsubmit = async event => {
       event.preventDefault();
       const data = Object.fromEntries(new FormData(form));
-      if (data.next && data.next !== data.repeat) return error(root, 'The two passwords must match.');
-      delete data.repeat;
       const button = $('button[type=submit]', form);
       if (button.disabled) return;
       button.disabled = true;
@@ -268,7 +253,6 @@ function ownerGate(root, me) {
         if (!form.isConnected) return;
         error(root, ex.message);
         button.disabled = false;
-        if (ex.status === 401 && data.action === 'start') return next({ step: 'expired' });
         if (ex.status === 409 || ex.status === 403) {
           button.type = 'button';
           button.textContent = 'Start again';
@@ -277,50 +261,54 @@ function ownerGate(root, me) {
       }
     };
   }
+  async function showSetup() {
+    draw('Set up your authenticator', 'Preparing your private QR code…');
+    try {
+      next(await post('setup', { action: 'start' }));
+    } catch (ex) {
+      if (ex.status === 401) return next({ step: 'expired' });
+      draw('Could not start setup', ex.message, '', '', null, [restart]);
+    }
+  }
   const restart = ['Start again', () => location.reload()];
   function next(response) {
-    const { step, expiresInSeconds } = response;
+    const { step, image, expiresInSeconds } = response;
     if (step === 'unavailable') {
-      draw('Owner setup unavailable', 'The server needs an authenticator encryption key. Ask your operator to configure it before continuing.');
+      draw('Authenticator unavailable', 'Ask your site operator to configure the authenticator encryption key before continuing.');
     } else if (step === 'expired') {
       draw('Setup expired', 'Sign in with Google again to restart two-factor setup.', '', '', null, [], 'Start again with Google');
     } else if (step === 'enroll') {
-      const detail = me.workspaceRole === 'owner'
-        ? 'You own this workspace. Link an authenticator, then create your admin password to open all features.'
-        : 'Google account verified. Link an authenticator app before creating your admin password.';
-      draw('Set up two-factor authentication', detail, '',
-        'Set up authenticator', () => post('setup', { action: 'start' }));
+      return showSetup();
     } else if (step === 'verify') {
-      draw('Verify your authenticator', 'Scan this private QR in your authenticator app, then enter the six-digit code. Finish setup within five minutes.',
-        `<img class="owner-qr" alt="Authenticator setup QR code" width="210" height="210" src="${esc(response.image)}">${appCode}`,
-        'Verify code', data => post('setup', { action: 'verify', ...data }), [restart]);
-    } else if (step === 'password') {
-      draw('Create your admin password', 'Authenticator verified. Choose a unique password for your Google-linked QuoteDesk account.',
-        passwords, 'Open workspace', data => post('setup', { action: 'finish', ...data }));
+      const detail = image
+        ? 'In Microsoft Authenticator, tap + → Other account and scan this private QR code. Enter the six-digit QuoteDesk code within five minutes.'
+        : 'Enter a fresh six-digit QuoteDesk code from the authenticator you just set up.';
+      const qr = image ? `<img class="owner-qr" alt="Authenticator setup QR code" width="210" height="210" src="${esc(image)}">` : '';
+      const links = !image && response.canRestart ? [['Show a new QR code', showSetup]] : [];
+      draw(image ? 'Set up your authenticator' : 'Verify your authenticator', detail, qr + authenticatorField,
+        'Verify and continue', data => post('setup', { action: 'verify', ...data }), links);
+      expires = setTimeout(() => next({ step: 'expired' }), expiresInSeconds * 1000);
     } else if (step === 'login') {
-      const links = [];
-      if (access.recovery) links.push(['Forgot password or lost your authenticator?', () => next({ step: 'recovery' })]);
-      draw('Admin verification', access.appRequired ? '' :
-        'Confirm your current password before linking an authenticator. Your existing records will stay here.',
-        `<label class="f">Admin password<input class="in" type="password" name="password" maxlength="256" autocomplete="current-password" required></label>
-          ${access.appRequired ? appCode : ''}${access.backup ? '<details><summary>Use a recovery code instead of email</summary>' + backup.replace(' required', '') + '</details>' : ''}`,
-        'Log in', data => {
-          if (!data.backup) delete data.backup;
-          return post('login', data);
-        }, links);
+      const links = access.recovery ? [['Lost your authenticator?', () => next({ step: 'recovery' })]] : [];
+      if (access.legacy) {
+        // One-time proof for a pre-Google workspace, never password creation.
+        draw('Link your existing account', 'Confirm your previous QuoteDesk credentials once to link the existing business.',
+          `<label class="f">Existing admin password<input class="in" type="password" name="password" maxlength="256" autocomplete="current-password" required></label>` +
+          (access.appRequired ? authenticatorField : ''), 'Continue', data => post('login', data), links);
+      } else {
+        draw('Verify your sign-in', 'Enter the six-digit QuoteDesk code from Microsoft Authenticator or your linked authenticator app.',
+          authenticatorField, 'Verify and continue', data => post('login', data), links);
+      }
     } else if (step === 'email-otp') {
-      draw('Verify your sign-in', 'Enter the extra code sent to the registered inbox. It expires in five minutes.',
+      draw('Verify your existing account', 'Enter the code sent to your registered inbox within five minutes.',
         emailCode, 'Verify', data => post('email-otp', data), [restart]);
     } else if (step === 'recovery') {
-      draw('Recover admin access', 'Enter the one-time recovery code you saved. We will also verify the registered inbox.',
+      draw('Recover your authenticator', 'Enter your saved recovery code. We’ll also verify your registered inbox.',
         backup, 'Send email code', async data => ({ ...await post('recovery/start', data), step: 'reset' }), [restart]);
     } else if (step === 'reset') {
-      draw('Reset your admin password', 'Verify the code from your inbox. All admin sessions will end. Sign in again to link your authenticator.',
-        emailCode + passwords, 'Reset password', data => post('recovery/finish', data), [restart]);
+      draw('Check your inbox', 'Enter the email code to link a new authenticator. Verifying the new app will sign out other admin sessions.',
+        emailCode, 'Set up replacement', data => post('recovery/finish', data), [restart]);
     } else throw new Error('Refresh to continue sign-in.');
-    if (expiresInSeconds && ['verify', 'password'].includes(step)) {
-      expires = setTimeout(() => next({ step: 'expired' }), expiresInSeconds * 1000);
-    }
   }
-  next(access);
+  return next(access);
 }

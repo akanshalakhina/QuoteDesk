@@ -13,7 +13,6 @@ for (const name of Object.keys(process.env)) {
 }
 const random = () => crypto.randomBytes(32).toString('hex');
 const email = 'operator@fixture.invalid';
-const password = random() + 'A1';
 Object.assign(process.env, {
   NODE_ENV: 'test', DATA_DIR: scratch,
   UPI_ID: 'merchant@fixture', QD_BANK_FEED_KEY: random(), OPENROUTER_API_KEY: random(),
@@ -67,9 +66,7 @@ before(async () => {
   process.env.PUBLIC_URL = origin;
   Date.now = () => clock;
   assert.equal((await provider.google(post)).workspace, 'owner');
-  const pending = await fixture.enroll(post, password);
-  assert.equal(pending.step, 'email-otp');
-  assert.equal((await post('/api/auth/email-otp', { code: latestCode() })).ok, true);
+  await fixture.enroll(post);
 });
 after(async () => {
   Date.now = realTime;
@@ -84,7 +81,7 @@ const live = id => db.load().quotes.find(q => q.id === id);
 const quote = async fields => post('/api/inquiries', { ...web, autoSend: false, ...fields });
 async function confirmSetting(path, values, method = 'POST') {
   advance();
-  const start = await request(path, method, { current: password, appCode: fixture.appCode(), ...values });
+  const start = await request(path, method, { appCode: fixture.appCode(), ...values });
   assert.equal(start.step, 'email-otp');
   return request(path, method, { ...values, code: latestCode() });
 }
@@ -267,9 +264,11 @@ test('bulk delete is all-or-nothing and a remembered approval is limited to ten 
   const invoice = await issued();
   const selection = list => list.map(q => ({ id:q.id, number:q.number, total:q.pricing.total, status:q.status }));
   const remove = (list, options) => post('/api/admin/delete-quotes', { records:selection(list), ...options });
-  await assert.rejects(remove([drafts[0],invoice], {current:password}), /Keep sent/);
+  await assert.rejects(remove([drafts[0],invoice], {}), /Keep sent/);
   assert.ok(live(drafts[0].id));
-  const result = await remove(drafts.slice(0,2), {current:password, remember:true});
+  await assert.rejects(remove(drafts.slice(0,2), { remember:true }), /fresh six-digit code/);
+  advance();
+  const result = await remove(drafts.slice(0,2), { appCode:fixture.appCode(), remember:true });
   assert.equal(result.deleted, 2);
   assert.equal(result.until, Date.now()+600000);
   assert.equal((await remove(drafts.slice(2), { useWindow:true })).deleted,1);
@@ -737,11 +736,11 @@ test('workspace rules distinguish drafts, own records and invoices for each appr
   assert.ok(result.notices.some(row => row.text.includes('workspace access list')));
 });
 
-test('owner address follows Google and a verified password change stays in Admin', async () => {
+test('owner address follows Google and there is no local password editor', async () => {
   await assert.rejects(post('/api/admin/email', { next: 'retired@fixture.invalid' }), { status: 404 });
   assert.equal((await request('/api/admin/settings')).security.email, email);
-  assert.equal((await confirmSetting('/api/admin/password', { next: random() + 'Z9' })).ok, true);
+  await assert.rejects(post('/api/admin/password', { next: random() }), { status: 404 });
   const changes = (await request('/api/admin/settings')).notices.map(row => row.text);
   assert.ok(!changes.includes('Admin sign-in email changed'));
-  assert.ok(changes.includes('Password changed'));
+  assert.ok(!changes.includes('Password changed'));
 });

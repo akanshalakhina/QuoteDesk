@@ -16,7 +16,7 @@ function testDevice() {
   const authenticator = require('../backend/src/authenticator');
   const enroll = authenticator.enroll;
   // Supply a known synthetic device only for the synchronous creation of the
-  // enrollment seed. Keys, IVs, challenges, passwords and sessions stay random.
+  // enrollment seed. Keys, IVs, challenges and sessions stay random.
   authenticator.enroll = email => {
     const original = crypto.randomBytes;
     crypto.randomBytes = size => size === device.length ? Buffer.from(device) : original(size);
@@ -46,12 +46,12 @@ function install(ownerEmail) {
   }
   return { google, credential };
 }
-async function enroll(post, password) {
+async function enroll(post) {
   const start = await post('/api/auth/setup', { action: 'start' });
   assert.equal(start.step, 'verify');
   assert.ok(start.image.startsWith('data:image/png;base64,'));
   const verified = await post('/api/auth/setup', { action: 'verify', appCode: appCode() });
-  assert.equal(verified.step, 'password');
-  return post('/api/auth/setup', { action: 'finish', next: password });
+  assert.equal(verified.ok, true, 'A valid first app code should open the dashboard');
+  return verified;
 }
 module.exports = { install, testDevice, appCode, enroll };

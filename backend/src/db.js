@@ -142,7 +142,7 @@ function addWorkspace(person, name) {
   save();
   return entry;
 }
-// Passwords, app factors, recovery and login throttling belong to the person,
+// App factors, recovery and login throttling belong to the person,
 // not to every business they enter. Never copy an owner's authenticator.
 function principal(person = state().actor) {
   const st = state();

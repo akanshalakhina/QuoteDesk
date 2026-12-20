@@ -18,10 +18,10 @@ for (const key of Object.keys(process.env)) {
 const root = path.resolve(__dirname, '..');
 const scratch = fs.mkdtempSync(path.join(root, '.audit-test-operations-'));
 const random = () => crypto.randomBytes(32).toString('hex');
-const owner = { email: 'owner@fixture.invalid', password: random() };
+const ownerEmail = 'owner@fixture.invalid';
 const hookKey = crypto.randomBytes(32);
 Object.assign(process.env, {
-  DATA_DIR: scratch, NODE_ENV: 'test', ADMIN_EMAIL: owner.email, ADMIN_PASSWORD: owner.password,
+  DATA_DIR: scratch, NODE_ENV: 'test', ADMIN_EMAIL: ownerEmail,
   ADMIN_EMAIL_OTP_ENABLED: 'false', RESEND_API_KEY: random(), EMAIL_FROM: 'studio@fixture.invalid',
   RESEND_WEBHOOK_SECRET: 'whsec_' + hookKey.toString('base64'), INTAKE_SECRET: random(),
 });
@@ -54,7 +54,7 @@ global.fetch = async (url, init) => {
   return Response.json({ id: acknowledged.get(key) });
 };
 const fixture = require('./owner-fixture.cjs');
-const identity = fixture.install(owner.email);
+const identity = fixture.install(ownerEmail);
 const db = require('../backend/src/db');
 const ops = require('../backend/src/operations');
 const ledger = require('../backend/src/ledger');
@@ -103,7 +103,7 @@ before(async () => {
   origin = `http://127.0.0.1:${server.address().port}`;
   process.env.PUBLIC_URL = origin;
   await identity.google(request);
-  await fixture.enroll(request, owner.password);
+  await fixture.enroll(request);
 });
 after(async () => {
   Date.now = realClock;
@@ -138,7 +138,8 @@ test('12: operational notes and the administrator log avoid sensitive request de
   const text = ops.safeText('Contact demo@fixture.invalid at https://desk.fixture.invalid/doc?t=example token=private');
   assert.equal(text, 'Contact [address] at [link] [redacted]');
   const view = await request('/api/admin/settings');
-  assert.ok(!JSON.stringify(view).includes(owner.password));
+  assert.ok(!JSON.stringify(view).includes(db.load().admin.authEpoch));
+  assert.ok(!JSON.stringify(view).includes(db.load().admin.authenticator.encrypted));
   assert.ok(!JSON.stringify(view.audit).includes('127.0.0.1'));
   assert.ok(view.audit.some(row => row.ip === '127.0.0.x'));
 });
@@ -189,7 +190,7 @@ test('14: repeating a cash confirmation books once even when no bank reference e
   assert.equal(two.paidAmount, 100);
   await submit(q, { ...receipt, amount: 200 }, 409);
   await submit(q, { ...receipt, paymentAttempt: random() }, 400);
-  await request(`/api/quotes/${q.id}/delete`, { current: owner.password }, 400);
+  await request(`/api/quotes/${q.id}/delete`, {}, 400);
   assert.equal(db.load().quotes.find(row => row.id === q.id).payments.length, 1);
 });
 
@@ -291,7 +292,7 @@ test('16: repeated temporary failures stop after the third scheduled retry', asy
   for (const minutes of [1, 5, 30]) {
     assert.equal((await retry()).status, 'none');
     clock += minutes * 60000;
-    if (minutes === 30) await request('/api/auth/login', { password: owner.password, appCode: fixture.appCode() });
+    if (minutes === 30) await request('/api/auth/login', { appCode: fixture.appCode() });
     const result = await retry();
     assert.equal(result.status, minutes === 30 ? 'held' : 'queued');
   }
@@ -368,7 +369,8 @@ test('19: retention expires transient payloads, not financial history or suppres
 
 test('19: archives exclude operational data and reject inconsistent totals and incomplete ciphertext', async () => {
   const { pack, verifyArchive } = await import('../frontend/js/backup.js');
-  const snapshot = await request('/api/admin/backup', { current: owner.password });
+  clock += 31000;
+  const snapshot = await request('/api/admin/backup', { appCode: fixture.appCode() });
   assert.equal(snapshot.version, 2);
   for (const key of ['admin', 'sessions', 'teamSessions', 'mailQueue', 'audit', 'receipts']) {
     assert.ok(!Object.hasOwn(snapshot, key));
@@ -386,7 +388,8 @@ test('18–19: journal postings must match individual invoices and receipts even
   const q = await newQuote('journalmatch');
   await submit(q, { amount: 100, mode: 'Cash', expectedPaid: 0 });
   await submit(q, { amount: 250, mode: 'Cash', expectedPaid: 100 });
-  const snapshot = await request('/api/admin/backup', { current: owner.password });
+  clock += 31000;
+  const snapshot = await request('/api/admin/backup', { appCode: fixture.appCode() });
   const phrase = random();
   const valid = await pack(snapshot, phrase);
   assert.equal((await verifyArchive(valid, phrase)).reconciled, true);
@@ -416,7 +419,8 @@ test('20: isolated recovery drill restores and reconciles a business archive in 
   db.saveRateCard(card);
   const q = await newQuote('drill');
   const paid = await submit(q, { amount: 350, mode: 'Cash', expectedPaid: 0 });
-  const snapshot = await request('/api/admin/backup', { current: owner.password });
+  clock += 31000;
+  const snapshot = await request('/api/admin/backup', { appCode: fixture.appCode() });
   const before = disk();
   const phrase = random();
   const file = await pack(snapshot, phrase);

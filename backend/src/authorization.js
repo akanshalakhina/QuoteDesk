@@ -42,7 +42,7 @@ register('workspace', 'POST', ['auth/logout', 'staff/drafts', 'staff/price']);
 register('admin', 'GET', ['admin/staff-workspace', 'admin/reminders', 'admin/activity', 'admin/delete-window', 'admin/settings', 'admin/starters', 'admin/archives', 'history.csv']);
 register('admin', 'PUT', ['admin/company', 'admin/google-members', 'admin/payment', 'ratecard']);
 register('admin', 'POST', [
-  'admin/staff-invite', 'admin/export', 'admin/ai/catalog-suggestions', 'admin/backup', 'admin/archives', 'admin/archives/download', 'admin/mail/retry', 'admin/logout-all', 'admin/password',
+  'admin/staff-invite', 'admin/export', 'admin/ai/catalog-suggestions', 'admin/backup', 'admin/archives', 'admin/archives/download', 'admin/mail/retry', 'admin/logout-all',
   'admin/retention', 'admin/owner', 'admin/compare', 'admin/delete-quotes', 'admin/recovery-code', 'admin/templates', 'admin/test-delivery', 'inquiries', 'price',
 ]);
 const adminQuoteActions = new Set([

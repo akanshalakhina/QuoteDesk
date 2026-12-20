@@ -6,7 +6,7 @@
 
 | Integration | Role and fallback | Verification boundary |
 | --- | --- | --- |
-| Google Identity / optional Auth0 | Google owner + mandatory authenticator and admin password. Approved staff have separate permissions. Optional Auth0 applies only to personal records. | Check the exact HTTPS origin, Google subject binding, recovery mail and sign-out in isolated staging. |
+| Google Identity / optional Auth0 | Google sign-in followed by a mandatory six-digit authenticator code for owners and admins. Approved staff have separate permissions. Optional Auth0 applies only to personal records. | Check the exact HTTPS origin, Google subject binding, recovery mail and sign-out in isolated staging. |
 | Resend | Transactional mail, owner payment digest, inbox intake, bounce and complaint events. The business outbox is separate from verification and the daily digest. | Provider acceptance and offline fixtures do not prove inbox delivery. |
 | Direct UPI | Merchant QR and reference. No Razorpay account needed to display the QR. Manual bank reconciliation is the default. | A UPI URI, app launch, screenshot, timer and payer report are **not** settlement evidence. Check bank terms and charges directly. |
 | Merchant feed | Optional server-to-server receipt of signed final credits via a bank-specific adapter. | Interface implemented and locally exercised, **not** connected to an acquiring bank. No debit or refund initiation. |
@@ -63,7 +63,7 @@ Catalogue and current owner references come first. **Off by default.** For the s
 
 ## Owner authenticator and scheduled mail
 
-Provision `GOOGLE_CLIENT_ID` and a separate `QD_TOTP_KEY` of 64 hexadecimal characters. Set `GOOGLE_OWNER_EMAIL` for the original business only. Other verified Google accounts own separate workspaces. Use a secret manager for the key and preserve it separately from the protected data. A fresh authenticator code is required for owner login and sensitive changes. `ADMIN_EMAIL_OTP_ENABLED=true` adds an inbox step. Do not change keys without a recovery and re-enrollment plan.
+Provision `GOOGLE_CLIENT_ID` and a separate `QD_TOTP_KEY` of 64 hexadecimal characters. Set `GOOGLE_OWNER_EMAIL` for the original business only. Other verified Google accounts own separate workspaces. Use a secret manager for the key and preserve it separately from the protected data. A fresh authenticator code is required for owner login and sensitive changes. `ADMIN_EMAIL_OTP_ENABLED=true` adds an inbox step to protected settings changes, not ordinary sign-in. Do not change keys without a recovery and re-enrollment plan.
 
 For automatic payment summaries, configure `RESEND_API_KEY` and a verified `EMAIL_FROM` once. Standalone Node schedules 09:00 IST automatically, with same-day catch-up. Vercel production uses `GET /api/cron/reminders` at 03:30 UTC and also needs `CRON_SECRET`. Each verified workspace owner and admin gets a separate email based on the same invoices as the dashboard. An uncertain payment is marked for verification, not collection. See the [account guide](sign-in.md#reminders-and-reports).
 

@@ -182,8 +182,8 @@ function browser() {
     assert.equal(me.workspaceRole, 'owner');
     return me;
   }
-  const members = (password, profiles, expectedVersion, status = 200) => put('/api/admin/google-members', {
-    current: password, appCode: nextCode(), members: profiles.map(row => row.email), profiles, expectedVersion,
+  const members = (profiles, expectedVersion, status = 200) => put('/api/admin/google-members', {
+    appCode: nextCode(), members: profiles.map(row => row.email), profiles, expectedVersion,
   }, status);
   return { request, get, post, put, refresh, signIn, enter, create, members };
 }
@@ -211,9 +211,8 @@ test('personal and signed-out visitors cannot create or enumerate businesses', a
 
 test('two independent owners share access, without sharing data, roles or admin factors', async t => {
   const a = browser(), b = browser();
-  const passA = secret() + 'A1', passB = secret() + 'B2';
   assert.equal((await a.signIn(alice.email)).ownerAccess.step, 'enroll');
-  await fixture.enroll(a.post, passA);
+  await fixture.enroll(a.post);
   const original = await a.refresh();
   assert.equal(original.workspaceId, 'main');
   assert.equal(original.admin, true);
@@ -223,7 +222,7 @@ test('two independent owners share access, without sharing data, roles or admin 
   await a.put('/api/ratecard', { gstPercent: 11 });
   const staffGrant = email => ({ email, role: 'staff', canDraft: true });
   const grants = [staffGrant(bob.email), staffGrant(charlie)];
-  const initial = await a.members(passA, grants);
+  const initial = await a.members(grants);
   const [bobSpace, charlieSpace] = initial.google.profiles.map(row => row.workspaceId);
   const review = id => '/api/admin/staff-workspace?id=' + id;
   const invite = '/api/admin/staff-invite';
@@ -237,11 +236,12 @@ test('two independent owners share access, without sharing data, roles or admin 
     const previous = sent.length;
     await a.post(invite, { workspaceId: charlieSpace }, 400);
     assert.equal(sent.length, previous);
-    const result = await a.post(invite, { workspaceId: charlieSpace, current: passA, appCode: nextCode() });
+    const appCode = nextCode();
+    const result = await a.post(invite, { workspaceId: charlieSpace, appCode });
     assert.equal(result.accepted, true);
     assert.deepEqual(sent.at(-1).to, [charlie]);
     assert.ok(sent.at(-1).text.includes(origin + '/?access=staff#overview'));
-    assert.ok(!sent.at(-1).text.includes(passA));
+    assert.ok(!sent.at(-1).text.includes(appCode));
     assert.doesNotMatch(sent.at(-1).text, /Atlas Client|@fixture|staff_|\?t=/);
   });
   await t.test('staff sign in directly to their workspace, with independent records and no member controls', async () => {
@@ -278,31 +278,31 @@ test('two independent owners share access, without sharing data, roles or admin 
     assert.deepEqual(after.profiles.map(row => row.records), [1, 1]);
     assert.deepEqual(after.profiles.map(row => row.linked), [true, true]);
     assert.equal(after.version, initial.google.version, 'first sign-in and activity are not permission edits');
-    await a.members(passA, [{ ...grants[0], scope: 'workspace' }, grants[1]], after.version, 400);
-    const restricted = await a.members(passA, [{ ...grants[0], canDraft: false }], after.version);
+    await a.members([{ ...grants[0], scope: 'workspace' }, grants[1]], after.version, 400);
+    const restricted = await a.members([{ ...grants[0], canDraft: false }], after.version);
     assert.equal(restricted.google.profiles[0].workspaceId, bobSpace);
     assert.equal((await b.refresh()).canDraft, false);
     await b.post('/api/staff/drafts', quote('Read only'), 403);
     await c.get('/api/quotes', 401);
     await a.get(review(charlieSpace), 404);
     await a.post(invite, { workspaceId: charlieSpace }, 404);
-    const restored = await a.members(passA, grants);
+    const restored = await a.members(grants);
     assert.notEqual(restored.google.profiles[1].workspaceId, charlieSpace);
     await c.signIn(charlie, 'staff');
     assert.deepEqual(await c.get('/api/quotes'), [], 're-approval does not inherit a previous workspace');
     assert.equal((await a.get('/api/quotes')).length, 3, 'administrators retain the original records');
   });
-  await a.members(passA, [{ email: bob.email, role: 'admin' }]);
+  await a.members([{ email: bob.email, role: 'admin' }]);
   const promotedBob = await b.refresh();
   assert.equal(promotedBob.ownerAccess.step, 'enroll');
   assert.equal(promotedBob.admin, false);
   await b.get('/api/admin/settings', 403);
   await b.post('/api/workspaces', { name: 'Not yet verified' }, 403);
-  await fixture.enroll(b.post, passB);
+  await fixture.enroll(b.post);
   assert.equal((await b.refresh()).admin, true);
   const birch = await b.create('Birch Design');
   assert.equal(birch.admin, true);
-  await a.members(passA, [staffGrant(bob.email)]);
+  await a.members([staffGrant(bob.email)]);
   const birchInvoice = await issue(b, 'Birch Client');
 
   await t.test('no implicit membership or visibility into another owner’s records, links or reports', async () => {
@@ -316,7 +316,7 @@ test('two independent owners share access, without sharing data, roles or admin 
     await b.get(`/api/quotes/${atlas.id}/invoice`, 404);
     assert.doesNotMatch(JSON.stringify(await b.get('/api/history')), /Atlas Client/);
     await b.post('/api/admin/export', { kind: 'quotes', format: 'csv', keys: [mainRow.exportKey] }, 409);
-    const backup = await b.post('/api/admin/backup', { current: passB });
+    const backup = await b.post('/api/admin/backup', { appCode: nextCode() });
     assert.deepEqual(backup.quotes.map(q => q.id), [birchInvoice.id]);
     assert.doesNotMatch(JSON.stringify(backup), /Atlas Client|atlas@fixture/);
   });
@@ -370,9 +370,9 @@ test('two independent owners share access, without sharing data, roles or admin 
   await t.test('owner A is only Staff in B; another browser belonging to A keeps its own selection', async () => {
     const version = (await b.get('/api/admin/settings')).google.version;
     const grant = { email: alice.email, role: 'staff', scope: 'own', canDraft: true };
-    const invited = await b.members(passB, [grant], version);
+    const invited = await b.members([grant], version);
     const staffKey = invited.google.profiles[0].workspaceId;
-    await b.members(passB, [], version, 409);
+    await b.members([], version, 409);
     const session = await a.enter(staffKey);
     assert.equal(session.workspaceRole, 'staff');
     assert.equal(session.admin, false);
@@ -401,7 +401,7 @@ test('two independent owners share access, without sharing data, roles or admin 
 
   await t.test('only an explicit owner grant unlocks Admin; delegated Admin may grant Staff, not ownership', async () => {
     const promoted = { email: alice.email, role: 'admin' };
-    await b.members(passB, [promoted]);
+    await b.members([promoted]);
     await a.get('/api/quotes', 401);
     const session = await a.refresh();
     assert.equal(session.workspaceRole, 'admin');
@@ -415,17 +415,17 @@ test('two independent owners share access, without sharing data, roles or admin 
     await a.get('/api/admin/archives', 403);
     await a.put('/api/admin/payment', {}, 403);
     await a.post('/api/admin/owner', {}, 403);
-    await a.post('/api/admin/backup', { current: passA }, 403);
+    await a.post('/api/admin/backup', { appCode: nextCode() }, 403);
     assert.equal((await a.get('/api/quotes')).length, 2);
-    await a.members(passA, [promoted, { email: charlie, role: 'admin' }], undefined, 403);
-    await a.members(passA, [], undefined, 403);
-    await a.members(passA, [promoted, { email: charlie, role: 'staff' }]);
+    await a.members([promoted, { email: charlie, role: 'admin' }], undefined, 403);
+    await a.members([], undefined, 403);
+    await a.members([promoted, { email: charlie, role: 'staff' }]);
     assert.deepEqual((await b.get('/api/admin/settings')).google.members, [alice.email, charlie]);
     assert.equal((await b.get('/api/admin/settings')).security.email, bob.email);
   });
 
   await t.test('demotion takes effect on an active session, with no inherited access to invoices or drafts', async () => {
-    await b.members(passB, [{ email: alice.email, role: 'staff' }]);
+    await b.members([{ email: alice.email, role: 'staff' }]);
     await a.get('/api/admin/settings', 401);
     const demoted = await a.refresh();
     assert.equal(demoted.admin, false);
@@ -440,13 +440,13 @@ test('two independent owners share access, without sharing data, roles or admin 
 
   await t.test('removing one membership leaves the other businesses, members and permissions intact', async () => {
     assert.equal((await a.enter('main')).admin, true);
-    await b.members(passB, []);
+    await b.members([]);
     assert.equal((await a.refresh()).workspaces.some(row => row.name === 'Birch Design'), false);
     await a.post('/api/workspaces/switch', { id: birch.workspaceId }, 403);
     assert.deepEqual((await a.get('/api/admin/settings')).google.members, [bob.email]);
     assert.equal((await b.enter(bobSpace)).workspaceRole, 'staff');
     await b.get('/api/admin/settings', 403);
-    await a.members(passA, []);
+    await a.members([]);
     await b.get('/api/quotes', 401);
     const rejoined = await b.signIn(bob.email);
     assert.equal(rejoined.workspaceId, birch.workspaceId);
@@ -475,7 +475,7 @@ test('two independent owners share access, without sharing data, roles or admin 
 
   await t.test('verified admins join automatically; retry only their failed inbox and stop on demotion', async () => {
     const reminders = () => a.get('/api/admin/reminders');
-    await a.members(passA, [{ email: bob.email, role: 'admin' }, { email: charlie, role: 'admin' }]);
+    await a.members([{ email: bob.email, role: 'admin' }, { email: charlie, role: 'admin' }]);
     const invited = await reminders();
     assert.deepEqual(invited.delivery.recipients, [alice.email]);
     assert.equal(invited.delivery.pending, 2, 'inviting someone does not disclose invoice details');
@@ -502,7 +502,7 @@ test('two independent owners share access, without sharing data, roles or admin 
     assert.equal((await reminders()).delivery.last.accepted, 2);
     assert.equal((await scheduler()).status, 'already-sent');
     assert.equal(sent.length, before + 2);
-    await a.members(passA, [{ email: bob.email, role: 'staff' }]);
+    await a.members([{ email: bob.email, role: 'staff' }]);
     const current = await reminders();
     assert.deepEqual(current.delivery.recipients, [alice.email]);
     assert.equal(current.delivery.pending, 0);
@@ -513,7 +513,6 @@ test('ordinary Google sign-in provisions one private business, independent of th
   clock += 16 * 60000;
   const users = [browser(), browser()];
   const email = 'new-owner@fixture.invalid';
-  const pass = secret() + 'R8';
   const [first, second] = await Promise.all(users.map(user => user.signIn(email)));
   assert.equal(first.workspace, 'owner');
   assert.equal(first.ownerAccess.step, 'enroll');
@@ -525,7 +524,7 @@ test('ordinary Google sign-in provisions one private business, independent of th
   const [visitor, otherDevice] = users;
   await visitor.get('/api/admin/settings', 403);
   await visitor.post('/api/workspaces/switch', { id: 'main' }, 403);
-  await fixture.enroll(visitor.post, pass);
+  await fixture.enroll(visitor.post);
   const unlocked = await visitor.refresh();
   assert.equal(unlocked.admin, true);
   assert.equal(unlocked.workspaceRole, 'owner');
@@ -547,7 +546,8 @@ test('ordinary Google sign-in provisions one private business, independent of th
   const returning = await visitor.signIn(email);
   assert.equal(returning.workspaceId, first.workspaceId);
   assert.equal(returning.ownerAccess.step, 'login');
-  await visitor.post('/api/auth/login', { password: pass, appCode: nextCode() });
+  assert.equal(returning.ownerAccess.legacy, false);
+  await visitor.post('/api/auth/login', { appCode: nextCode() });
   assert.deepEqual((await visitor.get('/api/quotes')).map(row => row.id), [draft.id]);
   const another = await visitor.signIn('another-owner@fixture.invalid');
   assert.notEqual(another.workspaceId, first.workspaceId);

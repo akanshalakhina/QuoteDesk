@@ -1,5 +1,5 @@
 import { exportMenu } from './export.js';
-import { $, $$, esc, inr, I, api, openDialog, toast } from './ui.js';
+import { $, $$, esc, inr, I, api, freshCodeField, openDialog, toast } from './ui.js';
 
 export function copyForClient(q) {
   const custom = q.extraction.custom || [];
@@ -50,12 +50,12 @@ export async function deleteQuotes(rows, after) {
   openDialog({ title: `Permanently delete ${rows.length} unbilled quote${rows.length === 1 ? '' : 's'}?`, danger: true, confirm: 'Delete forever',
     body: `<p>${rows.map(q => esc(q.number)).join(', ')}</p><p>Only unsent quotes can be deleted. This cannot be undone.</p>
       ${windowOpen ? '<p class="notice">Deletion permission was recently verified on this device. You must still confirm this selection.</p>' : `
-        <label class="f">Admin password<input class="in" name="current" type="password" autocomplete="current-password" required></label>
-        <label class="check"><input name="remember" type="checkbox"> Allow deletion confirmations without retyping for ten minutes on this device</label>`}`,
+        ${freshCodeField}
+        <label class="check"><input name="remember" type="checkbox"> Remember this verification for ten minutes on this device</label>`}`,
     onSubmit: async (fd, form) => {
-      if (!form.reportValidity()) throw new Error('Enter the administrator password.');
+      if (!form.reportValidity()) throw new Error('Enter a fresh six-digit authenticator code.');
       await api('/api/admin/delete-quotes', {method:'POST', body:{
-        current:fd.get('current'), remember:fd.has('remember'), useWindow:windowOpen,
+        appCode:fd.get('appCode'), remember:fd.has('remember'), useWindow:windowOpen,
         mode:'permanent', records:selectionOf(rows),
       }});
       toast('Selected quotations deleted.');

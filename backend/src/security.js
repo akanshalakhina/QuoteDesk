@@ -82,13 +82,13 @@ function csvCell(value, quoteAll = false) {
   return quoteAll === true || /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
-// ---------- Passwords ----------
-function hashPassword(pw) {
+// ---------- Recovery verifiers and pre-Google migration ----------
+function hashSecret(pw) {
   const salt = crypto.randomBytes(16);
   const h = crypto.scryptSync(String(pw), salt, 64, { N: 16384, r: 8, p: 1 });
   return `scrypt$${salt.toString('base64')}$${h.toString('base64')}`;
 }
-function checkPassword(pw, stored) {
+function checkSecret(pw, stored) {
   const [, s, h] = String(stored || '').split('$');
   if (!s || !h) return false;
   const want = Buffer.from(h, 'base64');
@@ -110,7 +110,7 @@ function audit(type, text, req) {
 }
 
 function accountNotices() {
-  const sensitive = /^(UPI receiving account changed|UPI payee name changed|Payment QR method changed|Password changed|Password reset verified|Admin sign-in email changed|Google workspace access list updated|Duplicate payment policy changed)/;
+  const sensitive = /^(UPI receiving account changed|UPI payee name changed|Payment QR method changed|Password changed|Password reset verified|Authenticator replaced|Admin sign-in email changed|Google workspace access list updated|Duplicate payment policy changed)/;
   return (db.load().audit || []).filter(row => sensitive.test(row.text)).slice(0, 20)
     .map(({ at, text, device }) => ({ at, text, device: device || '' }));
 }
@@ -141,7 +141,7 @@ function fail(s, req, why) {
   const l = s.loginFails && Date.now() - s.loginFails.at < LOCK_MIN * 60000 ? s.loginFails : { count: 0 };
   s.loginFails = { count: l.count + 1, at: Date.now() };
   audit('login_failed', why, req);
-  return bad(s.loginFails.count >= MAX_FAILS ? `Too many wrong attempts. Try again in ${LOCK_MIN} minutes.` : 'The administrator credentials did not match.', 401);
+  return bad(s.loginFails.count >= MAX_FAILS ? `Too many wrong attempts. Try again in ${LOCK_MIN} minutes.` : 'Verification failed. Please try again.', 401);
 }
 
 // Google authenticates an identity; only the owner or explicitly approved staff
@@ -408,14 +408,25 @@ function matchesBinding(record, req) {
     record.ownerSub === db.principal().admin?.googleSub;
 }
 
-// Legacy owners keep their existing verification policy while linking. After
-// linking, TOTP is mandatory. Email can be explicitly enabled as an extra check.
+// A linked account signs in with Google + its authenticator. Only an older
+// record missing a binding or app needs to prove its existing credentials once.
+const needsLink = a => !!a && (!a.googleSub || !a.authenticator);
+function ownerAccount(req) {
+  const owner = requirePrivileged(req);
+  const a = db.principal().admin;
+  if (a?.googleSub && (a.googleSub !== owner.timing.googleSub || a.email !== owner.email)) {
+    throw bad('Sign in with the linked Google account.', 403);
+  }
+  return a;
+}
+// Preserve the old inbox policy for migration. For linked accounts this flag
+// controls additional verification of sensitive edits, not normal sign-in.
 function emailOtpEnabled() {
   const admin = db.principal().admin;
   return admin && !admin.googleSub ? mfa.policy().enabled :
     String(process.env.ADMIN_EMAIL_OTP_ENABLED || '').trim().toLowerCase() === 'true';
 }
-const stateOf = a => [a.email, a.googleSub || '', a.passHash, a.authEpoch || '', a.recoveryHash || ''];
+const stateOf = a => [a.email, a.googleSub || '', a.authEpoch || a.passHash || '', a.recoveryHash || ''];
 const loginContext = (a, req) => [stateOf(a), binding(req), activeContext(req.team), !!a.authenticator];
 const recoveryContext = (a, req) => [stateOf(a), a.recoveryExpiresAt || '', binding(req), activeContext(req.team)];
 const promptCookie = purpose => `qd_mfa_${purpose}`;
@@ -434,42 +445,44 @@ async function confirm(purpose, context, req, res, submitted, errorStatus = 400)
 }
 
 async function verifyEmailOtp(body, req, res) {
-  const a = db.principal().admin;
-  if (!emailOtpEnabled() || !a) throw bad('Code invalid or expired. Sign in again.', 401);
+  const a = ownerAccount(req);
+  if (!needsLink(a) || !emailOtpEnabled()) throw bad('Code invalid or expired. Sign in again.', 401);
   const context = loginContext(a, req);
   await confirm('login', context, req, res, body.code, 401);
   if (!sameText(JSON.stringify(context), JSON.stringify(loginContext(a, req)))) throw bad('Sign in again.', 401);
-  return completeLogin(a, req, res, 'email');
+  return completeLogin(a, req, res);
 }
 
-// Only a current-password check can start the challenge. Verification uses
-// the single-use, session/action/value-bound proof without resending that password.
 function confirmAdministrator(req) {
   if (!sessionOf(req)) throw bad('Please sign in', 401);
   if (lockedOut(db.principal())) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`);
 }
-function confirmApp(a, body, req) {
-  if (!a.authenticator) return;
-  if (!authenticator.verify(a.authenticator, body.appCode)) {
-    fail(db.principal(), req, 'Authenticator confirmation incomplete');
-    throw bad('Enter a fresh code from your authenticator app.', sessionOf(req) ? 400 : 401);
-  }
-  db.save();
-}
-
-// Sensitive changes always require the current password and a fresh app
-// code. Optional email challenges are also bound to this exact proposed edit.
 function requireSecondFactor() {
   if (!db.principal().admin?.authenticator || !authenticator.ready()) throw bad('Set up two-factor authentication first.', 403);
-  if (emailOtpEnabled() && !mfa.policy().mailReady) throw bad('Set up email delivery for the extra verification step.', 403);
 }
-async function authorizeChange(action, details, body, req, res) {
+function confirmApp(a, body, req) {
+  if (!a.authenticator || !authenticator.verify(a.authenticator, body.appCode)) {
+    fail(db.principal(), req, 'Authenticator confirmation incomplete');
+    throw bad('Enter a fresh six-digit code from your authenticator app.', sessionOf(req) ? 400 : 401);
+  }
+  db.principal().loginFails = null;
+  db.save();
+}
+function confirmFreshCode(body, req) {
+  confirmAdministrator(req);
   requireSecondFactor();
-  const proceeding = emailOtpEnabled() && Object.hasOwn(body, 'code');
-  if (!proceeding || Object.hasOwn(body, 'current')) requirePassword(body.current, req, action);
-  else confirmAdministrator(req);
-  if (!proceeding) confirmApp(db.principal().admin, body, req);
-  if (!emailOtpEnabled()) return null;
+  confirmApp(db.principal().admin, body, req);
+}
+
+// A fresh app code authorizes the change or starts a single-use email
+// challenge bound to this admin session, workspace, action and exact values.
+async function authorizeChange(action, details, body, req, res) {
+  const extraEmail = emailOtpEnabled();
+  if (extraEmail && !mfa.policy().mailReady) throw bad('Set up email delivery for the extra verification step.', 403);
+  const proceeding = extraEmail && Object.hasOwn(body, 'code');
+  if (proceeding) confirmAdministrator(req);
+  else confirmFreshCode(body, req);
+  if (!extraEmail) return null;
   const a = db.principal().admin;
   const context = [stateOf(a), sha(cookieOf(req)), activeContext(req.team), action, details];
   if (!proceeding) return challenge('change', context, a.email, req, res);
@@ -478,11 +491,12 @@ async function authorizeChange(action, details, body, req, res) {
 }
 
 async function testDelivery(body, req, res) {
-  if (Object.hasOwn(body, 'code') && !Object.hasOwn(body, 'current')) confirmAdministrator(req);
-  else requirePassword(body.current, req, 'check email delivery');
+  const proceeding = Object.hasOwn(body, 'code');
+  if (proceeding) confirmAdministrator(req);
+  else confirmFreshCode(body, req);
   const a = db.principal().admin;
   const context = [stateOf(a), sha(cookieOf(req)), activeContext(req.team)];
-  if (!Object.hasOwn(body, 'code')) return challenge('test', context, a.email, req, res);
+  if (!proceeding) return challenge('test', context, a.email, req, res);
   await confirm('test', context, req, res, body.code);
   a.deliveryCheckedAt = new Date().toISOString();
   audit('settings', 'Administrator confirmed receipt of a test email', req);
@@ -518,7 +532,7 @@ function matchesRecovery(a, supplied) {
   const raw = supplied.replace(/[\s-]/g, '').toLowerCase();
   if (!/^[0-9a-f]{40}$/.test(raw)) return false;
   const digest = sha(`qd-recovery:${raw}`);
-  if (a.recoveryHash.startsWith('scrypt$')) return checkPassword(`recovery:v2:${digest}`, a.recoveryHash);
+  if (a.recoveryHash.startsWith('scrypt$')) return checkSecret(`recovery:v2:${digest}`, a.recoveryHash);
   return sameText(a.recoveryHash, digest);
 }
 
@@ -535,11 +549,11 @@ async function createRecoveryCode(body, req, res) {
   if (typeof body.verifier !== 'string' || !/^[a-f0-9]{64}$/.test(body.verifier)) {
     throw bad('Use Admin → Security to generate a new recovery code.');
   }
-  const pending = await authorizeChange('set up password recovery', body.verifier, body, req, res);
+  const pending = await authorizeChange('set up authenticator recovery', body.verifier, body, req, res);
   if (pending) return pending;
   const a = db.principal().admin;
   retireRecovery(a);
-  a.recoveryHash = hashPassword(`recovery:v2:${body.verifier}`);
+  a.recoveryHash = hashSecret(`recovery:v2:${body.verifier}`);
   a.recoveryExpiresAt = new Date(Date.now() + recoveryLifetime).toISOString();
   audit('recovery', 'New single-use recovery code created; prior code retired', req);
   const notified = await mfa.notify(a.email, 'created');
@@ -547,48 +561,28 @@ async function createRecoveryCode(body, req, res) {
 }
 
 async function requestRecovery(body, req, res) {
-  const a = db.principal().admin;
-  requirePrivileged(req);
+  const a = ownerAccount(req);
   if (!a || !matchesRecovery(a, body.backup)) {
     throw bad('Check your saved recovery details or contact the workspace owner.');
   }
   return challenge('recovery', recoveryContext(a, req), a.email, req, res);
 }
 
-function newPassword(pw) {
-  if (typeof pw !== 'string' || pw.length < 12 || pw.length > 256 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) {
-    throw bad('Use 12–256 characters with letters and numbers.');
-  }
-  return pw;
-}
-
 async function finishRecovery(body, req, res) {
-  const store = db.principal();
-  const a = store.admin;
-  const next = newPassword(body.next);
-  requirePrivileged(req);
+  const a = ownerAccount(req);
   if (!a || recoveryExpiry(a) <= Date.now()) throw bad('Start recovery again.');
   const context = recoveryContext(a, req);
   await confirm('recovery', context, req, res, body.code);
   if (recoveryExpiry(a) <= Date.now() || !sameText(JSON.stringify(context), JSON.stringify(recoveryContext(a, req)))) {
     throw bad('Start recovery again.');
   }
-  a.passHash = hashPassword(next);
-  a.passChangedAt = new Date().toISOString();
-  retireRecovery(a);
-  delete a.authenticator;
-  clearSetups(req);
-  a.authEpoch = crypto.randomBytes(16).toString('hex');
-  store.sessions = [];
-  store.loginFails = null;
-  store.loginTicket = store.directAdminTicket = store.rotation = null;
-  clearAdminCookies(req, res);
-  audit('recovery', 'Password reset verified; recovery code consumed and admin devices signed out', req);
-  return { ok: true, notified: await mfa.notify(a.email, 'reset') };
+  // A saved code and inbox confirmation permit replacement, not sign-in.
+  // Leave the original device usable until the replacement actually works.
+  return startSetup(req, 'recovery');
 }
 
-// Enrollment stays on the Google session that started it, never in a URL or local storage.
-// An existing workspace must prove its current credentials before binding a new factor.
+// Enrollment stays on the Google session that started it. Only the server can
+// start a migration or replacement, after verifying the existing credentials.
 const setupLife = 5 * 60000;
 function setupContext(req) {
   const a = db.principal().admin;
@@ -600,17 +594,16 @@ function currentSetup(req) {
   return null;
 }
 function ownerAccess(req) {
-  const owner = requirePrivileged(req);
-  const a = db.principal().admin;
+  const a = ownerAccount(req);
   if (!configured()) return { step: 'unavailable' };
   const draft = currentSetup(req);
-  if (!a && !draft && Date.now() - owner.timing.issuedAt >= 600000) return { step: 'expired' };
-  const recovery = !!a && recoveryExpiry(a) > Date.now();
+  // An upgrade may find a browser parked at the old password-creation
+  // screen. Resume its live enrollment with a *fresh* code, never a GET.
+  if (draft) return { step: 'verify', canRestart: !a, expiresInSeconds: Math.ceil((draft.until - Date.now()) / 1000) };
+  if (!a) return { step: Date.now() - req.team.timing.issuedAt >= 600000 ? 'expired' : 'enroll' };
   return {
-    step: a ? 'login' : draft?.verified ? 'password' : 'enroll',
-    appRequired: !!a?.authenticator, emailOtp: emailOtpEnabled(),
-    recovery: recovery && mfa.policy().mailReady, backup: recovery && emailOtpEnabled(),
-    expiresInSeconds: draft ? Math.ceil((draft.until - Date.now()) / 1000) : null,
+    step: 'login', legacy: needsLink(a), appRequired: !!a.authenticator,
+    recovery: recoveryExpiry(a) > Date.now() && mfa.policy().mailReady,
   };
 }
 function clearSetups(req) {
@@ -618,14 +611,12 @@ function clearSetups(req) {
     if (row.googleSub === req.team.timing.googleSub && row.email === req.team.email) delete row.setup;
   }
 }
-async function startSetup(req, verifiedBy = null) {
-  const owner = requirePrivileged(req);
-  const a = db.principal().admin;
-  if (a?.authenticator || (!!a !== !!verifiedBy)) throw bad('Sign in with your existing credentials first.', 403);
-  if (!a && Date.now() - owner.timing.issuedAt >= 600000) throw bad('Sign in with Google again to start setup.', 401);
-  if (emailOtpEnabled() && !mfa.policy().mailReady) throw bad('Set up email delivery for the extra verification step.', 503);
-  const { image, encrypted } = await authenticator.enroll(owner.email);
-  owner.timing.setup = { encrypted, until: Date.now() + setupLife, context: setupContext(req), verifiedBy };
+async function startSetup(req, purpose) {
+  const a = ownerAccount(req);
+  if (purpose === 'enroll' && a) throw bad('Use the authenticator already linked to this account.', 403);
+  if (!a && Date.now() - req.team.timing.issuedAt >= 600000) throw bad('Sign in with Google again to start setup.', 401);
+  const { image, encrypted } = await authenticator.enroll(req.team.email);
+  req.team.timing.setup = { encrypted, until: Date.now() + setupLife, context: setupContext(req), purpose };
   db.save();
   return { step: 'verify', image, expiresInSeconds: setupLife / 1000 };
 }
@@ -648,74 +639,68 @@ function linkOwner(a, req, record) {
 }
 async function ownerSetup(body, req, res) {
   const store = db.principal();
-  requirePrivileged(req);
+  const a = ownerAccount(req);
   if (lockedOut(store)) throw bad('Too many attempts. Try again in 15 minutes.', 429);
   if (!configured()) throw bad('The owner authenticator service is not configured.', 503);
-  if (body.action === 'start') return startSetup(req);
+  if (body.action === 'start') return startSetup(req, 'enroll');
+  if (body.action !== 'verify') throw bad('Verify your authenticator to continue.', 403);
   const draft = currentSetup(req);
-  const a = store.admin;
-  if (!draft || a?.authenticator || (!!a !== !!draft.verifiedBy)) throw bad('Setup expired. Start again.', 409);
-  if (body.action === 'verify' && !draft.verified) {
-    if (!authenticator.verify(draft, body.appCode)) {
-      fail(store, req, 'Owner authenticator setup incomplete');
-      throw bad('Enter a fresh six-digit code from the app you just linked.');
-    }
-    draft.verified = true;
-    db.save();
-    if (!a) return { step: 'password', expiresInSeconds: Math.ceil((draft.until - Date.now()) / 1000) };
-    // Migration or verified recovery: preserve the existing password and records.
-    linkOwner(a, req, { encrypted: draft.encrypted, used: draft.used });
-    return issueAdminSession(a, req, res, draft.verifiedBy);
+  const recovery = draft?.purpose === 'recovery';
+  if (!draft || (recovery ? recoveryExpiry(a) <= Date.now() :
+    a && (draft.purpose !== 'migration' || a.authenticator))) throw bad('Setup expired. Start again.', 409);
+  if (!authenticator.verify(draft, body.appCode)) {
+    fail(store, req, 'Owner authenticator setup incomplete');
+    throw bad('Enter a fresh six-digit code from the app you just linked.');
   }
-  if (body.action !== 'finish' || a || !draft.verified) throw bad('Verify your authenticator before creating a password.', 403);
-  const created = { email: req.team.email, passHash: hashPassword(newPassword(body.next)), createdAt: new Date().toISOString() };
-  linkOwner(created, req, { encrypted: draft.encrypted, used: draft.used });
-  if (emailOtpEnabled()) return challenge('login', loginContext(created, req), created.email, req, res);
-  return issueAdminSession(created, req, res, 'authenticator');
+  const account = a || { email: req.team.email, createdAt: new Date().toISOString() };
+  if (recovery) retireRecovery(account);
+  linkOwner(account, req, { encrypted: draft.encrypted, used: draft.used });
+  const signedIn = issueAdminSession(account, req, res);
+  if (recovery) {
+    audit('recovery', 'Authenticator replaced; recovery code consumed and other admin devices signed out', req);
+    await mfa.notify(account.email, 'reset');
+  }
+  return signedIn;
 }
-async function completeLogin(a, req, res, method) {
-  if (!a.authenticator) return startSetup(req, method);
+async function completeLogin(a, req, res) {
+  if (!a.authenticator) return startSetup(req, 'migration');
   if (!a.googleSub) linkOwner(a, req, a.authenticator);
-  return issueAdminSession(a, req, res, method);
+  return issueAdminSession(a, req, res);
 }
-async function loginPassword(body, req, res) {
-  requirePrivileged(req);
-  const s = db.principal(), a = s.admin;
-  if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
-  if (!configured() || !a) throw bad('Finish owner setup first.', 403);
-  if (typeof body.password !== 'string' || body.password.length > 256 || !checkPassword(body.password, a.passHash)) {
-    throw fail(s, req, 'Incorrect administrator credentials');
+async function login(body, req, res) {
+  const a = ownerAccount(req);
+  const store = db.principal();
+  if (lockedOut(store)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
+  if (!configured() || !a) throw bad('Finish authenticator setup first.', 403);
+  const legacy = needsLink(a);
+  if (legacy && (typeof body.password !== 'string' || body.password.length > 256 || !checkSecret(body.password, a.passHash))) {
+    throw fail(store, req, 'Existing administrator verification incomplete');
   }
-  confirmApp(a, body, req);
-  if (!emailOtpEnabled()) return completeLogin(a, req, res, 'authenticator');
-  if (Object.hasOwn(body, 'backup')) {
-    if (!matchesRecovery(a, body.backup)) throw fail(s, req, 'Administrator recovery sign-in did not complete');
-    retireRecovery(a);
-    audit('recovery', 'Offline email fallback used; create a new recovery code', req);
-    const result = await completeLogin(a, req, res, 'recovery');
-    const notified = await mfa.notify(a.email, 'used');
-    return { ...result, replaceRecovery: true, notified };
-  }
-  return challenge('login', loginContext(a, req), a.email, req, res);
+  if (a.authenticator) confirmApp(a, body, req);
+  if (legacy && emailOtpEnabled()) return challenge('login', loginContext(a, req), a.email, req, res);
+  return completeLogin(a, req, res);
 }
-function issueAdminSession(a, req, res, method) {
+function issueAdminSession(a, req, res) {
   const s = db.principal();
+  requireSecondFactor();
+  const parentDeadline = sessions.bounds('team', requirePrivileged(req).timing)?.hard;
+  if (!parentDeadline) throw bad('Sign in again before opening Admin.', 401);
+  // Only retire an old verifier after confirming the bound Google account and app.
+  a.authEpoch ||= crypto.randomBytes(16).toString('hex');
+  delete a.passHash;
+  delete a.passChangedAt;
   s.loginFails = null;
-  // Old, uncompleted enrollment/recovery challenges cannot be resumed.
   s.loginTicket = null;
   s.directAdminTicket = null;
   s.rotation = null;
   const token = crypto.randomBytes(32).toString('hex');
-  requireSecondFactor();
-  const parentDeadline = sessions.bounds('team', requirePrivileged(req).timing)?.hard;
-  if (!parentDeadline) throw bad('Sign in again before opening Admin.', 401);
   const timing = sessions.create('admin', parentDeadline);
   const seconds = sessions.remainingSeconds(timing);
   const previous = sha(cookieOf(req) || '');
   s.sessions = [
     ...s.sessions.filter(row => row.hash !== previous && sessions.bounds('admin', row)),
-    { ...binding(req), viewSeed: crypto.randomBytes(32).toString('base64'), label: crypto.randomBytes(3).toString('hex'), emailOtp: method === 'email', factor: method, hash: sha(token),
-      ...timing, at: new Date(timing.issuedAt).toISOString(), ip: ops.networkLabel(clientIp(req)) },
+    { ...binding(req), viewSeed: crypto.randomBytes(32).toString('base64'), label: crypto.randomBytes(3).toString('hex'),
+      factor: 'authenticator', hash: sha(token), ...timing, at: new Date(timing.issuedAt).toISOString(), ip: ops.networkLabel(clientIp(req)) },
   ].slice(-20);
   db.noteActor('Admin · ' + s.sessions.at(-1).label);
   audit('login', 'Administrator signed in', req);
@@ -740,7 +725,7 @@ function clearAdminCookies(req, res) {
 function activeAdmin(row) {
   const admin = db.principal().admin;
   return !!admin?.authenticator && authenticator.ready() && !!admin.googleSub &&
-    row.ownerSub === admin.googleSub && !!row.accountSid && sessions.bounds('admin', row) && (!emailOtpEnabled() || row.emailOtp === true || row.factor === 'recovery');
+    row.ownerSub === admin.googleSub && !!row.accountSid && sessions.bounds('admin', row);
 }
 
 function activeDevices() {
@@ -840,18 +825,6 @@ function logout(req, res, all = false) {
   clearAdminCookies(req, res);
 }
 
-// Prevent a stale or unattended browser session from changing payment or account details.
-function requirePassword(password, req, what) {
-  const s = db.principal();
-  if (!sessionOf(req)) throw bad('Please sign in', 401);
-  if (lockedOut(s)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`);
-  if (typeof password !== 'string' || !password) throw bad('Enter your current admin password');
-  if (!checkPassword(password, s.admin.passHash)) {
-    fail(s, req, `Incorrect password while trying to ${what}`);
-    throw bad('Current admin password is not correct');
-  }
-}
-
 function deletionExpiry(req) {
   const row = adminRecordFor(req);
   return row && row.deleteUntil > Date.now() ? row.deleteUntil : 0;
@@ -859,29 +832,10 @@ function deletionExpiry(req) {
 function confirmDeletion(body, req) {
   confirmAdministrator(req);
   if (body.useWindow === true && deletionExpiry(req)) return deletionExpiry(req);
-  requirePassword(body.current, req, 'delete unbilled quotations');
+  confirmFreshCode(body, req);
   const row = adminRecordFor(req);
   row.deleteUntil = body.remember === true ? Date.now() + 600000 : 0;
   return row.deleteUntil;
-}
-
-async function changePassword(body, req, res) {
-  requireSecondFactor();
-  const s = db.principal();
-  const a = s.admin;
-  const pw = newPassword(body.next);
-  const pending = await authorizeChange('change the password', pw, body, req, res);
-  if (pending) return pending;
-  for (const row of s.sessions) delete row.deleteUntil;
-  a.passHash = hashPassword(pw);
-  a.passChangedAt = new Date().toISOString();
-  a.authEpoch = crypto.randomBytes(16).toString('hex');
-  const current = sha(cookieOf(req) || '');
-  s.sessions = (s.sessions || []).filter(session => session.hash === current);
-  s.loginTicket = null;
-  s.directAdminTicket = null;
-  audit('password', 'Password changed', req);
-  return { ok: true, notified: await mfa.notify(a.email, 'password') };
 }
 
 module.exports = {
@@ -898,5 +852,5 @@ module.exports = {
   tabIdentity, requireSecondFactor, adminDevices, accountNotices,
   deletionExpiry, confirmDeletion, adminSecurity, ownerAccess, ownerSetup, testDelivery, authorizeChange, createRecoveryCode, requestRecovery, finishRecovery,
   sanitize, cleanLine, cleanText, csvCell, bad,
-  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, teamOf, teamLogout, configured, emailOtpEnabled, loginPassword, verifyEmailOtp, sessionOf, endBrowserSession, logout, requirePassword, changePassword, audit, clientIp,
+  googleCustomerOf, googleChallenge, teamGoogle, googleMembers, setGoogleMembers, teamOf, teamLogout, configured, emailOtpEnabled, login, verifyEmailOtp, sessionOf, endBrowserSession, logout, confirmFreshCode, audit, clientIp,
 };

@@ -4,7 +4,7 @@ Open the [source map](knowledge-graph.html) and search the component names below
 
 | Change | Connected components | Do not break | Local verification |
 | --- | --- | --- | --- |
-| Identity and MFA | Google owner binding, login, security, admin MFA, authenticator, sessions, store | Verify the app before first password creation. Preserve existing credential checks, recovery, action confirmation and logout. | `test:mfa`, `test:sessions`, browser |
+| Identity and MFA | Google owner binding, login, security, admin MFA, authenticator, sessions, store | Google and one fresh app code open the dashboard. Preserve legacy linking checks, recovery, action confirmation and logout. | `test:mfa`, `test:sessions`, browser |
 | Tab continuity | Workspace login, frontend session state, draft, overview, quote filters and history | Keep temporary input local to this tab; never auto-send on restore or alter the ledger on a read | Browser refresh and two-context test |
 | Transactions | Journal projection, Admin → Transactions, owner review and duplicate reconciliation | Never count a return or extra deposit as another receipt; retain pre-journal invoice rows | Meeting fixtures and transaction search |
 | Staff visibility | Admin → Workspace, member editor, main, authorization, scoped overview, quotes, stats and history | Own records by default, separate invoice and draft grants. No owner reports. | `test:authorization`, browser |

@@ -14,7 +14,6 @@ for (const name of Object.keys(process.env)) {
 }
 const random = () => crypto.randomBytes(32).toString('hex');
 const email = 'operator@fixture.invalid';
-const password = random() + 'A1';
 Object.assign(process.env, {
   NODE_ENV: 'test', DATA_DIR: scratch,
   UPI_ID: 'merchant@fixture', OPENROUTER_API_KEY: random(),
@@ -63,7 +62,7 @@ async function verifiedEdit(route, values, method = 'PUT') {
   actionTime += 65000;
   Date.now = () => actionTime;
   try {
-    const first = await request(route, method, { current: password, appCode: fixture.appCode(), ...values });
+    const first = await request(route, method, { appCode: fixture.appCode(), ...values });
     assert.equal(first.step, 'email-otp');
     return await request(route, method, { ...values, code: latestCode() });
   } finally { Date.now = actualTime; }
@@ -76,9 +75,7 @@ before(async () => {
   origin = `http://127.0.0.1:${server.address().port}`;
   process.env.PUBLIC_URL = origin;
   assert.equal((await provider.google(post)).workspace, 'owner');
-  const pending = await fixture.enroll(post, password);
-  assert.equal(pending.step, 'email-otp');
-  assert.equal((await post('/api/auth/email-otp', { code: latestCode() })).ok, true);
+  await fixture.enroll(post);
 });
 after(async () => {
   server.closeAllConnections();
@@ -216,7 +213,7 @@ test('last-resort AI shares its hard quota with optional helpers and never auto-
 });
 
 test('QR display choice is an integer from two through ten and rounding never makes the last stage negative', async () => {
-  const settings = { current: password, upiId: 'merchant@fixture' };
+  const settings = { upiId: 'merchant@fixture' };
   for (const minutes of [2, 10]) {
     const saved = await verifiedEdit('/api/admin/payment', { qrMinutes: minutes, upiId: settings.upiId });
     assert.equal(saved.payment.qrMinutes, minutes);
@@ -317,7 +314,7 @@ test('a model credit never delays an ordinary customer brief; a separate preview
 });
 
 test('30-second direct UPI display still requires a final bank check and does not ask the client for a reference', async () => {
-  const config = { current: password, upiId: 'merchant@fixture' };
+  const config = { upiId: 'merchant@fixture' };
   const saved = await verifiedEdit('/api/admin/payment', { upiId: config.upiId, qrSeconds: 30 });
   assert.equal(saved.payment.qrSeconds, 30);
   await assert.rejects(request('/api/admin/payment', 'PUT', { ...config, qrSeconds: 90 }), /2 to 10/);
@@ -344,7 +341,12 @@ test('30-second direct UPI display still requires a final bank check and does no
 
 test('business archive encrypts and verifies a copy, without sign-in records or public links', async () => {
   const { pack, verifyArchive } = await import('../frontend/js/backup.js');
-  const snapshot = await post('/api/admin/backup', { current: password });
+  actionTime += 31000;
+  Date.now = () => actionTime;
+  let snapshot;
+  try {
+    snapshot = await post('/api/admin/backup', { appCode: fixture.appCode() });
+  } finally { Date.now = actualTime; }
   assert.ok(snapshot.quotes.length > 0);
   assert.equal(snapshot.admin, undefined);
   assert.equal(snapshot.sessions, undefined);
@@ -357,7 +359,7 @@ test('business archive encrypts and verifies a copy, without sign-in records or 
   assert.equal(checked.at, snapshot.at);
 });
 
-test('admin can recover using a saved backup code and a separate email code, then signs in again', async () => {
+test('a saved recovery code and inbox proof authorize a replacement app, not dashboard access', async () => {
   const { generateRecovery } = await import('../frontend/js/views/admin.js');
   const { verifier, display } = await generateRecovery();
   const registered = await verifiedEdit('/api/admin/recovery-code', { verifier }, 'POST');
@@ -366,21 +368,15 @@ test('admin can recover using a saved backup code and a separate email code, the
   await post('/api/auth/logout', {});
   const start = await post('/api/auth/recovery/start', { backup: display });
   assert.equal(start.step, 'email-otp');
-  assert.match(mail.at(-1).subject, /password reset/);
-  const next = random() + 'Z6';
-  assert.equal((await post('/api/auth/recovery/finish', { code: latestCode(), next })).ok, true);
+  assert.match(mail.at(-1).subject, /authenticator recovery/);
+  const pending = await post('/api/auth/recovery/finish', { code: latestCode() });
+  assert.equal(pending.step, 'verify');
   assert.equal(db.load().sessions.length, 0);
+  assert.ok(db.load().admin.recoveryHash);
+  assert.equal((await post('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() })).ok, true);
   assert.equal(db.load().admin.recoveryHash, undefined);
-  const now = Date.now;
-  try {
-    Date.now = () => now() + 65000;
-    const signIn = await post('/api/auth/login', { password: next });
-    assert.equal(signIn.step, 'email-otp');
-    assert.equal((await post('/api/auth/email-otp', { code: latestCode() })).step, 'verify');
-    assert.equal((await post('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() })).ok, true);
-  } finally {
-    Date.now = now;
-  }
+  assert.equal(db.load().admin.passHash, undefined);
+  assert.equal((await request('/api/team/me')).admin, true);
 });
 
 // Test in a fresh process because the gateway adapter reads configuration at load time.

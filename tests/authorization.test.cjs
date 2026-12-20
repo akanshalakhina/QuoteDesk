@@ -15,10 +15,10 @@ for (const key of Object.keys(process.env)) {
   }
 }
 const scratch = fs.mkdtempSync(path.join(__dirname, '..', '.audit-test-authorization-'));
-const credentials = { email: 'owner@fixture.invalid', password: crypto.randomBytes(32).toString('hex') + 'A1' };
+const ownerEmail = 'owner@fixture.invalid';
 Object.assign(process.env, {
   DATA_DIR: scratch, NODE_ENV: 'test', ADMIN_EMAIL_OTP_ENABLED: 'false',
-  GOOGLE_CLIENT_ID: 'fixture.apps.googleusercontent.com', GOOGLE_OWNER_EMAIL: credentials.email,
+  GOOGLE_CLIENT_ID: 'fixture.apps.googleusercontent.com', GOOGLE_OWNER_EMAIL: ownerEmail,
 });
 const transport = global.fetch;
 const resolveMx = dns.resolveMx;
@@ -96,12 +96,12 @@ before(async () => {
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
   process.env.PUBLIC_URL = origin;
-  admin = await google(credentials.email);
+  admin = await google(ownerEmail);
   const post = (url, body) => request(admin, 'POST', url, 200, body);
-  assert.equal((await fixture.enroll(post, credentials.password)).ok, true);
+  assert.equal((await fixture.enroll(post)).ok, true);
   const member = 'staff-fixture@gmail.com';
   await request(admin, 'PUT', '/api/admin/google-members', 200, {
-    current: credentials.password, appCode: nextApp(), members: [member],
+    appCode: nextApp(), members: [member],
     profiles: [{ email: member, scope: 'own', canSeeInvoices: true, canDraft: true }],
   });
   staff = await staffLogin(member);
@@ -273,7 +273,7 @@ test('exports, configuration, AI, pricing and workspace changes require an admin
       await request(browser, 'PUT', '/api/' + path, 403);
     }
     for (const path of [
-      'admin/export', 'admin/ai/catalog-suggestions', 'admin/backup', 'admin/archives', 'admin/archives/download', 'admin/mail/retry', 'admin/logout-all', 'admin/password',
+      'admin/export', 'admin/ai/catalog-suggestions', 'admin/backup', 'admin/archives', 'admin/archives/download', 'admin/mail/retry', 'admin/logout-all',
       'admin/recovery-code', 'admin/templates', 'admin/test-delivery', 'price', 'inquiries',
     ]) await request(browser, 'POST', '/api/' + path, 403);
   }
@@ -306,6 +306,7 @@ test('verified Google owner administration permits business operations, not a po
   await request(admin, 'POST', '/api/auth/login', 403);
   await request(customer, 'POST', '/api/auth/login', 403);
   await request(staff, 'POST', '/api/auth/direct/login', 404);
+  await request(admin, 'POST', '/api/admin/password', 404);
   await request(staff, 'POST', '/api/auth/login', 403);
 });
 
@@ -329,7 +330,7 @@ test('reports use current owner records, preserve ordering, and reject a changed
 
 test('ending elevation locks business data on the same owner sign-in', async () => {
   const browser = await google(process.env.GOOGLE_OWNER_EMAIL);
-  await request(browser, 'POST', '/api/auth/login', 200, { password: credentials.password, appCode: nextApp() });
+  await request(browser, 'POST', '/api/auth/login', 200, { appCode: nextApp() });
   await request(browser, 'GET', '/api/history.csv');
   await request(browser, 'POST', '/api/auth/logout');
   // A tab still displaying the old role cannot renew that elevation.
@@ -341,7 +342,7 @@ test('ending elevation locks business data on the same owner sign-in', async () 
 
 test('admin inactivity drops privileges while the Google owner session is active', async t => {
   const browser = await google(process.env.GOOGLE_OWNER_EMAIL);
-  await request(browser, 'POST', '/api/auth/login', 200, { password: credentials.password, appCode: nextApp() });
+  await request(browser, 'POST', '/api/auth/login', 200, { appCode: nextApp() });
   const later = Date.now() + 31 * 60000;
   t.mock.method(Date, 'now', () => later);
   await request(browser, 'GET', '/api/admin/settings', 403);
@@ -352,7 +353,7 @@ test('admin inactivity drops privileges while the Google owner session is active
 test('new staff default to own records only, and removal ends access', async () => {
   const member = 'temporary-staff-fixture@gmail.com';
   const update = members => request(admin, 'PUT', '/api/admin/google-members', 200, {
-    current: credentials.password, appCode: nextApp(), members,
+    appCode: nextApp(), members,
   });
   await update([member]);
   const browser = await staffLogin(member);
@@ -372,7 +373,7 @@ test('new staff default to own records only, and removal ends access', async () 
 test('an owner delegates own-only draft preparation and sees its activity', async () => {
   const email = 'drafter-fixture@gmail.com';
   const update = (scope, canDraft) => request(admin, 'PUT', '/api/admin/google-members', 200, {
-    current: credentials.password, appCode: nextApp(), members: [email], profiles: [{ email, scope, canDraft }],
+    appCode: nextApp(), members: [email], profiles: [{ email, scope, canDraft }],
   });
   const settings = await update('own', true);
   const person = await staffLogin(email);
@@ -394,5 +395,5 @@ test('an owner delegates own-only draft preparation and sees its activity', asyn
   await update('own', false);
   assert.equal((await request(person, 'GET', '/api/team/me')).canDraft, false);
   assert.equal((await request(person, 'GET', '/api/stats')).total, 1);
-  await request(admin, 'PUT', '/api/admin/google-members', 200, { current: credentials.password, appCode: nextApp(), members: [] });
+  await request(admin, 'PUT', '/api/admin/google-members', 200, { appCode: nextApp(), members: [] });
 });

@@ -30,7 +30,7 @@ async function main() {
     const key = 'sb_secret_' + code();
     Object.assign(process.env, {
       QD_STORAGE: 'supabase', SUPABASE_URL: 'https://offlinefixture.supabase.co', SUPABASE_SECRET_KEY: key,
-      REDIS_PREFIX: 'offline', ADMIN_EMAIL: 'owner@fixture.invalid', ADMIN_PASSWORD: code() + 'a1',
+      REDIS_PREFIX: 'offline', ADMIN_EMAIL: 'owner@fixture.invalid',
       ADMIN_EMAIL_OTP_ENABLED: 'false', NODE_ENV: 'test',
     });
     if (process.argv[2] === 'browser') {
@@ -397,37 +397,35 @@ async function main() {
       await verifyEntry('Sign in with Google');
       await checkWidths('Branded sign-in with one Google button');
       await page.click('[data-google] button');
-      await page.locator('[data-owner]').waitFor();
-      assert.equal(await page.locator('[name=email], [name=password], [name=next]').count(), 0);
+      await page.locator('.owner-qr').waitFor();
+      assert.match(await page.innerText('#login'), /Microsoft Authenticator/);
+      assert.equal(await page.locator('#login [type=password], #login [name=code]').count(), 0);
       offset += 11 * 60000;
       await page.reload();
       await page.getByRole('button', { name: 'Start again with Google' }).click();
       await page.click('[data-google] button');
-      await page.locator('[data-owner]').waitFor();
+      await page.locator('.owner-qr').waitFor();
       assert.equal(new URL(page.url()).hash, '#admin');
       stage('expired owner setup returns to Google and retains the requested page');
-      await page.click('[data-owner] button');
-      await page.locator('.owner-qr').waitFor();
       await checkWidths('Owner authenticator');
-      await page.fill('[data-owner] [name=appCode]', fixture.appCode());
-      await page.click('[data-owner] button');
-      await page.locator('[data-owner] [name=next]').waitFor();
       await page.reload();
-      await page.fill('[data-owner] [name=next]', process.env.ADMIN_PASSWORD);
-      await page.fill('[data-owner] [name=repeat]', process.env.ADMIN_PASSWORD);
-      await page.click('[data-owner] button');
-      await page.locator('[data-owner] [name=code]').waitFor();
-      await page.fill('[data-owner] [name=code]', latestCode());
+      await page.locator('[data-owner] [name=appCode]').waitFor();
+      assert.equal(await page.locator('.owner-qr').count(), 0, 'Refresh should not change a scanned QR');
+      await page.getByRole('button', { name: 'Show a new QR code' }).click();
+      await page.locator('.owner-qr').waitFor();
+      const mailBeforeLogin = sent.length;
+      await page.fill('[data-owner] [name=appCode]', fixture.appCode());
       await page.click('[data-owner] button');
       await page.locator('[name=qrSeconds]').waitFor();
       await fits();
-      stage('Google owner, authenticator, password setup and extra email verification');
+      assert.equal(sent.length, mailBeforeLogin);
+      stage('Owner signs in with Google and a single authenticator code, even with email checks on edits');
       assert.equal(await page.inputValue('[name=qrMode]'), 'upi');
       assert.match(await page.innerText('[data-qr-mode]'), /Manual UPI QR/);
       await checkWidths('Manual UPI status');
       await page.selectOption('[name=qrSeconds]','30');
       await page.click('[data-form] [type=submit]');
-      await page.fill('#dlg [name=current]',process.env.ADMIN_PASSWORD);
+      assert.equal(await page.locator('#dlg [type=password]').count(), 0);
       await page.fill('#dlg [name=appCode]', nextCode());
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg [name=code]').waitFor();
@@ -707,20 +705,21 @@ async function main() {
       await visit('/?view=dashboard#admin-security');
       await page.locator('tr').filter({ hasText:'credit returned' }).filter({ hasText:'₹20.50' }).waitFor();
       await page.locator('[data-test-mail]').click();
-      await page.fill('#dlg [name=current]',process.env.ADMIN_PASSWORD);
+      assert.equal(await page.locator('[data-pw], #dlg [name=current]').count(), 0);
+      await page.fill('#dlg [name=appCode]', nextCode());
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg [name=code]').waitFor();
-      assert.equal(await page.locator('#dlg [name=current]').isDisabled(),true);
-      assert.equal(await page.inputValue('#dlg [name=current]'),'');
+      assert.equal(await page.locator('#dlg [name=appCode]').isDisabled(), true);
+      assert.equal(await page.inputValue('#dlg [name=appCode]'), '');
       await page.fill('#dlg [name=code]',latestCode());
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg[open]').waitFor({state:'detached'});
       await fits();
-      stage('verification with a cleared and disabled password field');
+      stage('email delivery verification with a cleared and disabled authenticator field');
       const phrase = code();
       await page.click('[data-export-business]');
       await page.selectOption('#dlg [name=destination]','database');
-      await page.fill('#dlg [name=current]',process.env.ADMIN_PASSWORD);
+      await page.fill('#dlg [name=appCode]', nextCode());
       await page.fill('#dlg [name=phrase]',phrase);
       await page.fill('#dlg [name=repeat]',phrase);
       const localDownload = page.waitForEvent('download');
@@ -748,7 +747,7 @@ async function main() {
       stage('mobile database backup, byte-identical download and local totals check');
       await page.click('[data-export-business]');
       await page.selectOption('#dlg [name=destination]','drive');
-      await page.fill('#dlg [name=current]',process.env.ADMIN_PASSWORD);
+      await page.fill('#dlg [name=appCode]', nextCode());
       await page.fill('#dlg [name=phrase]',phrase);
       await page.fill('#dlg [name=repeat]',phrase);
       await page.click('#dlg [data-ok]');
@@ -831,7 +830,6 @@ async function main() {
       await page.fill('[data-prop=observed]',new Date().toISOString().slice(0,10));
       await page.click('[data-profile] [type=submit]');
       await page.fill('#dlg [name=appCode]', nextCode());
-      await page.fill('#dlg [name=current]',process.env.ADMIN_PASSWORD);
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg [name=code]').waitFor();
       await page.fill('#dlg [name=code]',latestCode());
@@ -849,7 +847,6 @@ async function main() {
       await checkWidths('Workspace access rules');
       await fits();
       await page.click('[data-members-save]');
-      await page.fill('#dlg [name=current]', process.env.ADMIN_PASSWORD);
       await page.fill('#dlg [name=appCode]', nextCode());
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg [name=code]').waitFor();
@@ -1041,16 +1038,13 @@ async function main() {
       await visit('/?view=dashboard#admin');
       await verifyEntry('Sign in with Google');
       await page.click('[data-google] button');
-      await page.locator('[data-owner] [name=password]').waitFor();
-      assert.doesNotMatch(await page.innerText('#login'), /@fixture|Switch workspace|Your workspace|From quote/i);
+      await page.locator('[data-owner] [name=appCode]').waitFor();
+      assert.doesNotMatch(await page.innerText('#login'), /@fixture|Switch workspace|Your workspace|From quote|password/i);
+      await checkWidths('Returning owner verification');
       await page.reload();
-      await verifyEntry('Log in');
-      await page.click('[data-resume]');
-      await page.fill('[data-owner] [name=password]', process.env.ADMIN_PASSWORD);
+      await page.locator('[data-owner] [name=appCode]').waitFor();
+      assert.equal(await page.locator('.owner-qr, #login [type=password], #login [name=code]').count(), 0);
       await page.fill('[data-owner] [name=appCode]', fixture.appCode());
-      await page.click('[data-owner] button');
-      await page.locator('[data-owner] [name=code]').waitFor();
-      await page.fill('[data-owner] [name=code]', latestCode());
       await page.click('[data-owner] button');
       await page.locator('[name=qrSeconds]').waitFor();
       const otherDevice = page;
@@ -1069,7 +1063,6 @@ async function main() {
       page = otherDevice;
       await page.click('[data-form] [type=submit]');
       await page.fill('#dlg [name=appCode]', fixture.appCode());
-      await page.fill('#dlg [name=current]',process.env.ADMIN_PASSWORD);
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg [name=code]').waitFor();
       await page.fill('#dlg [name=code]',latestCode());
@@ -1111,9 +1104,8 @@ async function main() {
           assert.equal(await page.locator(`[data-nav=${nav}]`).evaluate(el => el.hidden), role === 'Staff');
         }
       }
-      async function saveMembers(password) {
+      async function saveMembers() {
         await page.click('[data-members-save]');
-        await page.fill('#dlg [name=current]', password);
         await page.fill('#dlg [name=appCode]', nextCode());
         await page.click('#dlg [data-ok]');
         await page.locator('#dlg [name=code]').waitFor();
@@ -1145,7 +1137,6 @@ async function main() {
       assert.match(await page.innerText('.staff-review'), /No records yet/);
       await page.click('.staff-review-head a');
       await page.click('[data-invite-staff]');
-      await page.fill('#dlg [name=current]', process.env.ADMIN_PASSWORD);
       await page.fill('#dlg [name=appCode]', nextCode());
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg [name=code]').waitFor();
@@ -1156,21 +1147,13 @@ async function main() {
       assert.match(sent.at(-1).text, /sign in with the Google account/);
       stage('private staff workspace, admin review, separate invitation email and no Staff self-enrollment');
       await page.selectOption('[data-member-role]', 'admin');
-      await saveMembers(process.env.ADMIN_PASSWORD);
+      await saveMembers();
       page = operator;
       await page.reload();
       await page.locator('[data-owner]').waitFor();
       assert.equal(await page.locator('[data-create-space]').count(), 0);
-      await page.click('[data-owner] button');
       await page.locator('.owner-qr').waitFor();
       await page.fill('[data-owner] [name=appCode]', nextCode());
-      await page.click('[data-owner] button');
-      const studioPassword = code() + 'A1';
-      await page.fill('[data-owner] [name=next]', studioPassword);
-      await page.fill('[data-owner] [name=repeat]', studioPassword);
-      await page.click('[data-owner] button');
-      await page.locator('[data-owner] [name=code]').waitFor();
-      await page.fill('[data-owner] [name=code]', latestCode());
       await page.click('[data-owner] button');
       await page.locator('.ov-metrics').waitFor();
       assert.equal(await page.textContent('#side .workspace-current small'), 'Admin');
@@ -1183,7 +1166,7 @@ async function main() {
       page = firstDevice;
       await page.selectOption('[data-member-role]', 'staff');
       await page.selectOption('[data-staff-email]', 'own:1');
-      await saveMembers(process.env.ADMIN_PASSWORD);
+      await saveMembers();
       assert.equal(await page.getAttribute('[data-review-space]', 'href'), '#invite-' + mainStaff);
       page = operator;
       await page.reload();
@@ -1200,7 +1183,7 @@ async function main() {
       await page.selectOption('[data-staff-email]', 'own:0');
       assert.equal(await page.isChecked('[data-invoices]'), false);
       await checkWidths('Invite member shortcut');
-      await saveMembers(studioPassword);
+      await saveMembers();
       const studioStaff = (await page.getAttribute('[data-review-space]', 'href')).slice('#invite-'.length);
       assert.notEqual(studioStaff, mainStaff);
       stage('only a verified admin created another business; the original owner is read-only staff there');
@@ -1254,7 +1237,7 @@ async function main() {
       await page.click('[data-nav=invite]');
       await page.selectOption('[data-member-role]', 'admin');
       assert.equal(await page.locator('[data-staff-email]').count(), 0);
-      await saveMembers(studioPassword);
+      await saveMembers();
       page = firstDevice;
       await page.reload();
       await page.locator('.ov-metrics').waitFor();
@@ -1288,21 +1271,11 @@ async function main() {
       await visit('/');
       await verifyEntry('Sign in with Google');
       await page.click('[data-google] button');
-      await page.locator('[data-owner]').waitFor();
-      assert.match(await page.innerText('#login'), /You own this workspace/);
-      await page.click('[data-owner] button');
       await page.locator('.owner-qr').waitFor();
-      await page.fill('[data-owner] [name=appCode]', nextCode());
-      await page.click('[data-owner] button');
-      const newPassword = code() + 'B2';
-      await page.fill('[data-owner] [name=next]', newPassword);
-      await page.fill('[data-owner] [name=repeat]', newPassword);
+      assert.match(await page.innerText('#login'), /Microsoft Authenticator/);
+      assert.equal(await page.locator('#login [type=password]').count(), 0);
       const beforeVerification = sent.length;
-      await page.click('[data-owner] button');
-      await page.locator('[data-owner] [name=code]').waitFor();
-      assert.equal(sent.length, beforeVerification + 1);
-      assert.deepEqual([sent.at(-1).to].flat(), [newOwner]);
-      await page.fill('[data-owner] [name=code]', latestCode());
+      await page.fill('[data-owner] [name=appCode]', nextCode());
       await page.click('[data-owner] button');
       await page.locator('.ov-metrics').waitFor();
       assert.equal(await page.innerText('[data-role-label]'), 'Owner · Administrator');
@@ -1323,7 +1296,19 @@ async function main() {
       await page.reload();
       await page.locator('[data-staff-add]').waitFor();
       assert.equal(await page.inputValue('#side [data-switch-space]'), privateSpace);
+      assert.equal(sent.length, beforeVerification);
       stage('previous client signed in normally, enrolled and opened a separate full owner dashboard');
+      await page.click('[data-signout]');
+      await page.waitForURL(origin + '/');
+      await page.click('[data-google] button');
+      await page.locator('[data-owner] [name=appCode]').waitFor();
+      assert.equal(await page.locator('.owner-qr, #login [type=password], #login [name=code]').count(), 0);
+      await page.fill('[data-owner] [name=appCode]', nextCode());
+      await page.click('[data-owner] button');
+      await page.locator('.ov-metrics').waitFor();
+      assert.equal(await page.inputValue('#side [data-switch-space]'), privateSpace);
+      assert.equal(sent.length, beforeVerification);
+      stage('returning owner: Google → authenticator → same private dashboard');
       assert.deepEqual(errors, []);
       assert.deepEqual(browserErrors, []);
       assert.deepEqual(appIssues, []);

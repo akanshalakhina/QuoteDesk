@@ -980,7 +980,7 @@ async function payRoute(req, res, q, sub, url) {
   return true;
 }
 
-// ---------- Admin: password sign-in, settings, history ----------
+// ---------- Admin: verified sign-in, settings, history ----------
 const COMPANY_FIELDS = { name: 80, gstin: 15, email: 120, phone: 20, address: 200 };
 // Staff partitions share the business's prices, invoice numbering and owner
 // review workflow, but never the other members' records. Only verified admins
@@ -1041,7 +1041,7 @@ function adminView(req) {
     devices: sec.adminDevices(req), notices: sec.accountNotices(),
     deliveries: outbox.summary(s),
     financialHistory: (s.journal || []).slice(-50).reverse(),
-    security: { email: a.email, ...sec.adminSecurity(a), passwordChangedAt: a.passChangedAt || a.createdAt || null, activeSessions: sec.activeAdminCount() },
+    security: { email: a.email, ...sec.adminSecurity(a), activeSessions: sec.activeAdminCount() },
     integrations: {
       // Expose configuration state, never deployment credentials or their values.
       primary: db.isPrimary(),
@@ -1129,7 +1129,7 @@ async function adminRoute(req, res, p) {
   }
   if (p === '/api/admin/backup' && req.method === 'POST') {
     const body = await readBody(req);
-    sec.requirePassword(body.current, req, 'export a business backup');
+    sec.confirmFreshCode(body, req);
     const snapshot = archives.snapshot();
     sec.audit('backup', 'Business export requested', req);
     await json(res, 200, snapshot);
@@ -1139,7 +1139,6 @@ async function adminRoute(req, res, p) {
     const operation = {
       '/api/admin/recovery-code': sec.createRecoveryCode,
       '/api/admin/test-delivery': sec.testDelivery,
-      '/api/admin/password': sec.changePassword,
     }[p];
     if (operation) {
       const result = await operation(await readBody(req), req, res);
@@ -1192,21 +1191,17 @@ async function adminRoute(req, res, p) {
       throw bad('Verified automatic refunds need an approved Razorpay configuration.');
     }
     const payeeName = sec.cleanLine(b.payeeName ?? existing.payeeName, 60);
-    if (previousMode !== mode || before !== upiId || payeeName !== existing.payeeName || refundPolicy !== existing.refundPolicy || db.principal().admin?.authenticator) {
-      sec.requireSecondFactor();
-      // A saved QR is immutable: never rebuild its destination from current settings.
-      if (before !== upiId && db.load().quotes.some(q => {
-        const open = pay.bankCheck(q);
-        return open && !pay.destination(open);
-      })) throw bad('Resolve the legacy QR with an unknown destination before changing accounts.');
-      const pending = await sec.authorizeChange('change payment method, destination or refund policy',
-        [existing.version, previousMode, mode, before, upiId, payeeName, qrSeconds, existing.refundPolicy, refundPolicy], b, req, res);
-      if (pending) {
-        await json(res, 200, pending);
-        return true;
-      }
-    } else {
-      sec.requirePassword(b.current, req, 'change payment settings');
+    sec.requireSecondFactor();
+    // A saved QR is immutable: never rebuild its destination from current settings.
+    if (before !== upiId && db.load().quotes.some(q => {
+      const open = pay.bankCheck(q);
+      return open && !pay.destination(open);
+    })) throw bad('Resolve the legacy QR with an unknown destination before changing accounts.');
+    const pending = await sec.authorizeChange('change payment method, destination or refund policy',
+      [existing.version, previousMode, mode, before, upiId, payeeName, qrSeconds, existing.refundPolicy, refundPolicy], b, req, res);
+    if (pending) {
+      await json(res, 200, pending);
+      return true;
     }
     db.load().settings.payment = {
       ...db.load().settings.payment, version: crypto.randomUUID(), upiId, payeeName,
@@ -1509,7 +1504,7 @@ async function handler(req, res) {
     }
     if (p === '/api/auth/setup') return await json(res, 200, await sec.ownerSetup(await readBody(req), req, res));
     if (p === '/api/auth/login') {
-      return await json(res, 200, await sec.loginPassword(await readBody(req), req, res));
+      return await json(res, 200, await sec.login(await readBody(req), req, res));
     }
     if (p === '/api/auth/email-otp') {
       return await json(res, 200, await sec.verifyEmailOtp(await readBody(req), req, res));

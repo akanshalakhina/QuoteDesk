@@ -52,7 +52,17 @@ $('#openNav').innerHTML = I.menu;
 $('#closeNav').innerHTML = I.x;
 $('#mNew').innerHTML = I.plus;
 $('[data-signout]').innerHTML = `${I.logout}Sign out`;
-$('[data-signout]').addEventListener('click', async () => { if (team?.workspace === 'guest') { location.replace('/'); return; } try { await api('/api/team/logout', { method: 'POST' }); clearTab(); location.replace('/'); } catch (ex) { toast(ex.message, 'err'); } });
+$('[data-signout]').addEventListener('click', async () => {
+  try {
+    if (team?.workspace !== 'guest') await api('/api/team/logout', { method: 'POST' });
+    // An intentional sign-out must not remember a private page as an idle
+    // timeout when this tab receives the cross-tab sign-out notification.
+    stopSession();
+    takeReturn();
+    clearTab();
+    location.replace('/');
+  } catch (ex) { toast(ex.message, 'err'); }
+});
 
 const side = $('#side'), scrim = $('#scrim');
 const setNav = (open) => { side.classList.toggle('open', open); scrim.hidden = !open; };

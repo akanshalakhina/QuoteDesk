@@ -10,6 +10,11 @@ export const bankAmount = value => value.toLocaleString('en-IN', { style: 'curre
 export const usd = (n) => (n > 0 && n < 0.01 ? '<$0.01' : '$' + Number(n || 0).toFixed(2));
 export const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
 
+// The same six-digit TOTP works with Microsoft Authenticator and other TOTP apps.
+export const authenticatorField = `<label class="f">Authenticator code
+  <input class="in mono" type="text" name="appCode" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label>`;
+export const freshCodeField = `${authenticatorField}<p class="help">Use a fresh six-digit code. If you just used one, wait for the next code.</p>`;
+
 // ---------- API ----------
 let offlineCb = () => {};
 let authCb = () => {};

@@ -129,27 +129,24 @@ const nextApp = () => {
   advance(31000);
   return fixture.appCode();
 };
-const login = (expected = 200, options = {}) => request('/api/auth/login', { password, appCode: nextApp(), ...options }, expected);
+const login = () => request('/api/auth/login', { appCode: nextApp() });
 const getStatus = () => request('/api/team/me', undefined, 200, 'GET');
 const adminView = () => request('/api/admin/settings', undefined, 200, 'GET');
 async function enterAdmin() {
   assert.equal((await identity.google(request)).workspace, 'owner');
-  const start = await fixture.enroll(request, password);
-  assert.deepEqual(Object.keys(start).sort(), ['expiresInSeconds', 'step']);
-  assert.equal(start.step, 'email-otp');
-  assert.equal(start.expiresInSeconds, 300);
-  assert.equal(jar.has('qd_session'), false);
-  const done = await request('/api/auth/email-otp', { code: readCode() });
-  assert.equal(done.ok, true);
+  const result = await fixture.enroll(request);
+  assert.deepEqual(result, { ok: true, email: admin });
+  assert.equal(mailRequests().length, 0);
+  assert.equal(db.load().admin.passHash, undefined);
   assert.equal(jar.has('qd_mfa_login'), false);
   assert.equal(jar.has('qd_session'), true);
 }
 async function registerCode() {
   const { verifier, display } = await generateRecovery();
-  const input = { current: password, verifier, appCode: nextApp() };
+  const input = { verifier, appCode: nextApp() };
   const path = '/api/admin/recovery-code';
   assert.equal((await request(path, input)).step, 'email-otp');
-  const done = await request(path, { ...input, code: readCode() });
+  const done = await request(path, { verifier, code: readCode() });
   assert.equal(done.ok, true);
   assert.equal(done.notified, true);
   const record = db.load().admin;
@@ -160,7 +157,7 @@ async function registerCode() {
   return display;
 }
 
-test('production and unknown environments use email codes unless the owner explicitly opts out', () => {
+test('legacy migration keeps inbox verification unless explicitly disabled', () => {
   assert.equal(mfa.policy().mandatory, true);
   assert.equal(mfa.policy().enabled, true);
   delete process.env.NODE_ENV;
@@ -177,7 +174,7 @@ test('production and unknown environments use email codes unless the owner expli
   assert.equal(mfa.policy().enabled, true);
 });
 
-test('a fresh owner verifies Google, links the authenticator, then chooses a password', async () => {
+test('Google plus the first app code opens the dashboard without a local password', async () => {
   delete process.env.ADMIN_EMAIL_OTP_ENABLED;
   assert.equal((await identity.google(request)).workspace, 'owner');
   assert.equal((await getStatus()).ownerAccess.step, 'enroll');
@@ -189,12 +186,14 @@ test('a fresh owner verifies Google, links the authenticator, then chooses a pas
   assert.equal(Object.hasOwn(setup, 'encrypted'), false);
   await request('/api/auth/setup', { action: 'finish', next: password }, 403);
   assert.ok(!db.load().admin);
-  const result = await request('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() });
-  assert.equal(result.step, 'password');
-  assert.equal((await getStatus()).ownerAccess.step, 'password');
+  await request('/api/auth/setup', { action: 'verify', appCode: 'wrong' }, 400);
   assert.equal(jar.has('qd_session'), false);
-  await request('/api/auth/setup', { action: 'finish', next: 'short' }, 400);
-  assert.equal((await request('/api/auth/setup', { action: 'finish', next: password })).ok, true);
+  const result = await request('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() });
+  assert.deepEqual(result, { ok: true, email: admin });
+  assert.equal((await getStatus()).admin, true);
+  assert.equal(jar.has('qd_session'), true);
+  assert.equal(db.load().admin.passHash, undefined);
+  assert.equal((await adminView()).security.passwordChangedAt, undefined);
   assert.equal((await adminView()).security.email, admin);
   assert.equal((await adminView()).security.authenticator, true);
   assert.equal(mailRequests().length, 0);
@@ -203,6 +202,29 @@ test('a fresh owner verifies Google, links the authenticator, then chooses a pas
   assert.equal((await getStatus()).ownerAccess.step, 'login');
   await request('/api/auth/login', { password }, 401);
   assert.equal((await login()).ok, true);
+});
+
+test('the old password-creation screen resumes with a fresh code for the same device', async () => {
+  delete process.env.ADMIN_EMAIL_OTP_ENABLED;
+  await identity.google(request);
+  await request('/api/auth/setup', { action: 'start' });
+  const draft = db.load().teamSessions.at(-1).setup;
+  // Prior releases retained a verified QR draft, but no admin or session.
+  delete draft.purpose;
+  draft.verifiedBy = null;
+  draft.verified = true;
+  draft.used = Math.floor(clock / 30000);
+  const enrolled = draft.encrypted;
+  db.save();
+  const status = await getStatus();
+  assert.equal(status.ownerAccess.step, 'verify');
+  assert.equal(status.ownerAccess.image, undefined);
+  assert.equal(status.admin, false);
+  await request('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() }, 400);
+  const done = await request('/api/auth/setup', { action: 'verify', appCode: nextApp() });
+  assert.equal(done.ok, true);
+  assert.equal(db.load().admin.authenticator.encrypted, enrolled);
+  assert.equal(db.load().admin.passHash, undefined);
 });
 
 test('a setup expires after five minutes and cannot follow a different Google session', async () => {
@@ -226,7 +248,11 @@ test('a workspace with a saved password and email verification must confirm both
   db.save();
   await identity.google(request);
   await request('/api/auth/setup', { action: 'start' }, 403);
-  assert.equal((await getStatus()).ownerAccess.step, 'login');
+  const status = await getStatus();
+  assert.equal(status.ownerAccess.step, 'login');
+  assert.equal(status.ownerAccess.legacy, true);
+  await request('/api/auth/login', { appCode: fixture.appCode() }, 401);
+  assert.equal(mailRequests().length, 0);
   assert.equal((await request('/api/auth/login', { password })).step, 'email-otp');
   assert.deepEqual(mailRequests().at(-1).to, ['original@fixture.invalid']);
   const verify = await request('/api/auth/email-otp', { code: readCode() });
@@ -234,51 +260,70 @@ test('a workspace with a saved password and email verification must confirm both
   assert.equal(db.load().sessions.length, 0);
   assert.equal((await request('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() })).ok, true);
   assert.equal(db.load().admin.email, admin);
-  assert.ok(db.load().admin.passHash === saved);
+  assert.equal(db.load().admin.passHash, undefined);
+  await request('/api/auth/logout', {});
+  assert.equal((await getStatus()).ownerAccess.legacy, false);
+  assert.equal((await login()).ok, true);
+  assert.equal(mailRequests().length, 1);
   assert.equal((await getStatus()).admin, true);
 });
 
-test('extra email verification waits for confirmation, including on an existing owner sign-in', async () => {
+test('a linked account keeps its existing authenticator and retires the old password after successful verification', async () => {
   await enterAdmin();
-  await request('/api/auth/logout', {});
-  advance(61000);
-  await login(401, { password: random() });
-  assert.equal((await login()).step, 'email-otp');
-  assert.equal(db.load().sessions.length, 0);
-  assert.equal((await request('/api/auth/email-otp', { code: readCode() })).ok, true);
-  assert.equal(db.load().sessions.length, 1);
+  await request('/api/team/logout', {});
+  const prior = db.load().admin;
+  const encrypted = prior.authenticator.encrypted;
+  prior.passHash = random();
+  prior.passChangedAt = new Date().toISOString();
+  db.save();
+  await identity.google(request);
+  assert.equal((await getStatus()).ownerAccess.legacy, false);
+  await request('/api/auth/login', { password }, 401);
+  assert.ok(db.load().admin.passHash);
+  await request('/api/auth/setup', { action: 'start' }, 403);
+  assert.equal((await login()).ok, true);
+  assert.equal(db.load().admin.authenticator.encrypted, encrypted);
+  assert.equal(db.load().admin.passHash, undefined);
+  assert.equal(db.load().admin.passChangedAt, undefined);
+  assert.equal(messages.length, 0);
 });
 
-test('email verification configured without an approved sender cannot complete setup', async () => {
+test('the authenticator key remains mandatory; optional mail outages do not block sign-in', async () => {
   await identity.google(request);
-  for (const value of ['', 'invalid']) {
-    process.env.EMAIL_FROM = value;
+  const savedKey = process.env.QD_TOTP_KEY;
+  try {
+    delete process.env.QD_TOTP_KEY;
+    assert.equal((await getStatus()).ownerAccess.step, 'unavailable');
     await request('/api/auth/setup', { action: 'start' }, 503);
-  }
-  process.env.EMAIL_FROM = sender;
+    assert.equal((await getStatus()).admin, false);
+  } finally { process.env.QD_TOTP_KEY = savedKey; }
   delete process.env.RESEND_API_KEY;
-  await request('/api/auth/setup', { action: 'start' }, 503);
+  await fixture.enroll(request);
+  assert.equal((await getStatus()).admin, true);
+  await request('/api/admin/company', { name: 'Studio', appCode: nextApp() }, 403, 'PUT');
+  await request('/api/auth/logout', {});
+  assert.equal((await login()).ok, true);
   assert.equal(mailRequests().length, 0);
-  assert.equal(db.load().sessions.length, 0);
 });
 
 test('a provider error or a missing receipt never completes an extra email challenge', async () => {
   await enterAdmin();
-  await request('/api/auth/logout', {});
+  const original = (await adminView()).company.name;
   for (const mode of ['unavailable', 'incomplete', 'refused']) {
     advance(61000);
     provider = mode;
-    await login(502);
-    assert.equal(db.load().sessions.length, 0);
+    await request('/api/admin/company', { name: 'Pending', appCode: nextApp() }, 502, 'PUT');
+    assert.equal((await adminView()).company.name, original);
   }
 });
 
 test('a test email is confirmed by the recipient, not by Resend acceptance', async () => {
   Object.assign(process.env, { NODE_ENV: 'staging', ADMIN_EMAIL_OTP_ENABLED: 'false' });
   await identity.google(request);
-  await fixture.enroll(request, password);
+  await fixture.enroll(request);
   const route = '/api/admin/test-delivery';
-  const start = await request(route, { current: password });
+  await request(route, {}, 400);
+  const start = await request(route, { appCode: nextApp() });
   assert.equal(start.step, 'email-otp');
   assert.equal((await adminView()).security.deliveryCheckedAt, null);
   const result = await request(route, { code: readCode() });
@@ -286,23 +331,22 @@ test('a test email is confirmed by the recipient, not by Resend acceptance', asy
   assert.ok((await adminView()).security.deliveryCheckedAt);
 });
 
-test('password change requires current password, fresh code and exact pending change', async () => {
+test('protected changes require a fresh app code and any extra email code matches the exact edit', async () => {
   await enterAdmin();
-  const before = db.load().admin.passHash;
-  const next = random() + 'X8';
-  const route = '/api/admin/password';
-  await request(route, { current: random(), next }, 400);
-  assert.equal(mailRequests().length, 1);
-  const pending = await request(route, { current: password, next, appCode: nextApp() });
+  const original = (await adminView()).company.name;
+  const path = '/api/admin/company';
+  const name = 'New Office';
+  const submit = (body, status) => request(path, body, status, 'PUT');
+  await submit({ name, current: password }, 400);
+  assert.equal(mailRequests().length, 0);
+  const pending = await submit({ name, appCode: nextApp() });
   assert.equal(pending.step, 'email-otp');
-  assert.ok(db.load().admin.passHash === before);
+  assert.equal((await adminView()).company.name, original);
   const code = readCode();
-  await request(route, { current: password, next: random() + 'Y8', code }, 400);
-  assert.ok(db.load().admin.passHash === before);
-  const done = await request(route, { next, code });
-  assert.ok(done.ok && done.notified);
-  assert.ok(db.load().admin.passHash !== before);
-  assert.ok(!JSON.stringify([db.load(), messages, responses]).includes(next));
+  await submit({ name: 'Different Office', code }, 400);
+  assert.equal((await adminView()).company.name, original);
+  assert.equal((await submit({ name, code })).company.name, name);
+  await submit({ name, code }, 400);
   assert.equal(db.load().sessions.length, 1);
   assert.equal((await adminView()).security.emailOtp, true);
 });
@@ -319,14 +363,14 @@ test('the verified owner is fixed after setup; the legacy email editor is retire
 
 test('workspace membership and UPI destination wait for separate fresh confirmations', async () => {
   await enterAdmin();
-  const members = { current: password, appCode: nextApp(), members: ['staff@fixture.invalid'] };
+  const members = { appCode: nextApp(), members: ['staff@fixture.invalid'] };
   const staffPath = '/api/admin/google-members';
   assert.equal((await request(staffPath, members, 200, 'PUT')).step, 'email-otp');
   assert.equal((await adminView()).google.members.length, 0);
   const approved = await request(staffPath, { ...members, code: readCode() }, 200, 'PUT');
   assert.equal(approved.google.members.length, 1);
   advance(61000);
-  const payment = { current: password, appCode: nextApp(), upiId: 'fixture@bank', qrMinutes: 5 };
+  const payment = { appCode: nextApp(), upiId: 'fixture@bank', qrMinutes: 5 };
   const payPath = '/api/admin/payment';
   assert.equal((await request(payPath, payment, 200, 'PUT')).step, 'email-otp');
   assert.notEqual((await adminView()).payment.upiId, payment.upiId);
@@ -334,36 +378,57 @@ test('workspace membership and UPI destination wait for separate fresh confirmat
   assert.equal(confirmed.payment.upiId, payment.upiId);
 });
 
-test('a saved code with the password is an explicit one-use second factor during a mail outage', async () => {
-  await enterAdmin();
-  const display = await registerCode();
-  await request('/api/auth/logout', {});
-  advance(61000);
-  provider = 'unavailable';
-  await login(502);
-  assert.equal(db.load().sessions.length, 0);
-  const done = await login(200, { backup: display });
-  assert.ok(done.ok && done.replaceRecovery && !done.notified);
-  const settings = (await adminView()).security;
-  assert.ok(settings.emailOtp && !settings.recoverySet);
-  assert.equal(db.load().admin.recoveryHash, undefined);
-  assert.ok(!JSON.stringify([responses, messages, db.load()]).includes(display));
-  await request('/api/auth/logout', {});
-  await login(401, { backup: display });
-  assert.equal(db.load().sessions.length, 0);
-});
-
-test('a forgotten password cannot be reset by a recovery code without email confirmation', async () => {
+test('a saved recovery code never replaces the authenticator at login, even during a mail outage', async () => {
   await enterAdmin();
   const backup = await registerCode();
   await request('/api/auth/logout', {});
-  const before = db.load().admin.passHash;
+  provider = 'unavailable';
+  await request('/api/auth/login', { backup }, 401);
+  assert.equal(db.load().sessions.length, 0);
+  assert.equal((await login()).ok, true);
+  assert.equal((await adminView()).security.recoverySet, true);
+  assert.ok(!JSON.stringify([responses, messages, db.load()]).includes(backup));
+});
+
+test('a saved code without inbox confirmation cannot replace the authenticator', async () => {
+  await enterAdmin();
+  const backup = await registerCode();
+  await request('/api/auth/logout', {});
+  const before = db.load().admin.authenticator.encrypted;
   provider = 'refused';
   await request('/api/auth/recovery/start', { email: admin, backup }, 502);
-  assert.ok(db.load().admin.passHash === before);
+  assert.equal(db.load().admin.authenticator.encrypted, before);
   assert.ok(db.load().admin.recoveryHash);
   assert.equal(db.load().sessions.length, 0);
   assert.ok(!JSON.stringify([responses, db.load()]).includes(backup));
+});
+
+test('recovery replaces the app only after verification, retires the saved code and ends other admin sessions', async () => {
+  await enterAdmin();
+  const backup = await registerCode();
+  const original = db.load().admin.authenticator.encrypted;
+  const firstDevice = jar;
+  jar = new Map();
+  await identity.google(request);
+  assert.equal((await getStatus()).ownerAccess.recovery, true);
+  const start = await request('/api/auth/recovery/start', { backup });
+  assert.equal(start.step, 'email-otp');
+  const replacement = await request('/api/auth/recovery/finish', { code: readCode() });
+  assert.equal(replacement.step, 'verify');
+  assert.ok(replacement.image.startsWith('data:image/png;base64,'));
+  assert.equal((await getStatus()).admin, false);
+  await request('/api/auth/setup', { action: 'verify', appCode: 'wrong' }, 400);
+  assert.equal(db.load().admin.authenticator.encrypted, original);
+  assert.ok(db.load().admin.recoveryHash);
+  assert.equal((await request('/api/auth/setup', { action: 'verify', appCode: nextApp() })).ok, true);
+  assert.notEqual(db.load().admin.authenticator.encrypted, original);
+  assert.equal(db.load().admin.recoveryHash, undefined);
+  assert.equal(db.load().admin.passHash, undefined);
+  assert.equal(db.load().sessions.length, 1);
+  assert.equal((await getStatus()).admin, true);
+  jar = firstDevice;
+  assert.equal((await getStatus()).admin, false);
+  await request('/api/auth/recovery/start', { backup }, 400);
 });
 
 test('replacement retires the previous code, and the new recovery code expires', async () => {
@@ -372,10 +437,10 @@ test('replacement retires the previous code, and the new recovery code expires',
   advance(61000);
   const replacement = await registerCode();
   await request('/api/auth/logout', {});
-  await login(401, { backup: first });
+  await request('/api/auth/recovery/start', { backup: first }, 400);
   advance(366 * 86400000);
   await identity.google(request);
-  await login(401, { backup: replacement });
+  await request('/api/auth/recovery/start', { backup: replacement }, 400);
   assert.equal(db.load().sessions.length, 0);
   assert.equal(sec.adminSecurity(db.load().admin).recoverySet, false);
 });
@@ -385,9 +450,9 @@ test('authenticator uses the RFC 6238 device and accepts a time step only once',
   assert.equal(fixture.appCode(), '279037');
   process.env.ADMIN_EMAIL_OTP_ENABLED = 'false';
   await identity.google(request);
-  await fixture.enroll(request, password);
+  await fixture.enroll(request);
   await request('/api/auth/logout', {});
-  await request('/api/auth/login', { password, appCode: fixture.appCode() }, 401);
+  await request('/api/auth/login', { appCode: fixture.appCode() }, 401);
   assert.equal((await login()).ok, true);
 });
 
@@ -456,7 +521,7 @@ test('a half-paid invoice supplies the due date, amount and percentage without m
   assert.equal(row.milestone, 'Balance');
   assert.match(preview.text, /₹50,000 left of ₹1,00,000 · ₹50,000 received · Half the payment is pending \(50%\)/);
   assert.ok(preview.text.includes(`${row.dateText} — ₹50,000 (Balance)`));
-  assert.equal(messages.length, 1, 'preview does not send an email');
+  assert.equal(messages.length, 0, 'preview does not send an email');
   assert.equal((await runCron(process.env.CRON_SECRET)).status, 'accepted');
   assert.equal(messages.at(-1).text, preview.text);
   assert.equal(messages.at(-1).subject, preview.subject);
@@ -512,10 +577,10 @@ test('open invoices drive the owner list, partial ₹30 balance and one summary 
   }
   assert.equal((await getStatus()).reminderCount, 3);
   assert.deepEqual(await reminderList(), result);
-  assert.equal(messages.length, 1, 'page reads never dispatch notifications');
+  assert.equal(messages.length, 0, 'page reads never dispatch notifications');
   const jobs = await Promise.all([runCron(secret), runCron(secret)]);
   assert.deepEqual(jobs.map(job => job.status).sort(), ['accepted', 'already-sent']);
-  assert.equal(messages.length, 2);
+  assert.equal(messages.length, 1);
   const report = messages.at(-1);
   assert.deepEqual(report.to, [admin]);
   assert.match(report.text, /INV-Part\n₹30 left/);
@@ -529,7 +594,7 @@ test('open invoices drive the owner list, partial ₹30 balance and one summary 
   assert.equal((await runCron(secret)).status, 'already-sent');
   advance(1);
   assert.equal((await runCron(secret)).status, 'accepted');
-  assert.equal(messages.length, 3);
+  assert.equal(messages.length, 2);
 });
 
 test('a recorded payment clears the balance immediately; a settled invoice produces no email', async () => {
@@ -542,7 +607,7 @@ test('a recorded payment clears the balance immediately; a settled invoice produ
   assert.equal((await reminderList()).rows.length, 0);
   assert.equal((await getStatus()).reminderCount, 0);
   assert.equal((await runCron(process.env.CRON_SECRET)).status, 'empty');
-  assert.equal(messages.length, 1);
+  assert.equal(messages.length, 0);
 });
 
 test('unconfirmed daily delivery uses one retry key and never changes the recipient or payload', async () => {
@@ -568,7 +633,7 @@ test('unconfirmed daily delivery uses one retry key and never changes the recipi
   provider = 'accepted';
   assert.equal((await runCron(secret)).status, 'accepted');
   assert.ok(reserved && keys.at(-1) === reserved);
-  assert.equal(messages.length, 3);
+  assert.equal(messages.length, 2);
   assert.deepEqual(messages.at(-1), messages.at(-2));
 });
 
@@ -580,7 +645,7 @@ test('legacy owner receipts prevent another same-day send after upgrade', async 
   db.load().reminderDigest = { day, state: 'accepted', at: new Date(clock).toISOString(), fingerprint: random() };
   db.save();
   assert.equal((await runCron(process.env.CRON_SECRET)).status, 'already-sent');
-  assert.equal(messages.length, 1);
+  assert.equal(messages.length, 0);
 });
 
 test('a paused owner inbox receives no reminder, even if its role is still active', async () => {
@@ -593,5 +658,5 @@ test('a paused owner inbox receives no reminder, even if its role is still activ
   assert.equal(delivery.paused, 1);
   assert.equal(delivery.status, 'suppressed');
   assert.equal((await runCron(process.env.CRON_SECRET, 503)).status, 'not-configured');
-  assert.equal(messages.length, 1);
+  assert.equal(messages.length, 0);
 });

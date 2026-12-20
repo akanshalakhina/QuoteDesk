@@ -1,12 +1,12 @@
 import { remember, recall } from '../session.js';
 // Admin panel: payment (UPI) settings, business details and security.
-// Sensitive changes require the current administrator password.
+// Sensitive changes require a fresh authenticator code.
 import { bindOwner, ownerCard, bindServiceSetup, serviceSetup } from '../business.js';
 import { quickAdd } from './newquote.js';
 import { pack, verifyArchive } from '../backup.js';
-import { api, esc, I, inr, bankAmount, toast, openDialog, KEEP_DIALOG_OPEN, fmtDateTime, fmtDate, status, $ } from '../ui.js';
+import { api, freshCodeField, esc, I, inr, bankAmount, toast, openDialog, KEEP_DIALOG_OPEN, fmtDateTime, fmtDate, status, $ } from '../ui.js';
 
-const AUDIT = { finance: 'Financial activity', mail: 'Email delivery', export: 'History export', backup: 'Business export', recovery: 'Password recovery', login: 'Signed in', login_failed: 'Failed sign-in', logout: 'Signed out', upi: 'Payment settings', settings: 'Business details', password: 'Password', delete: 'Deleted', '2fa_enrolled': 'Two-factor on', admin_created: 'Admin created' };
+const AUDIT = { finance: 'Financial activity', mail: 'Email delivery', export: 'History export', backup: 'Business export', recovery: 'Account recovery', login: 'Signed in', login_failed: 'Failed sign-in', logout: 'Signed out', upi: 'Payment settings', settings: 'Business details', password: 'Password', delete: 'Deleted', '2fa_enrolled': 'Two-factor on', admin_created: 'Admin created' };
 
 function downloadFile(file) {
   const link = document.createElement('a');
@@ -57,30 +57,22 @@ export async function generateRecovery() {
   return { display: raw.match(/.{5}/g).join('-'), verifier };
 }
 
-// Check the password once before requesting verification. The server binds
-// each one-use code to these exact changes and the active administrator.
-function confirmAdmin({ title, path, appRequired = false, fields = '', method = 'POST', values = {}, onDone, onClose }) {
+// Any extra email verification is bound to this change and this session.
+function confirmChange({ title, path, fields = '', method = 'POST', values = {}, onDone, onClose }) {
   openDialog({
     title, confirm: 'Continue',
-    body: `<div class="fields" data-pending>${fields}
-      <label class="f">Current admin password<input class="in" type="password" name="current" autocomplete="current-password" required></label>
-      ${appRequired ? '<label class="f">Fresh authenticator code<input class="in" name="appCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>' : ''}
-    </div><div class="fields" data-verification hidden></div>`,
+    body: `<div class="fields" data-pending>${fields}${freshCodeField}</div><div class="fields" data-verification hidden></div>`,
     onSubmit: async (fd, form) => {
       if (!form.reportValidity()) return KEEP_DIALOG_OPEN;
       const data = Object.fromEntries(fd);
-      if ('repeat' in data && data.next !== data.repeat) throw new Error('The new passwords must match.');
-      delete data.repeat;
       const result = await api(path, { method, body: { ...values, ...data } });
       const dialog = form.closest('dialog');
       if (!form.isConnected || !dialog?.open) return KEEP_DIALOG_OPEN;
       if (result.step === 'email-otp') {
         const section = $('[data-verification]', form);
-        const password = form.elements.namedItem('current');
-        password.value = '';
-        password.disabled = true;
         const app = form.elements.namedItem('appCode');
-        if (app) { app.value = ''; app.disabled = true; }
+        app.value = '';
+        app.disabled = true;
         $('[data-pending]', form).hidden = true;
         section.hidden = false;
         section.innerHTML = `<p>Enter the code sent to your registered inbox. It expires in five minutes.</p>
@@ -179,7 +171,7 @@ function connections({ demo, google, security, integrations, payment, isOwner })
   const signIn = panel(I.shield, 'Google & workspace access', state(google.configured), [
     'In Google Cloud, use a Web application client. Add the exact HTTPS origin of your site under Authorized JavaScript origins.',
     'Set <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_OWNER_EMAIL</code> and <code>PUBLIC_URL</code>. For initial setup, provision a private <code>QD_TOTP_KEY</code> (64 random hex characters). Keep the existing key on upgrades.',
-    'After Google sign-in, admins verify their password and authenticator. Save each approved staff email to create a private workspace.',
+    'After Google sign-in, admins enter their six-digit authenticator code. Save each approved staff email to create a private workspace.',
   ], '#invite', 'Staff workspaces');
   const merchant = integrations.primary;
   const paymentSteps = [
@@ -385,7 +377,7 @@ function transactions(data) {
 
 function accountPanel(a) {
   return `<section class="card account-panel"><h2>Admin sessions</h2>
-    <p class="muted">Closing a page or signing out here does not cancel a payment on another screen. Changing your password ends other admin sessions.</p>
+    <p class="muted">Closing a page or signing out here does not cancel a payment on another screen. Use Sign out all admin sessions to end access on other devices.</p>
     ${a.devices.map(d => `<div class="account-event"><strong>${esc(d.label)} ${d.current ? '· This device' : ''}</strong>
       <span>Signed in ${esc(fmtDateTime(d.signedIn))}</span><span>Last active ${esc(fmtDateTime(d.lastActive))}</span></div>`).join('')}
     <h3>Account changes</h3>
@@ -424,7 +416,6 @@ async function loadActivity(view, financial) {
 
 export async function admin(view, { sub, setRateCard }) {
   let [a, rc] = await Promise.all([api('/api/admin/settings'), api('/api/ratecard')]);
-  const confirmChange = options => confirmAdmin({ ...options, appRequired: a.security.authenticator && options.path !== '/api/admin/test-delivery' });
   const staticSetup = sub === 'business-static';
   const directInvite = sub === 'invite';
   const tabs = [['payments', 'Payments'], ['business', 'Business details'], ['workspace', 'Staff workspaces'],
@@ -432,9 +423,9 @@ export async function admin(view, { sub, setRateCard }) {
   const tab = directInvite ? 'workspace' : staticSetup ? 'business' : tabs.some(([key]) => key === sub) ? sub : 'payments';
 
   function draw() {
-    // Password and a fresh app code are mandatory. The optional email step needs working mail.
+    // The optional extra check on protected changes needs working mail.
     const verified = !a.security.emailOtp || a.security.mailReady;
-    const locked = verified ? '' : '<p class="notice info">Set up email delivery to change the receiving account, staff access or password.</p>';
+    const locked = verified ? '' : '<p class="notice info">Set up email delivery to change the receiving account or staff access.</p>';
     let inner = '';
     if (tab === 'connections') {
       inner = connections(a);
@@ -488,7 +479,7 @@ export async function admin(view, { sub, setRateCard }) {
             <option value="staff">Staff</option><option value="admin">Admin</option></select></label>` : ''}
           <button type="submit" class="btn">${I.plus}Add member</button>
         </form>
-        <p class="help">Save to create a private workspace for each staff email. Staff use their own Google sign-in, never your password.
+        <p class="help">Save to create a private workspace for each staff email. Staff use their own Google sign-in.
           ${a.isOwner ? 'An Admin can manage all business records and staff.' : 'Only the owner can appoint another admin.'}</p>
         <details ${a.isOwner ? '' : 'hidden'}><summary>Enter multiple email addresses</summary><label class="f">One per line<textarea class="in" data-members rows="3">${esc(a.google.members.join('\n'))}</textarea></label></details>
         <div class="team-list-head"><h3>Members <span data-member-count></span></h3>
@@ -514,19 +505,19 @@ export async function admin(view, { sub, setRateCard }) {
         : 'No active recovery code. Save one before you need it.';
       inner = `<section class="card"><div class="setsec"><div><h3>Google sign-in &amp; two-factor authentication</h3>
           <p><strong>Authenticator linked</strong></p>${locked}
-          <p>Use your verified Google account, admin password and a fresh app code to sign in. Sensitive changes also require a fresh code.</p>
-          <p>${s.emailOtp ? 'Extra email verification is enabled.' : 'Your inbox receives account notices. Automatic payment reminders go to verified owners and admins.'}</p>
+          <p>Sign in with Google, then enter the six-digit QuoteDesk code from your authenticator app. Sensitive changes also require a fresh code.</p>
+          <p>${s.emailOtp ? 'An additional email code is required for sensitive changes.' : 'Your inbox receives account notices. Automatic payment reminders go to verified owners and admins.'}</p>
           ${a.demo || !s.mailReady ? `<p>${a.demo ? 'The demo cannot send a real verification email.' : 'Connect a verified Resend sender to enable recovery and notifications.'} <a href="#admin-connections">Email setup guide</a></p>` : ''}
           ${s.deliveryCheckedAt ? `<p>Last test confirmed ${esc(fmtDateTime(s.deliveryCheckedAt))}</p>` : ''}
           <button type="button" class="u-mt-12px btn sm" data-test-mail ${s.mailReady && !a.demo ? '' : 'disabled'}>Check email delivery</button>
         </div><div>
           <dl class="kv"><dt>Google account</dt><dd>${esc(s.email || '')}</dd>
-          <dt>Password changed</dt><dd>${s.passwordChangedAt ? esc(fmtDateTime(s.passwordChangedAt)) : '—'}</dd><dt>Active admin sessions</dt><dd>${s.activeSessions}</dd></dl>
+          <dt>Active admin sessions</dt><dd>${s.activeSessions}</dd></dl>
           <p class="muted">Admin access ends after 30 minutes of inactivity or when the linked Google session ends, whichever comes first.</p>
-          <div class="u-d-flex_gap-8px_fw-wrap_mt-16px"><button class="btn" data-pw ${verified ? '' : 'disabled'}>Change password</button><button class="btn" data-all>${I.logout}Sign out all admin sessions</button></div></div></div>
+          <div class="u-d-flex_gap-8px_fw-wrap_mt-16px"><button class="btn" data-all>${I.logout}Sign out all admin sessions</button></div></div></div>
         </section>
-        <section class="u-mt-16px card"><h2>Forgot password or lost your authenticator?</h2>
-          <p class="muted">${recoveryHint} Keep it separate from your password. Use it once with Google and a code from your inbox to reset the password and re-link your authenticator.</p>
+        <section class="u-mt-16px card"><h2>Lost your authenticator?</h2>
+          <p class="muted">${recoveryHint} Keep it separate from your device. Use it once with Google and a code from your inbox to link a replacement authenticator.</p>
           <button class="btn" data-create-backup ${s.mailReady ? '' : 'disabled'}>${s.recoverySet ? 'Replace' : 'Create'} recovery code</button>
           <div data-recovery-result role="status"></div></section>
         ${accountPanel(a)}
@@ -649,7 +640,7 @@ export async function admin(view, { sub, setRateCard }) {
             <option value="drive">Drive or Files · choose on this device</option>
             ${a.integrations.databaseArchives ? '<option value="database">Private database + download · newest 7 copies</option>' : ''}
           </select></label>
-          <label class="f">Admin password<input class="in" name="current" type="password" autocomplete="current-password" required></label>${archivePhrase}
+          ${freshCodeField}${archivePhrase}
           <label class="f">Confirm passphrase<input class="in" name="repeat" type="password" autocomplete="off" required></label></div>`,
         onSubmit: async (fd, form) => {
           if (ready) {
@@ -663,9 +654,9 @@ export async function admin(view, { sub, setRateCard }) {
           }
           if (!form.reportValidity()) return KEEP_DIALOG_OPEN;
           const phrase = fd.get('phrase');
-          if (phrase.length < 16 || phrase === fd.get('current')) throw new Error('Use a separate passphrase of at least 16 characters.');
+          if (phrase.length < 16) throw new Error('Use a separate passphrase of at least 16 characters.');
           if (phrase !== fd.get('repeat')) throw new Error('The backup passphrases do not match.');
-          const records = await api('/api/admin/backup', { method: 'POST', body: { current: fd.get('current') } });
+          const records = await api('/api/admin/backup', { method: 'POST', body: { appCode: fd.get('appCode') } });
           const archive = await pack(records, phrase);
           if (!form.isConnected || !form.closest('dialog')?.open) return;
           const file = new File([archive], `quotedesk-${records.at.slice(0, 10)}.qdb`, { type: 'application/octet-stream' });
@@ -754,8 +745,6 @@ export async function admin(view, { sub, setRateCard }) {
           onClose: () => { generated.display = ''; },
           onDone: result => {
             a.security.recoverySet = true;
-          const linkButton = $('[data-app-change]', view);
-          if (linkButton && a.security.appAvailable) linkButton.disabled = false;
             a.security.recoveryExpiresAt = result.expiresAt;
             draw();
             const host = $('[data-recovery-result]', view);
@@ -824,17 +813,6 @@ export async function admin(view, { sub, setRateCard }) {
         },
       });
     });
-    $('[data-pw]', view)?.addEventListener('click', () => confirmChange({
-      title: 'Change password', path: '/api/admin/password',
-      fields: `<label class="f">New password<input class="in" type="password" name="next" autocomplete="new-password" minlength="12" maxlength="256" required>
-        <span class="help">Use 12–256 characters with letters and numbers. Choose a unique password.</span></label>
-        <label class="f">Confirm new password<input class="in" type="password" name="repeat" autocomplete="new-password" required></label>`,
-      onDone: async () => {
-        toast('Password changed');
-        a = await api('/api/admin/settings');
-        draw();
-      },
-    }));
     $('[data-all]', view)?.addEventListener('click', () => openDialog({
       title: 'Sign out all admin sessions?',
       body: '<p>This ends admin access on all devices, including this one. Staff and customer sign-ins stay active.</p>',

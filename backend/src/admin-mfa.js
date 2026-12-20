@@ -28,8 +28,7 @@ function policy() {
   const nonProduction = hosted
     ? ['preview', 'development'].includes(deployment) && target !== 'production'
     : ['development', 'staging', 'test'].includes(node);
-  // On by default everywhere. The deployment owner can explicitly switch the
-  // login email code off with ADMIN_EMAIL_OTP_ENABLED=false (e.g. for testing).
+  // Preserve the existing inbox check when migrating an unlinked administrator.
   const mandatory = !!value('RAILWAY_ENVIRONMENT_ID') || !nonProduction;
   const enabled = value('ADMIN_EMAIL_OTP_ENABLED') !== 'false';
   return { mandatory, enabled, mailReady: !!mailConfig() };
@@ -38,7 +37,7 @@ function policy() {
 const ttl = db.otpLife;
 const purposes = Object.freeze({
   login: 'sign-in',
-  recovery: 'password reset',
+  recovery: 'authenticator recovery',
   change: 'account change',
   address: 'new email confirmation',
   test: 'delivery check',
@@ -67,10 +66,12 @@ async function send(to, subject, text, timeout = 9000, deliveryKey = `admin-${cr
 }
 
 // The browser keeps an opaque nonce in a short-lived HttpOnly cookie. Combine
-// it with the server-only verifier to derive a per-challenge MAC key. Neither
+// it with a server-only account secret to derive a per-challenge MAC key. Neither
 // that key nor an OTP appears in API JSON, audit records or the challenge store.
 function proof(nonce, purpose, context, code) {
-  const key = crypto.createHmac('sha256', db.principal().admin.passHash)
+  const admin = db.principal().admin;
+  // Only pre-Google records may still rely on the old verifier.
+  const key = crypto.createHmac('sha256', admin.authEpoch || admin.passHash)
     .update('quotedesk:admin:challenge:v2:').update(nonce, 'hex').digest();
   const mac = (label, input) => crypto.createHmac('sha256', key)
     .update(JSON.stringify(['quotedesk:admin:v2', purpose, label, input])).digest('hex');
@@ -109,11 +110,9 @@ async function verify(purpose, context, nonce, code) {
 async function notify(to, event) {
   if (!mailConfig()) return false;
   const messages = {
-    password: 'The administrator password was changed.',
-    reset: 'The administrator password was reset. All administrator devices were signed out.',
+    reset: 'The authenticator was replaced. Other administrator devices were signed out. Save a new recovery code.',
     email: 'The administrator sign-in email was changed.',
     created: 'A new single-use administrator recovery code was registered.',
-    used: 'A saved recovery code was used to sign in. It can no longer be used.',
   };
   // The caller has finished updating its snapshot. Do not hold the workspace
   // write lock while waiting for delivery of this informational message.
