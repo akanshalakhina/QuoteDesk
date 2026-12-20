@@ -335,7 +335,7 @@ function teamOptions(view, settings, confirmChange) {
   };
   const copy = $('[data-copy-signin]', view);
   if (copy) copy.onclick = async () => {
-    const link = new URL('/?access=account#overview', location.origin).href;
+    const link = new URL('/?access=staff#overview', location.origin).href;
     try {
       await navigator.clipboard.writeText(link);
       toast('Google sign-in link copied');

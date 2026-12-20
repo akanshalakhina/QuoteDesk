@@ -858,7 +858,7 @@ async function main() {
       await page.locator('#dlg[open]').waitFor({ state: 'detached' });
       const ownerTab = page;
       page = await openContext(false, 'operator@fixture.invalid');
-      await visit('/');
+      await visit('/?access=staff#overview');
       await page.click('[data-google] button');
       await page.locator('.ov-metrics').waitFor();
       assert.equal(await page.locator('#view h1').textContent(), 'My workspace');
@@ -1127,7 +1127,7 @@ async function main() {
       offset += 16 * 60000;
       const operator = await openContext(false, 'operator@fixture.invalid');
       page = operator;
-      await visit('/');
+      await visit('/?access=staff#overview');
       await page.click('[data-google] button');
       await page.locator('.ov-metrics').waitFor();
       assert.equal(await page.textContent('#side .workspace-current small'), 'Staff');
@@ -1276,6 +1276,54 @@ async function main() {
       assert.match(await page.innerText('.rem-delivery'), /owner@fixture\.invalid/);
       assert.equal(await page.inputValue('#side [data-switch-space]'), studioId);
       stage('reminder link confirms the workspace before showing its verified owner and admin inboxes');
+      // Reproduce the legacy client-only session, then use the ordinary
+      // Google sign-in with that same address to open a private business.
+      offset += 16 * 60000;
+      const newOwner = 'independent@fixture.invalid';
+      page = await openContext(false, newOwner);
+      await visit('/?access=client');
+      await page.click('[data-google] button');
+      await page.locator('[data-role-label]').filter({ hasText: 'Client account' }).waitFor();
+      assert.equal(await page.isVisible('[data-nav=admin]'), false);
+      await visit('/');
+      await verifyEntry('Sign in with Google');
+      await page.click('[data-google] button');
+      await page.locator('[data-owner]').waitFor();
+      assert.match(await page.innerText('#login'), /You own this workspace/);
+      await page.click('[data-owner] button');
+      await page.locator('.owner-qr').waitFor();
+      await page.fill('[data-owner] [name=appCode]', nextCode());
+      await page.click('[data-owner] button');
+      const newPassword = code() + 'B2';
+      await page.fill('[data-owner] [name=next]', newPassword);
+      await page.fill('[data-owner] [name=repeat]', newPassword);
+      const beforeVerification = sent.length;
+      await page.click('[data-owner] button');
+      await page.locator('[data-owner] [name=code]').waitFor();
+      assert.equal(sent.length, beforeVerification + 1);
+      assert.deepEqual([sent.at(-1).to].flat(), [newOwner]);
+      await page.fill('[data-owner] [name=code]', latestCode());
+      await page.click('[data-owner] button');
+      await page.locator('.ov-metrics').waitFor();
+      assert.equal(await page.innerText('[data-role-label]'), 'Owner · Administrator');
+      assert.equal(await page.innerText('#side .workspace-current strong'), 'My business');
+      assert.equal(await page.locator('.ov-records tr[data-href]').count(), 0);
+      for (const name of ['new', 'review', 'quotes', 'history', 'archive', 'reminders', 'settings', 'admin', 'invite']) {
+        assert.ok(await page.isVisible(`[data-nav=${name}]`), `Missing owner feature: ${name}`);
+      }
+      const privateSpace = await page.inputValue('#side [data-switch-space]');
+      assert.match(privateSpace, /^[a-f0-9]{24}$/);
+      assert.notEqual(privateSpace, studioId);
+      await page.click('[data-nav=admin]');
+      await page.locator('[name=qrMode]').waitFor();
+      assert.equal(await page.inputValue('[name=upiId]'), '');
+      await page.click('[data-nav=invite]');
+      await page.locator('[data-staff-add]').waitFor();
+      assert.equal(await page.locator('[data-member-role]').count(), 0);
+      await page.reload();
+      await page.locator('[data-staff-add]').waitFor();
+      assert.equal(await page.inputValue('#side [data-switch-space]'), privateSpace);
+      stage('previous client signed in normally, enrolled and opened a separate full owner dashboard');
       assert.deepEqual(errors, []);
       assert.deepEqual(browserErrors, []);
       assert.deepEqual(appIssues, []);

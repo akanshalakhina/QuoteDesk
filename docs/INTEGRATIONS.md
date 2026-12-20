@@ -63,7 +63,7 @@ Catalogue and current owner references come first. **Off by default.** For the s
 
 ## Owner authenticator and scheduled mail
 
-Provision `GOOGLE_CLIENT_ID`, the designated `GOOGLE_OWNER_EMAIL` and a separate `QD_TOTP_KEY` of 64 hexadecimal characters. Use a secret manager for the key and preserve it separately from the protected data. A fresh authenticator code is required for owner login and sensitive changes. `ADMIN_EMAIL_OTP_ENABLED=true` adds an inbox step. Do not change keys without a recovery and re-enrollment plan.
+Provision `GOOGLE_CLIENT_ID` and a separate `QD_TOTP_KEY` of 64 hexadecimal characters. Set `GOOGLE_OWNER_EMAIL` for the original business only. Other verified Google accounts own separate workspaces. Use a secret manager for the key and preserve it separately from the protected data. A fresh authenticator code is required for owner login and sensitive changes. `ADMIN_EMAIL_OTP_ENABLED=true` adds an inbox step. Do not change keys without a recovery and re-enrollment plan.
 
 For automatic payment summaries, configure `RESEND_API_KEY` and a verified `EMAIL_FROM` once. Standalone Node schedules 09:00 IST automatically, with same-day catch-up. Vercel production uses `GET /api/cron/reminders` at 03:30 UTC and also needs `CRON_SECRET`. Each verified workspace owner and admin gets a separate email based on the same invoices as the dashboard. An uncertain payment is marked for verification, not collection. See the [account guide](sign-in.md#reminders-and-reports).
 

@@ -1488,6 +1488,8 @@ async function handler(req, res) {
         email: admin ? sec.sessionOf(req) : req.team?.email || req.account?.email || null,
         workspace: admin || staff ? 'team' : req.team?.privileged ? 'owner' : req.account ? 'personal' : null,
         ...(req.team ? sec.workspaceView(req.team) : {}),
+        // A legacy Google client cookie is not fresh proof for owner setup.
+        ...(req.googleUser && !req.team ? { googlePortal: true } : {}),
         ...(session?.role === 'owner' ? { ownerAccess: sec.ownerAccess(req) } : {}),
         ...(admin || staff ? sec.tabIdentity(req) : {}),
         ...(admin ? { lastChange: sec.accountNotices()[0], reminderCount: reminders.count(db.load()) } : {}),

@@ -65,7 +65,7 @@ async function request(browser, method, route, expected = 200, body = {}, header
   return data;
 }
 
-async function google(email, subject = 'fixture-' + email) {
+async function google(email, subject = 'fixture-' + email, access) {
   const browser = new Map();
   const challenge = await request(browser, 'POST', '/api/team/google/start');
   const { SignJWT } = await import('jose');
@@ -73,9 +73,12 @@ async function google(email, subject = 'fixture-' + email) {
     .setProtectedHeader({ alg: 'RS256', kid: 'test' }).setIssuedAt().setExpirationTime('5m')
     .setSubject(subject).setIssuer('https://accounts.google.com')
     .setAudience(challenge.clientId).sign(keys.privateKey);
-  await request(browser, 'POST', '/api/team/google/verify', 200, { credential: token });
+  await request(browser, 'POST', '/api/team/google/verify', 200, { credential: token, access });
   return browser;
 }
+
+const staffLogin = email => google(email, undefined, 'staff');
+const clientLogin = (email, subject) => google(email, subject, 'client');
 
 // Historical links predate removal of customer submissions. Only test data
 // receives this immutable association; new owner entries have no portal key.
@@ -101,8 +104,8 @@ before(async () => {
     current: credentials.password, appCode: nextApp(), members: [member],
     profiles: [{ email: member, scope: 'own', canSeeInvoices: true, canDraft: true }],
   });
-  staff = await google(member);
-  customer = await google('customer@fixture.invalid');
+  staff = await staffLogin(member);
+  customer = await clientLogin('customer@fixture.invalid');
   quote = await historical('customer@fixture.invalid', { name: 'Portal customer', serviceId: 'web_pages', units: 1 });
   assert.ok(quote?.accountKey);
 });
@@ -150,7 +153,7 @@ test('customer enquiries and client links do not grant workspace access', async 
 
 test('a portal tab detects a new sign-in even when the display email is unchanged', async () => {
   const first = await request(customer, 'GET', '/api/team/me');
-  const next = await google(first.email);
+  const next = await clientLogin(first.email);
   const current = await request(next, 'GET', '/api/team/me');
   assert.ok(first.portalView && current.portalView);
   assert.notEqual(first.portalView, current.portalView);
@@ -180,8 +183,8 @@ test('a customer draft keeps its verified recipient and hides unpublished amount
 
 test('customers sharing an email keep separate quotes, invoices and payment summaries', async () => {
   const email = 'billing@fixture.invalid';
-  const first = await google(email, 'billing-first');
-  const second = await google(email, 'billing-second');
+  const first = await clientLogin(email, 'billing-first');
+  const second = await clientLogin(email, 'billing-second');
   const portal = '/api/account/enquiries';
   const list = browser => request(browser, 'GET', portal);
   const submit = (browser, name, units) => historical(email, { name, serviceId: 'web_pages', units },
@@ -352,7 +355,7 @@ test('new staff default to own records only, and removal ends access', async () 
     current: credentials.password, appCode: nextApp(), members,
   });
   await update([member]);
-  const browser = await google(member);
+  const browser = await staffLogin(member);
   const info = await request(browser, 'GET', '/api/team/me');
   assert.equal(info.scope, 'own');
   assert.equal(info.canSeeInvoices, false);
@@ -372,7 +375,7 @@ test('an owner delegates own-only draft preparation and sees its activity', asyn
     current: credentials.password, appCode: nextApp(), members: [email], profiles: [{ email, scope, canDraft }],
   });
   const settings = await update('own', true);
-  const person = await google(email);
+  const person = await staffLogin(email);
   const me = await request(person, 'GET', '/api/team/me');
   assert.ok(me.canDraft && me.scope === 'own');
   assert.equal((await request(person, 'GET', '/api/quotes')).length, 0);

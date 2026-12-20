@@ -22,6 +22,9 @@ function primaryOwner(store, designated) {
 function roleOf(space, person) {
   if (!person?.email || !person.sub) return null;
   const { owner, store } = space;
+  // An external email verified by Google identifies its own Google subject,
+  // but cannot redeem someone else's grant based on the mailbox alone.
+  if (person.authoritative === false && !samePerson(owner, person)) return null;
   const pin = store.googleBindings?.find(row => row.email === person.email);
   if (pin && pin.sub !== person.sub) return null;
   if (person.email === owner.email) {
@@ -60,6 +63,23 @@ function choose(spaces, person, id) {
   }
   throw unavailable();
 }
+// This path is only for a freshly verified Google identity. A normal sign-in
+// always opens a business the person owns. An invitation can instead select an
+// existing grant, but cannot supply an owner, business id or role.
+function forGoogle(spaces, person, invitation, initStore) {
+  if (!person?.email || !person.sub) throw unavailable();
+  const mine = available(spaces, person);
+  const grant = invitation && (mine.find(item => item.role === 'staff') || mine.find(item => item.role === 'admin'));
+  const target = grant || mine.find(item => item.role === 'owner');
+  if (target) return choose(spaces, person, target.id);
+
+  // Avoid using a private email address as a public company name. The owner
+  // can rename their business in Admin before sending any client documents.
+  const names = new Set(mine.map(item => normalized(item.name)));
+  let name = 'My business';
+  for (let number = 2; names.has(normalized(name)); number++) name = `My business ${number}`;
+  return { space: newBusiness(person, name, initStore), role: 'owner', created: true };
+}
 function create(spaces, person, raw, initStore) {
   if (typeof raw !== 'string' || !raw.trim() || raw.trim().length > 80 || /[<>\p{C}]/u.test(raw)) {
     throw invalid('Enter a workspace name of 1–80 characters.');
@@ -67,14 +87,17 @@ function create(spaces, person, raw, initStore) {
   const name = raw.trim().replace(/\s+/gu, ' ');
   if (/^[=+@|%\-]/.test(name)) throw invalid('Start the name with a letter or number.');
   const mine = available(spaces, person);
-  // Only a current administrator may start a separate business.
+  // Creating additional businesses still requires a current administrator.
   if (!mine.some(item => item.role === 'owner' || item.role === 'admin')) throw unavailable();
   if (mine.some(item => normalized(item.name) === normalized(name))) {
     throw invalid('Choose a different name from your other workspaces.', 409);
   }
-  if (mine.filter(item => item.role === 'owner').length >= 10 || spaces.length >= 50) {
+  if (mine.filter(item => item.role === 'owner').length >= 10) {
     throw invalid('Workspace limit reached. Contact the deployment operator.', 409);
   }
+  return newBusiness(person, name, initStore);
+}
+function newBusiness(person, name, initStore) {
   const id = newId();
   const owner = { email: person.email, sub: person.sub };
   const store = initStore();
@@ -106,5 +129,5 @@ function namespace(prefix, id, subject = '') {
 
 module.exports = {
   PRIMARY, validId, nameOf, primaryOwner, samePerson, roleOf, available, choose,
-  create, pin, quoteId, documentSpace, namespace, staffId, workspaceKey,
+  forGoogle, create, pin, quoteId, documentSpace, namespace, staffId, workspaceKey,
 };

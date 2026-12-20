@@ -40,9 +40,9 @@ function install(ownerEmail) {
       .setSubject(subject).setIssuer('https://accounts.google.com')
       .setAudience(process.env.GOOGLE_CLIENT_ID).sign(keys.privateKey);
   }
-  async function google(post, email, subject) {
+  async function google(post, email, subject, access) {
     const { nonce } = await post('/api/team/google/start', {});
-    return post('/api/team/google/verify', { credential: await credential(nonce, email, subject) });
+    return post('/api/team/google/verify', { credential: await credential(nonce, email, subject), access });
   }
   return { google, credential };
 }

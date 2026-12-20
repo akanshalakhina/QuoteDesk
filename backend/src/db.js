@@ -122,6 +122,18 @@ function selectWorkspace(id, person = null) {
   st.selected = id;
   st.actor = person && { email: person.email, sub: person.sub };
 }
+// Lookup and creation share the verification request's write lock. Concurrent
+// first logins on different devices must not allocate duplicate businesses.
+function googleWorkspace(person, invitation) {
+  const st = scope.getStore();
+  if (!st?.lock) throw busy('A locked workspace is required.');
+  const result = spaces.forGoogle(directory(), person, invitation, () => normalize(empty()));
+  if (result.created) {
+    st.businesses.push(result.space);
+    save();
+  }
+  return result;
+}
 function addWorkspace(person, name) {
   const st = scope.getStore();
   if (!st?.lock) throw busy('A locked workspace is required.');
@@ -139,7 +151,9 @@ function principal(person = state().actor) {
     return st.db || load();
   }
   const primary = directory()[0].owner;
-  if (person.email === primary.email && (!primary.sub || person.sub === primary.sub)) return st.db;
+  // Selection pins the primary identity before any administrator setup.
+  // Never share the primary credentials with an email-only match.
+  if (spaces.samePerson(primary, person)) return st.db;
   let profile = st.principals.find(row => spaces.samePerson(row, person));
   if (!profile) {
     profile = { email: person.email, sub: person.sub, sessions: [], audit: [] };
@@ -735,5 +749,5 @@ async function consumeOtp(id, context, proof, purpose = 'login') {
 }
 
 module.exports = {
-  workspaceId, isPrimary, directory, selectWorkspace, addWorkspace, principal, verifiedAdministrator, identityStore, companySettings,
+  workspaceId, isPrimary, directory, selectWorkspace, addWorkspace, googleWorkspace, principal, verifiedAdministrator, identityStore, companySettings,
   track, noteActor, beginBusiness, cancelBusiness, afterCommit, otpLife, missingServices, release, settle, allow, reserveOtp, cancelOtp, consumeOtp, allowDirectAdmin, putCustomer, getCustomer, touchCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, saveArchive, listArchives, readArchive, storage: config.backend || 'unavailable' };

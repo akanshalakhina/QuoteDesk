@@ -125,8 +125,8 @@ const clientIp = (req) => String((trustProxy() && (req.headers['x-vercel-forward
 const MAX_FAILS = 5, LOCK_MIN = 15;
 const COOKIE = 'qd_session';
 
-// Provision the first owner out-of-band. A public sign-in must never claim a
-// new workspace. Once linked, changing a deployment value cannot transfer it.
+// The deployment address only reserves the original business. Each other
+// business has its own Google-bound owner, including self-service sign-ups.
 function ownerMail() {
   const space = db.directory().find(row => row.id === db.workspaceId());
   return mfa.validAddress(space.owner.email) ? space.owner.email : '';
@@ -161,7 +161,7 @@ function teamOf(req) {
   const found = (db.identityStore().teamSessions || []).find(row => row.hash === sid &&
     sessions.bounds('team', row) && row.googleSub && row.aud === googleClientId());
   if (!found) return null;
-  const person = { email: found.email, sub: found.googleSub };
+  const person = { email: found.email, sub: found.googleSub, authoritative: found.authoritative !== false };
   const space = db.directory().find(row => row.id === (found.workspaceId || spaces.PRIMARY));
   const role = space && spaces.roleOf(space, person);
   if (!role || !space.store.googleBindings?.some(pin => spaces.samePerson(pin, person))) return null;
@@ -262,27 +262,26 @@ async function teamGoogle(body, req, res) {
       claims.email_verified !== true) throw bad('Google sign-in could not be verified.', 401);
   const email = claims.email.toLowerCase();
   if (email.length > 254 || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email)) throw bad('Invalid Google account email', 401);
-  const person = { email, sub: claims.sub };
   const authoritative = email.endsWith('@gmail.com') || (typeof claims.hd === 'string' && claims.hd.length > 0);
-  const directory = db.directory();
-  const choices = authoritative ? spaces.available(directory, person) : [];
-  const target = choices.find(space => space.role === 'owner') ||
-    choices.find(space => space.role === 'admin') || choices[0];
-  // A personal sign-in can never enroll itself into a private deployment.
+  const person = { email, sub: claims.sub, authoritative };
+  // Client documents are an explicit destination, never the fallback for a
+  // new email. Only signed claims supply the identity used for provisioning.
+  const target = body.access === 'client' ? null : db.googleWorkspace(person, body.access === 'staff');
   // Changing identity also invalidates the old browser's workspace and admin access.
   await teamLogout(req, res, target ? 'team' : 'personal');
   const personal = crypto.randomBytes(32).toString('hex');
   const portal = await db.putCustomer(sha(personal), { iss: 'https://accounts.google.com', sub: claims.sub, email, aud });
   setCookie(req, res, personal, sessions.remainingSeconds(portal), 'qd_google_user');
   if (target) {
-    const { space, role } = spaces.choose(directory, person, target.id);
+    const { space, role } = target;
     const token = crypto.randomBytes(32).toString('hex');
-    const timing = { hash: sha(token), email, googleSub: claims.sub, aud,
+    const timing = { hash: sha(token), email, googleSub: claims.sub, aud, authoritative,
       label: crypto.randomBytes(3).toString('hex'), ...sessions.create('team', portal.until) };
     const identities = db.identityStore();
     const active = (identities.teamSessions || []).filter(row => sessions.bounds('team', row) && row.googleSub);
     identities.teamSessions = [...active, timing].slice(-500);
     activate(timing, space, person, role);
+    if (target.created) audit('workspace', 'Owner workspace created on first Google sign-in', req);
     audit('login', role === 'staff' ? 'Approved Google account signed in to team workspace' :
       'Google identity verified; Admin is locked', req);
     setCookie(req, res, token, sessions.remainingSeconds(timing), 'qd_team');

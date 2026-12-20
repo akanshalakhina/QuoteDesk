@@ -165,9 +165,9 @@ function browser() {
     context = me.workspaceContext;
     return me;
   }
-  async function signIn(email) {
+  async function signIn(email, access) {
     context = null; // sign-in starts on a fresh document, not in the previous workspace
-    await provider.google(post, email);
+    await provider.google(post, email, undefined, access);
     return refresh();
   }
   async function enter(id) {
@@ -202,7 +202,7 @@ test('personal and signed-out visitors cannot create or enumerate businesses', a
   const visitor = browser();
   await visitor.get('/api/workspaces', 401);
   await visitor.post('/api/workspaces', { name: 'Visitor' }, 401);
-  const me = await visitor.signIn('customer@fixture.invalid');
+  const me = await visitor.signIn('customer@fixture.invalid', 'client');
   assert.equal(me.workspace, 'personal');
   assert.equal(me.workspaces, undefined);
   await visitor.get('/api/workspaces', 403);
@@ -240,13 +240,13 @@ test('two independent owners share access, without sharing data, roles or admin 
     const result = await a.post(invite, { workspaceId: charlieSpace, current: passA, appCode: nextCode() });
     assert.equal(result.accepted, true);
     assert.deepEqual(sent.at(-1).to, [charlie]);
-    assert.ok(sent.at(-1).text.includes(origin + '/?access=account#overview'));
+    assert.ok(sent.at(-1).text.includes(origin + '/?access=staff#overview'));
     assert.ok(!sent.at(-1).text.includes(passA));
     assert.doesNotMatch(sent.at(-1).text, /Atlas Client|@fixture|staff_|\?t=/);
   });
   await t.test('staff sign in directly to their workspace, with independent records and no member controls', async () => {
-    const staff = await b.signIn(bob.email);
-    const other = await c.signIn(charlie);
+    const staff = await b.signIn(bob.email, 'staff');
+    const other = await c.signIn(charlie, 'staff');
     assert.equal(staff.workspaceRole, 'staff');
     assert.equal(staff.ownerAccess, undefined);
     assert.equal(staff.admin, false);
@@ -288,7 +288,7 @@ test('two independent owners share access, without sharing data, roles or admin 
     await a.post(invite, { workspaceId: charlieSpace }, 404);
     const restored = await a.members(passA, grants);
     assert.notEqual(restored.google.profiles[1].workspaceId, charlieSpace);
-    await c.signIn(charlie);
+    await c.signIn(charlie, 'staff');
     assert.deepEqual(await c.get('/api/quotes'), [], 're-approval does not inherit a previous workspace');
     assert.equal((await a.get('/api/quotes')).length, 3, 'administrators retain the original records');
   });
@@ -507,4 +507,99 @@ test('two independent owners share access, without sharing data, roles or admin 
     assert.deepEqual(current.delivery.recipients, [alice.email]);
     assert.equal(current.delivery.pending, 0);
   });
+});
+
+test('ordinary Google sign-in provisions one private business, independent of the primary address', async () => {
+  clock += 16 * 60000;
+  const users = [browser(), browser()];
+  const email = 'new-owner@fixture.invalid';
+  const pass = secret() + 'R8';
+  const [first, second] = await Promise.all(users.map(user => user.signIn(email)));
+  assert.equal(first.workspace, 'owner');
+  assert.equal(first.ownerAccess.step, 'enroll');
+  assert.equal(first.admin, false);
+  assert.match(first.workspaceId, /^[a-f0-9]{24}$/);
+  assert.equal(first.workspaceId, second.workspaceId);
+  assert.deepEqual(first.workspaces, [{ id: first.workspaceId, name: 'My business', role: 'owner' }]);
+  assert.deepEqual(first.workspaces, second.workspaces);
+  const [visitor, otherDevice] = users;
+  await visitor.get('/api/admin/settings', 403);
+  await visitor.post('/api/workspaces/switch', { id: 'main' }, 403);
+  await fixture.enroll(visitor.post, pass);
+  const unlocked = await visitor.refresh();
+  assert.equal(unlocked.admin, true);
+  assert.equal(unlocked.workspaceRole, 'owner');
+  const settings = await visitor.get('/api/admin/settings');
+  assert.equal(settings.isOwner, true);
+  assert.equal(settings.security.email, email);
+  assert.equal(settings.google.owner, email);
+  assert.equal(settings.payment.upiId, '');
+  assert.deepEqual(settings.google.members, []);
+  assert.deepEqual(await visitor.get('/api/quotes'), []);
+  assert.deepEqual(await visitor.get('/api/history'), []);
+  await visitor.get('/api/admin/reminders');
+  await visitor.post('/api/workspaces/switch', { id: 'main' }, 403);
+  const draft = await visitor.post('/api/inquiries', quote('Private business client'), 201);
+  assert.equal(spaces.documentSpace(draft.id), first.workspaceId);
+  assert.equal((await otherDevice.refresh()).ownerAccess.step, 'login');
+  await otherDevice.get('/api/quotes', 403);
+  await visitor.post('/api/team/logout', {});
+  const returning = await visitor.signIn(email);
+  assert.equal(returning.workspaceId, first.workspaceId);
+  assert.equal(returning.ownerAccess.step, 'login');
+  await visitor.post('/api/auth/login', { password: pass, appCode: nextCode() });
+  assert.deepEqual((await visitor.get('/api/quotes')).map(row => row.id), [draft.id]);
+  const another = await visitor.signIn('another-owner@fixture.invalid');
+  assert.notEqual(another.workspaceId, first.workspaceId);
+  assert.equal(another.ownerAccess.step, 'enroll');
+  assert.equal(another.admin, false);
+  await visitor.get('/api/admin/settings', 403);
+  await visitor.post('/api/workspaces/switch', { id: first.workspaceId }, 403);
+  await visitor.request('GET', '/api/quotes', null, 401, returning.workspaceContext);
+});
+
+test('a default sign-in and a staff invitation grant separate roles to the same Google identity', async () => {
+  clock += 16 * 60000;
+  const grant = browser();
+  const ownerSpace = await grant.signIn(bob.email);
+  assert.equal(ownerSpace.workspaceRole, 'owner');
+  assert.notEqual(ownerSpace.workspaceId, 'main');
+  const staff = await grant.signIn(bob.email, 'staff');
+  assert.equal(staff.workspaceRole, 'staff');
+  assert.equal(staff.admin, false);
+  assert.equal(staff.workspaces.some(row => row.id === ownerSpace.workspaceId && row.role === 'owner'), true);
+  await grant.get('/api/admin/settings', 403);
+  const back = await grant.signIn(bob.email);
+  assert.equal(back.workspaceId, ownerSpace.workspaceId);
+  assert.equal(back.ownerAccess.step, 'login');
+});
+
+test('no deployment owner configured: new business is not the original unclaimed store', async () => {
+  const original = { id: spaces.PRIMARY, owner: { email: '' }, store: empty() };
+  const directory = [original];
+  const result = spaces.forGoogle(directory, alice, false, empty);
+  assert.equal(result.created, true);
+  assert.equal(result.role, 'owner');
+  assert.notEqual(result.space.id, spaces.PRIMARY);
+  assert.deepEqual(result.space.store.googleBindings, [alice]);
+  assert.deepEqual(original.store, empty());
+  directory.push(result.space);
+  assert.equal(spaces.forGoogle(directory, alice, false, empty).space.id, result.space.id);
+});
+
+test('third-party Google email verification opens only the pinned business, not email grants', () => {
+  const original = main();
+  original.owner = { email: bob.email };
+  const external = { ...bob, authoritative: false };
+  const directory = [original];
+  const single = spaces.forGoogle(directory, external, true, empty);
+  assert.notEqual(single.space.id, 'main');
+  assert.equal(single.role, 'owner');
+  directory.push(single.space);
+  original.owner = alice;
+  original.store.settings.googleMembers = [bob.email];
+  original.store.settings.staff = [{ email: bob.email, role: 'admin' }];
+  assert.deepEqual(spaces.available(directory, external).map(row => row.id), [single.space.id]);
+  assert.throws(() => spaces.choose(directory, external, 'main'), { code: 403 });
+  assert.equal(spaces.forGoogle(directory, external, false, empty).space.id, single.space.id);
 });

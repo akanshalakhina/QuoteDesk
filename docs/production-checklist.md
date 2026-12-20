@@ -2,7 +2,7 @@
 
 ## How it is delivered
 
-QuoteDesk is delivered as **one isolated instance per customer**: its own Vercel or Railway project, its own Redis or Supabase database, its own administrator, sender address and UPI ID. Customers never share a database. Self-service signup for new businesses, plans and subscription billing are not part of this version; a new customer is onboarded by creating an instance with the steps below.
+Anyone who completes Google sign-in can open a private business. Multiple businesses on the same installation share a database with application-level isolation. The deployment owner’s email reserves only the original business. Review shared sender and AI usage limits before enabling public access. Use separate deployments when separate infrastructure or merchant integrations are required.
 
 ## 1. Create the instance
 
@@ -15,7 +15,7 @@ QuoteDesk is delivered as **one isolated instance per customer**: its own Vercel
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Redis | Default hosted store. Use the matching pair. |
 | `QD_STORAGE` | Optional | `supabase` explicitly selects PostgreSQL, `redis` explicitly requires Redis, unset keeps the default selection. |
 | `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | Supabase only | Bare project HTTPS origin and a backend-only secret key, never a browser or publishable key. |
-| `GOOGLE_OWNER_EMAIL` | Initial setup and migration | Exact designated Gmail or Google Workspace address. After enrollment the stored Google identity controls access. Environment edits do not transfer ownership. |
+| `GOOGLE_OWNER_EMAIL` | Original business setup and migration only | Exact designated Gmail or Google Workspace address. After enrollment the stored Google identity controls access. Environment edits do not transfer ownership. |
 | `PUBLIC_URL` | Railway, custom domain or staging alias | Set the exact HTTPS origin used in the browser, without a path, credentials or query. This also controls emailed links and browser write checks. Otherwise the Vercel production alias takes precedence. |
 | `RESEND_API_KEY`, `EMAIL_FROM` | Business mail and recovery | Private owner and admin payment summaries, alerts, recovery, optional extra inbox verification and customer document mail. Use a verified sender domain. |
 | `RESEND_WEBHOOK_SECRET` | Recommended | Bounce and complaint tracking, and enquiries by email. Resend webhook: `<site>/api/intake/resend` with `email.received`, `email.bounced`, `email.complained`. |
@@ -48,7 +48,7 @@ Variable names are exact and case-sensitive. Never put keys in the repository, i
 
 Before rollout, confirm the registered mailbox, verified sender and storage in an isolated staging project. Test that the email arrives and that the administrator can complete verification. A valid provider acknowledgement alone is insufficient. Use an independent database for every staging deployment. Do not share production keys with test deployments.
 
-Sign in as the designated Google owner. For a new workspace confirm the app QR and six-digit code, then create the admin password. For a migration, verify the current credentials before linking. Confirm a return login with Google, password, authenticator and any enabled extra email step. Test **Admin → Security** mail delivery and keep a recovery code outside the workspace. Rehearse recovery and re-enrollment against an isolated store. Legacy native clients require an update; do not restore standalone sign-in.
+Test the original owner and a second Google account without an invitation. Confirm that both see Admin after verification in separate workspaces and that repeat sign-in reopens the same business. For a new workspace confirm the app QR and six-digit code, then create the admin password. For a migration, verify the current credentials before linking. Confirm a return login with Google, password, authenticator and any enabled extra email step. Test **Admin → Security** mail delivery and keep a recovery code outside the workspace. Rehearse recovery and re-enrollment against an isolated store. Legacy native clients require an update; do not restore standalone sign-in.
 
 In **Admin** set the business details (name, GSTIN, address) and the UPI ID that receives payments. Set the rates and service catalogue in **Rate card**. Review private costs, margin target, service scope, fixed prices and dated comparisons. The seven optional service variants are not a replacement for owner-approved rates.
 
@@ -65,7 +65,7 @@ In **Admin** set the business details (name, GSTIN, address) and the UPI ID that
 - In **History**, test PDF, Excel, CSV and JSON with selected and filtered records. In **Reminders**, check partial payments, a payment awaiting verification and a fully paid invoice. A changed selection must ask for a refresh.
 - Confirm the verified sender and scheduler. Vercel uses the protected production cron at 03:30 UTC (09:00 IST); standalone Node schedules the job automatically and catches up on same-day restart. With isolated staging inboxes, verify one private email per workspace and verified owner/admin per India day, including after a retry. Check a half-paid invoice, an event-based follow-up and a held payment in **Preview email**. No staff, client, revoked or unverified account should receive reminders; no message should be sent with zero open invoices.
 - Use two test owners. Create separate businesses, invite one owner as Staff in the other, then test promotion, demotion and removal. Check the sidebar, stale tabs, separate devices, report scope, client links, price edits, reminders and archive selection. A delegated Admin must not grant Admin or change the payment destination.
-- Confirm a personal sign-in cannot see the workspace. Test two distinct staff accounts: default to own-only with no invoice or draft grants, then enable only intended permissions. Staff cannot dispatch, settle, change prices or export. Revocation ends access. Relocking the owner must not expose staff data. Exercise discard and restore on synthetic unsent drafts; retain issued invoices.
+- Confirm a client portal session cannot read business data. Use the staff link to test two distinct staff accounts: default to own-only with no invoice or draft grants, then enable only intended permissions. Staff cannot dispatch, settle, change prices or export. Revocation ends access. Relocking the owner must not expose staff data. Exercise discard and restore on synthetic unsent drafts; retain issued invoices.
 - Verify controlled Resend inbound and duplicate events, queued delivery, admin retry and bounce/complaint suppression. Confirm the test message arrives just once and held addresses stop receiving business mail.
 - With Razorpay, reconcile a sandbox payment and its duplicate notification to one receipt. Check an uncertain outcome before deciding whether any further action is appropriate. Test concurrency with two instances on the same isolated staging store.
 
@@ -84,7 +84,7 @@ In **Admin** set the business details (name, GSTIN, address) and the UPI ID that
 - Direct UPI by itself cannot report deposits or issue refunds. Without an approved signed bank feed, finance must verify the actual statement entry. Payers report without a UTR. Extra credits must not become a second sale.
 - Writes across the installation share one snapshot and write lease. This is application-level isolation for small teams, not a separate physical database per business. Check combined record size, latency, provider limits and backup capacity. A long write may require other writers to retry.
 - AI assistance is optional. The shared cap is one attempted request per 21 free-text briefs, including failed calls and optional drafting tools.
-- One Google-bound owner per business. Only the owner can add or revoke Admins. Staff can be restricted to their own submissions or read the workspace, with separate opt-in rights for invoices and review drafts.
+- One Google-bound owner per business. Only the owner can add or revoke Admins. Staff see only their own submissions in the inviting business, with separate opt-in rights for invoices and review drafts.
 - The guest catalogue, inbound intake, deployment merchant credentials, Razorpay and bank feed are for the original business. Additional workspaces use their own direct UPI settings and manual bank verification. Outbound email and optional AI use installation-level provider configuration. Confirm this is appropriate for every participating business before rollout.
 
 ## Content Security Policy note

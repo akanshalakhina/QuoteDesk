@@ -88,9 +88,9 @@ function renderEntry(root, note, action) {
   </main>`;
 }
 
-export function welcome(root) {
+export function welcome(root, note = 'Your first sign-in creates a private business workspace with Admin access.') {
   if (root.ownerDocument) root.ownerDocument.title = 'Sign in · QuoteDesk';
-  renderEntry(root, 'New here? Your account is created the first time you sign in.',
+  renderEntry(root, note,
     `<div class="google-slot" data-google-area>
       <div data-google aria-label="Sign in with Google"></div>
     </div>`);
@@ -125,7 +125,8 @@ export async function login(root, onDone) {
   const params = new URLSearchParams(globalThis.location?.search || '');
   const hash = globalThis.location?.hash || '';
   const privatePage = /^#(?:admin|reminders|invite)(?:-|$)/.test(hash);
-  const guestDashboard = !privatePage && params.get('access') !== 'account' && params.get('view') === 'dashboard';
+  const access = params.get('access');
+  const guestDashboard = !privatePage && !access && params.get('view') === 'dashboard';
   let me;
   try { me = await api('/api/team/me', { keepSession: true }); }
   catch {
@@ -137,17 +138,24 @@ export async function login(root, onDone) {
     if (me.ownerAccess.step === 'login') return resumeLogin(root, me);
     return ownerGate(root, me);
   }
-  if (me?.email && ['team', 'personal'].includes(me.workspace)) {
+  // A browser signed in under the old client-only default needs a fresh
+  // Google verification, not an automatic promotion of its portal session.
+  const returnToBusiness = me?.googlePortal && access !== 'client';
+  if (!returnToBusiness && me?.email && ['team', 'personal'].includes(me.workspace)) {
     root.replaceChildren();
     return onDone(me);
   }
-  if (guestDashboard) {
+  if (guestDashboard && !returnToBusiness) {
     root.replaceChildren();
     return onDone({ workspace: 'guest', admin: false });
   }
-  const target = welcome(root);
+  const note = access === 'client' ? 'Sign in to view your client documents.' :
+    access === 'staff' ? 'Use the Google account that received your staff invitation.' :
+    returnToBusiness ? 'Sign in again to open your own business workspace with Admin access.' : undefined;
+  const target = welcome(root, note);
+  const destination = (access === 'client' ? '/?access=client' : '/') + (/^#[\w-]{1,80}$/.test(hash) ? hash : '');
   try {
-    const ready = await showGoogleButton(root, /^#[\w-]{1,80}$/.test(hash) ? '/' + hash : '/');
+    const ready = await showGoogleButton(root, destination, access);
     if (!ready) {
       renderGooglePlaceholder(target);
       $('[data-connect]', root).onclick = () => error(root, 'Google sign-in isn’t connected on this server. Contact your admin.');
@@ -157,7 +165,7 @@ export async function login(root, onDone) {
 
 // Renders the official Google button when this deployment has Google sign-in configured.
 // The destination is fixed by the app, never taken from a URL parameter.
-export async function showGoogleButton(root, destination) {
+export async function showGoogleButton(root, destination, access) {
   const config = await api('/api/team/google/start', { method: 'POST', keepSession: true });
   if (!config.configured) return false;
   const sdk = await googleButtonSdk();
@@ -165,8 +173,10 @@ export async function showGoogleButton(root, destination) {
   sdk.initialize({ client_id: config.clientId, nonce: config.nonce, ux_mode: 'popup', auto_select: false,
     callback: async result => {
       try {
+        const body = { credential: result.credential };
+        if (access === 'client' || access === 'staff') body.access = access;
         const identity = await api('/api/team/google/verify', {
-          method: 'POST', keepSession: true, body: { credential: result.credential },
+          method: 'POST', keepSession: true, body,
         });
         if (identity.workspace === 'owner' && root.isConnected !== false) {
           const verified = await api('/api/team/me', { keepSession: true });
@@ -275,7 +285,10 @@ function ownerGate(root, me) {
     } else if (step === 'expired') {
       draw('Setup expired', 'Sign in with Google again to restart two-factor setup.', '', '', null, [], 'Start again with Google');
     } else if (step === 'enroll') {
-      draw('Set up two-factor authentication', 'Google account verified. Link an authenticator app before creating your admin password.', '',
+      const detail = me.workspaceRole === 'owner'
+        ? 'You own this workspace. Link an authenticator, then create your admin password to open all features.'
+        : 'Google account verified. Link an authenticator app before creating your admin password.';
+      draw('Set up two-factor authentication', detail, '',
         'Set up authenticator', () => post('setup', { action: 'start' }));
     } else if (step === 'verify') {
       draw('Verify your authenticator', 'Scan this private QR in your authenticator app, then enter the six-digit code. Finish setup within five minutes.',

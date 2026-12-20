@@ -129,7 +129,7 @@ function sendStaffInvite(email, base, workspaceId) {
   const text = [
     'An administrator has set up your private staff workspace in QuoteDesk.', '',
     'Open the site and sign in with the Google account that received this invitation:',
-    `${base}/?access=account#overview`, '',
+    `${base}/?access=staff#overview`, '',
     'If you work with multiple businesses, choose the appropriate staff workspace in the menu.',
     'You do not need an administrator password. If you did not expect this, contact your administrator.',
   ].join('\n');

@@ -110,7 +110,8 @@ async function googleAttempt(claims = {}, browserCookie = true, tokenOptions = {
   const credential = await new SignJWT({ email: process.env.GOOGLE_OWNER_EMAIL, email_verified: true, sub: 'owner-fixture',
     nonce: begin.value.nonce, ...claims }).setProtectedHeader({ alg: 'RS256', kid: 'fixture' })
     .setIssuer(tokenOptions.issuer || 'https://accounts.google.com').setAudience(tokenOptions.audience || process.env.GOOGLE_CLIENT_ID).setIssuedAt().setExpirationTime(tokenOptions.expires || '5m').sign(signKeys.privateKey);
-  return httpCall('/api/team/google/verify', 'POST', { credential }, { ...appHeaders, cookie: browserCookie ? challenge : '' });
+  return httpCall('/api/team/google/verify', 'POST', { credential, access: tokenOptions.access },
+    { ...appHeaders, cookie: browserCookie ? challenge : '' });
 }
 async function teamSignIn() {
   const response = await googleAttempt();
@@ -174,7 +175,7 @@ test('admin approval grants Google users read-only access, and removing approval
   assert.equal((await httpCall('/api/admin/google-members', 'PUT', changes, primaryAuth())).status, 403);
   assert.equal((await httpCall('/api/admin/google-members', 'PUT', changes, auth())).status, 400);
   assert.equal((await httpCall('/api/admin/google-members', 'PUT', { ...changes, current: process.env.ADMIN_PASSWORD, appCode: freshCode() }, auth())).status, 200);
-  const signed = await googleAttempt(member);
+  const signed = await googleAttempt(member, true, { access: 'staff' });
   assert.equal(signed.status, 200);
   const memberHeaders = { ...appHeaders, cookie: signed.headers.getSetCookie().find(c => c.startsWith('qd_team=')).split(';')[0] };
   assert.equal((await httpCall('/api/history', 'GET', undefined, memberHeaders)).status, 200);
@@ -1050,17 +1051,35 @@ function nextGoogleJourney(t) {
   journeyOffset += 61000;
   t.mock.method(Date, 'now', () => journeyClock() + journeyOffset);
 }
-test('Google verifies every login; only approved authoritative identities get the shared workspace', async t => {
+async function ownWorkspace(response) {
+  assert.equal(response.status, 200);
+  assert.equal(response.value.workspace, 'owner');
+  assert.equal(response.value.admin, false);
+  const cookie = response.headers.getSetCookie().find(row => row.startsWith('qd_team=')).split(';')[0];
+  const actor = { ...appHeaders, cookie };
+  const { value: me } = await httpCall('/api/team/me', 'GET', undefined, actor);
+  assert.equal(me.workspaceRole, 'owner');
+  assert.equal(me.ownerAccess.step, 'enroll');
+  assert.match(me.workspaceId, /^[a-f0-9]{24}$/);
+  assert.deepEqual(me.workspaces.map(item => item.id), [me.workspaceId]);
+  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, actor)).status, 403);
+  return me.workspaceId;
+}
+
+test('Google verifies every login; new and reassigned identities get only their own business', async t => {
   nextGoogleJourney(t);
   assert.equal((await googleAttempt({ email_verified: false })).status, 401);
   assert.equal((await googleAttempt({ nonce: 'different' })).status, 401);
   assert.equal((await googleAttempt({}, false)).status, 401);
-  assert.equal((await googleAttempt({ email: 'another@gmail.com', sub: 'another' })).value.workspace, 'personal');
-  assert.equal((await googleAttempt({ sub: 'reassigned-mailbox' })).value.workspace, 'personal');
+  const other = await ownWorkspace(await googleAttempt({ email: 'another@gmail.com', sub: 'another' }));
+  const reassigned = await ownWorkspace(await googleAttempt({ sub: 'reassigned-mailbox' }));
+  assert.notEqual(other, reassigned);
   const owner = process.env.GOOGLE_OWNER_EMAIL;
   try {
     process.env.GOOGLE_OWNER_EMAIL = 'owner@external.invalid';
-    assert.equal((await googleAttempt({ email: 'owner@external.invalid' })).value.workspace, 'personal');
+    const external = { email: 'owner@external.invalid', sub: 'external-google-account' };
+    const workspaceId = await ownWorkspace(await googleAttempt(external));
+    assert.equal(await ownWorkspace(await googleAttempt(external)), workspaceId);
     assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 403);
     assert.equal((await httpCall('/api/quotes', 'GET', undefined, auth())).status, 200);
   } finally { process.env.GOOGLE_OWNER_EMAIL = owner; }
@@ -1133,16 +1152,15 @@ test('a different verified Workspace account cannot replace the pinned Google ow
   try {
     delete process.env.GOOGLE_OWNER_EMAIL;
     const response = await googleAttempt({ email: process.env.ADMIN_EMAIL, hd: 'desk.invalid', sub: 'workspace-owner' });
-    assert.equal(response.status, 200);
-    assert.equal(response.value.admin, false);
-    assert.equal(response.value.workspace, 'personal');
+    await ownWorkspace(response);
   } finally { process.env.GOOGLE_OWNER_EMAIL = previous; }
 });
 
 test('any verified Google account can use its personal portal; records belong to the subject and logout revokes access', async t => {
   nextGoogleJourney(t);
   const person = { email: 'new-person@desk.invalid', sub: 'personal-fixture-a' };
-  const connected = await googleAttempt(person);
+  const asClient = claims => googleAttempt(claims, true, { access: 'client' });
+  const connected = await asClient(person);
   assert.equal(connected.status, 200);
   assert.equal(connected.value.workspace, 'personal');
   assert.equal(connected.value.admin, false);
@@ -1155,7 +1173,7 @@ test('any verified Google account can use its personal portal; records belong to
   const added = await httpCall('/api/account/enquiries', 'POST', { name: 'Portal fixture', text: 'A landing page with a contact form' }, first);
   assert.equal(added.status, 404);
   assert.deepEqual((await httpCall('/api/account/enquiries', 'GET', undefined, first)).value, []);
-  const different = personalHeaders(await googleAttempt({ ...person, sub: 'personal-fixture-b' }));
+  const different = personalHeaders(await asClient({ ...person, sub: 'personal-fixture-b' }));
   assert.deepEqual((await httpCall('/api/account/enquiries', 'GET', undefined, different)).value, []);
   for (const endpoint of ['/api/quotes', '/api/stats', '/api/history', '/api/admin/settings']) {
     assert.equal((await httpCall(endpoint, 'GET', undefined, first)).status, 403);
@@ -1210,7 +1228,7 @@ test('branded welcome screen offers only Google sign-in and grants no session', 
     assert.match(root.innerHTML, /class="entry-story"/);
     assert.match(root.innerHTML, /From enquiry<br>to final payment\./);
     assert.match(root.innerHTML, /Sign in to QuoteDesk/);
-    assert.match(root.innerHTML, /New here\? Your account is created the first time you sign in\./);
+    assert.match(root.innerHTML, /private business workspace with Admin access/);
     assert.doesNotMatch(root.innerHTML, /<form|<select|<input|<a\s|data-switch-space|@demo/);
     assert.doesNotMatch(root.innerHTML, /not configured|guest workspace/i);
     assert.deepEqual(calls, ['/api/team/me', '/api/team/google/start']);
