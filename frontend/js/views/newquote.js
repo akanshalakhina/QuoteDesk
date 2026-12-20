@@ -1,6 +1,6 @@
 import { remember, recall } from '../session.js';
-import { api, esc, inr, I, toast, setErr, openDialog, $, $$ } from '../ui.js';
-import { discountFields, chosenDiscount, syncDiscount } from '../sheet.js';
+import { api, esc, inr, I, toast, setErr, openDialog, mailStatus, $, $$ } from '../ui.js';
+import { discountFields, chosenDiscount, syncDiscount, gstField, taxRows, lineAmount } from '../sheet.js';
 import { mountOnboarding } from '../onboarding.js';
 
 const SAMPLES = [
@@ -147,12 +147,13 @@ function quotePanel(rc, canManage) {
         <div class="row2">
           <label class="f"><span class="lbl">Company</span><input class="in" name="company" autocomplete="off" placeholder="Optional"></label>
           <label class="f"><span class="lbl">Came in through</span><select class="in" name="source">
-            <option value="form">Website form</option><option value="call">Call or meeting notes</option><option value="email">Email</option>
-            <option value="whatsapp">WhatsApp</option><option value="manual">Entered by team</option></select></label>
+            <option value="manual">Entered by team</option><option value="call">Call or meeting notes</option><option value="email">Email</option>
+            <option value="whatsapp">WhatsApp</option></select></label>
         </div>
         ${canManage ? `<div class="row2 nq-billing">
           <label class="f"><span class="lbl">Client GSTIN</span><input class="in" name="buyerGstin" maxlength="15" placeholder="If registered"></label>
           <label class="f"><span class="lbl">Billing address</span><input class="in" name="billingAddress" maxlength="220" placeholder="Address and PIN"></label>
+          ${gstField()}
         </div>` : ''}
         <div data-onboarding></div>
       </details>
@@ -196,19 +197,20 @@ function quotePanel(rc, canManage) {
 }
 
 function estimateRows(p) {
-  const row = (label, value) => `<div class="nq-cost"><span>${esc(label)}</span><b>${value < 0 ? '−' : ''}${inr(Math.abs(value))}</b></div>`;
+  const row = (label, value) => `<div class="nq-cost"><span>${esc(label)}</span><b>${value < 0 ? '−' : ''}${lineAmount(Math.abs(value))}</b></div>`;
   const services = p.lines.filter(line => !line.overhead).reduce((n, line) => n + line.amount, 0);
   return {
     costs: row('Services', services) + p.lines.filter(line => line.overhead).map(line => row(line.description, line.amount)).join('') +
       row('Contingency buffer', p.contingency) + (p.rush ? row('Rush delivery', p.rush) : ''),
-    totals: (p.discount ? row(p.discountLabel || 'Discount', -p.discount) : '') + row('Subtotal', p.subtotal) + row(`GST ${p.gstPercent}%`, p.gst),
+    totals: (p.discount ? row(p.discountLabel || 'Discount', -p.discount) : '') + row('Subtotal', p.subtotal) +
+      taxRows(p).map(tax => row(tax.label, tax.amount)).join(''),
   };
 }
 
 export function newQuote(view, { rateCard: rc, history, canManage = true, setRateCard }) {
   view.innerHTML = `<form id="nq" class="nq-workspace" novalidate>
     <div class="head nq-head">
-      <div><h1>New quote</h1><a class="nq-enquiry" href="/enquiry.html" target="_blank" rel="noopener">Client enquiry form ${I.ext}</a></div>
+      <h1>New quote</h1>
       <div class="seg" role="group" aria-label="How to build the scope">
         <button type="button" data-mode="catalog">${I.list}Service catalog</button>
         <button type="button" data-mode="message">${I.message}Client message</button>
@@ -668,6 +670,7 @@ export function newQuote(view, { rateCard: rc, history, canManage = true, setRat
         const p = await api(canManage ? '/api/price' : '/api/staff/price', { method: 'POST', body: {
           ...quoteLines(), complexity: form.complexity.value, urgency: form.urgency.value,
           returning: form.returning.checked, adjustment: chosenDiscount(form),
+          gstMode: field('gstMode')?.value,
         } });
         if (version !== revision || !form.isConnected) return;
         const rows = new Map(p.lines.filter(line => !line.overhead).map(line => [line.id, line]));
@@ -726,7 +729,7 @@ export function newQuote(view, { rateCard: rc, history, canManage = true, setRat
       renderResults();
       showShortcuts();
       syncCart();
-    } else if (['discountValue', 'discountKind', 'returning', 'urgency'].includes(t.name)) queueEstimate();
+    } else if (['discountValue', 'discountKind', 'returning', 'urgency', 'gstMode'].includes(t.name)) queueEstimate();
   });
   renderResults();
   syncCart();
@@ -771,7 +774,7 @@ export function newQuote(view, { rateCard: rc, history, canManage = true, setRat
       remember('lookup', undefined);
       remember('clientOpen', undefined);
       await remember('draft', undefined);
-      toast(q.status === 'sent' ? q.delivery?.error || `${q.number} sent to ${q.client.email}` : `${q.number} drafted and waiting for review`);
+      toast(q.status === 'sent' ? mailStatus(q.number, q.delivery) : `${q.number} drafted and waiting for review`);
       location.hash = `quote-${q.id}`;
     } catch (ex) {
       if (!form.isConnected) return;

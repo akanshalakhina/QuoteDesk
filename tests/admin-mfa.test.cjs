@@ -25,6 +25,7 @@ Object.assign(process.env, {
 });
 const sendLocal = global.fetch;
 const messages = [];
+const keys = [];
 const responses = [];
 let provider;
 let jar;
@@ -44,11 +45,14 @@ global.fetch = async (url, opts) => {
   if (String(url) !== 'https://api.resend.com/emails') throw new Error('No external connections allowed');
   const payload = JSON.parse(opts.body);
   messages.push(payload);
+  keys.push(opts.headers['Idempotency-Key']);
   if (provider === 'unavailable') throw new Error('Mail delivery unavailable');
   if (provider === 'refused') return Response.json({ message: mailKey }, { status: 403 });
   if (provider === 'incomplete') return Response.json({});
   return Response.json({ id: random() });
 };
+const fixture = require('./owner-fixture.cjs');
+const identity = fixture.install(admin);
 const db = require('../backend/src/db');
 const mfa = require('../backend/src/admin-mfa');
 const sec = require('../backend/src/security');
@@ -67,11 +71,13 @@ beforeEach(() => {
   for (const key of ['VERCEL', 'VERCEL_ENV', 'VERCEL_TARGET_ENV']) delete process.env[key];
   delete process.env.ADMIN_EMAIL_OTP_ENABLED;
   Object.assign(process.env, {
-    NODE_ENV: 'production',
+    NODE_ENV: 'production', ADMIN_EMAIL_OTP_ENABLED: 'true',
     RESEND_API_KEY: mailKey, EMAIL_FROM: sender,
   });
   // Advance past every fixture quota between independent user journeys.
   advance(16 * 60000);
+  delete process.env.CRON_SECRET;
+  keys.length = 0;
   messages.length = 0;
   responses.length = 0;
   provider = 'accepted';
@@ -119,22 +125,28 @@ async function request(route, body, expected = 200, method = 'POST') {
   assert.equal(response.headers.get('cache-control'), 'no-store');
   return data;
 }
-const login = (expected = 200, options = {}) => request('/api/auth/direct/login', { email: admin, password, ...options }, expected);
+const nextApp = () => {
+  advance(31000);
+  return fixture.appCode();
+};
+const login = (expected = 200, options = {}) => request('/api/auth/login', { password, appCode: nextApp(), ...options }, expected);
+const getStatus = () => request('/api/team/me', undefined, 200, 'GET');
 const adminView = () => request('/api/admin/settings', undefined, 200, 'GET');
 async function enterAdmin() {
-  const start = await login();
+  assert.equal((await identity.google(request)).workspace, 'owner');
+  const start = await fixture.enroll(request, password);
   assert.deepEqual(Object.keys(start).sort(), ['expiresInSeconds', 'step']);
   assert.equal(start.step, 'email-otp');
   assert.equal(start.expiresInSeconds, 300);
   assert.equal(jar.has('qd_session'), false);
-  const done = await request('/api/auth/direct/email-otp', { code: readCode() });
+  const done = await request('/api/auth/email-otp', { code: readCode() });
   assert.equal(done.ok, true);
   assert.equal(jar.has('qd_mfa_login'), false);
   assert.equal(jar.has('qd_session'), true);
 }
 async function registerCode() {
   const { verifier, display } = await generateRecovery();
-  const input = { current: password, verifier };
+  const input = { current: password, verifier, appCode: nextApp() };
   const path = '/api/admin/recovery-code';
   assert.equal((await request(path, input)).step, 'email-otp');
   const done = await request(path, { ...input, code: readCode() });
@@ -165,99 +177,106 @@ test('production and unknown environments use email codes unless the owner expli
   assert.equal(mfa.policy().enabled, true);
 });
 
-test('only an explicit non-production opt-out permits password-only sign-in', async () => {
-  for (const environment of ['development', 'staging', 'test']) {
-    process.env.NODE_ENV = environment;
-    delete process.env.ADMIN_EMAIL_OTP_ENABLED;
-    assert.equal(mfa.policy().enabled, true);
-    process.env.ADMIN_EMAIL_OTP_ENABLED = 'unknown';
-    assert.equal(mfa.policy().enabled, true);
-    process.env.ADMIN_EMAIL_OTP_ENABLED = 'false';
-    assert.equal(mfa.policy().enabled, false);
-  }
-  process.env.VERCEL_ENV = 'preview';
-  assert.equal(mfa.policy().enabled, false);
-  delete process.env.VERCEL_ENV;
-  delete process.env.RESEND_API_KEY;
-  assert.equal((await login()).ok, true);
-  assert.equal((await adminView()).security.emailOtp, false);
-  assert.equal(messages.length, 0);
-  // Turning email codes back on ends sessions that signed in with a password only.
+test('a fresh owner verifies Google, links the authenticator, then chooses a password', async () => {
   delete process.env.ADMIN_EMAIL_OTP_ENABLED;
-  process.env.NODE_ENV = 'production';
-  const me = await request('/api/team/me', undefined, 200, 'GET');
-  assert.equal(me.admin, false);
+  assert.equal((await identity.google(request)).workspace, 'owner');
+  assert.equal((await getStatus()).ownerAccess.step, 'enroll');
+  await request('/api/admin/reminders', undefined, 403, 'GET');
+  await request('/api/auth/direct/login', {}, 404);
+  const setup = await request('/api/auth/setup', { action: 'start' });
+  assert.equal(setup.step, 'verify');
+  assert.ok(setup.image.startsWith('data:image/png;base64,'));
+  assert.equal(Object.hasOwn(setup, 'encrypted'), false);
+  await request('/api/auth/setup', { action: 'finish', next: password }, 403);
+  assert.ok(!db.load().admin);
+  const result = await request('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() });
+  assert.equal(result.step, 'password');
+  assert.equal((await getStatus()).ownerAccess.step, 'password');
+  assert.equal(jar.has('qd_session'), false);
+  await request('/api/auth/setup', { action: 'finish', next: 'short' }, 400);
+  assert.equal((await request('/api/auth/setup', { action: 'finish', next: password })).ok, true);
+  assert.equal((await adminView()).security.email, admin);
+  assert.equal((await adminView()).security.authenticator, true);
+  assert.equal(mailRequests().length, 0);
+  assert.ok(!db.load().teamSessions.some(row => row.setup));
+  await request('/api/auth/logout', {});
+  assert.equal((await getStatus()).ownerAccess.step, 'login');
+  await request('/api/auth/login', { password }, 401);
+  assert.equal((await login()).ok, true);
 });
 
-test('correct credentials in production wait for a confirmed email; wrong credentials do not send mail', async () => {
+test('a setup expires after five minutes and cannot follow a different Google session', async () => {
+  await identity.google(request);
+  await request('/api/auth/setup', { action: 'start' });
+  const first = jar;
+  jar = new Map();
+  await identity.google(request);
+  await request('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() }, 409);
+  jar = first;
+  advance(300001);
+  await request('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() }, 409);
+  assert.ok(!db.load().admin);
+});
+
+test('a workspace with a saved password and email verification must confirm both before linking', async () => {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(password, salt, 64);
+  const saved = `scrypt$${salt.toString('base64')}$${hash.toString('base64')}`;
+  db.load().admin = { email: 'original@fixture.invalid', passHash: saved, createdAt: new Date().toISOString() };
+  db.save();
+  await identity.google(request);
+  await request('/api/auth/setup', { action: 'start' }, 403);
+  assert.equal((await getStatus()).ownerAccess.step, 'login');
+  assert.equal((await request('/api/auth/login', { password })).step, 'email-otp');
+  assert.deepEqual(mailRequests().at(-1).to, ['original@fixture.invalid']);
+  const verify = await request('/api/auth/email-otp', { code: readCode() });
+  assert.equal(verify.step, 'verify');
+  assert.equal(db.load().sessions.length, 0);
+  assert.equal((await request('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() })).ok, true);
+  assert.equal(db.load().admin.email, admin);
+  assert.ok(db.load().admin.passHash === saved);
+  assert.equal((await getStatus()).admin, true);
+});
+
+test('extra email verification waits for confirmation, including on an existing owner sign-in', async () => {
+  await enterAdmin();
+  await request('/api/auth/logout', {});
+  advance(61000);
   await login(401, { password: random() });
-  assert.equal(messages.length, 0);
-  await enterAdmin();
-  const settings = (await adminView()).security;
-  assert.ok(settings.mandatory && settings.emailOtp && settings.mailReady);
-  assert.equal(settings.recoverySet, false);
+  assert.equal((await login()).step, 'email-otp');
+  assert.equal(db.load().sessions.length, 0);
+  assert.equal((await request('/api/auth/email-otp', { code: readCode() })).ok, true);
   assert.equal(db.load().sessions.length, 1);
-  assert.equal(db.load().sessions[0].factor, 'email');
 });
 
-test('the deployment owner can move a saved administrator to a new mailbox once', async () => {
-  await enterAdmin();
-  const moved = 'new.owner@fixture.invalid';
-  const movedPassword = random() + 'Q9';
-  Object.assign(process.env, { ADMIN_RESET_FROM: admin, ADMIN_EMAIL: moved, ADMIN_PASSWORD: movedPassword });
-  try {
-    jar = new Map();
-    await request('/api/auth/direct/login', { email: moved, password: random() }, 401);
-    assert.equal(db.load().admin.email, admin, 'A wrong deployment password must not move the account');
-    advance(16 * 60000);
-    const start = await request('/api/auth/direct/login', { email: moved, password: movedPassword });
-    assert.equal(start.step, 'email-otp');
-    assert.deepEqual(mailRequests().at(-1).to, [moved], 'The code goes to the new mailbox');
-    await request('/api/auth/direct/email-otp', { code: readCode() });
-    assert.equal(db.load().admin.email, moved);
-    assert.equal(db.load().sessions.length, 1, 'Earlier administrator sessions end');
-    assert.ok(db.load().audit.some(row => row.type === 'admin_reset'));
-    jar = new Map();
-    await request('/api/auth/direct/login', { email: admin, password }, 401);
-    advance(16 * 60000);
-    assert.equal((await request('/api/auth/direct/login', { email: moved, password: movedPassword })).step, 'email-otp');
-    assert.equal(db.load().audit.filter(row => row.type === 'admin_reset').length, 1, 'The switch runs once');
-  } finally {
-    Object.assign(process.env, { ADMIN_EMAIL: admin, ADMIN_PASSWORD: password });
-    delete process.env.ADMIN_RESET_FROM;
+test('email verification configured without an approved sender cannot complete setup', async () => {
+  await identity.google(request);
+  for (const value of ['', 'invalid']) {
+    process.env.EMAIL_FROM = value;
+    await request('/api/auth/setup', { action: 'start' }, 503);
   }
-});
-
-test('missing key, missing sender or malformed sender blocks admin login', async () => {
+  process.env.EMAIL_FROM = sender;
   delete process.env.RESEND_API_KEY;
-  await login(502);
-  process.env.RESEND_API_KEY = mailKey;
-  delete process.env.EMAIL_FROM;
-  await login(502);
-  process.env.EMAIL_FROM = 'not-an-email';
-  await login(502);
-  assert.equal(jar.size, 0);
-  assert.equal(messages.length, 0);
-  assert.equal(mfa.policy().mailReady, false);
+  await request('/api/auth/setup', { action: 'start' }, 503);
+  assert.equal(mailRequests().length, 0);
   assert.equal(db.load().sessions.length, 0);
 });
 
-test('Resend rejection, incomplete response and network outage do not issue a challenge or session', async () => {
-  for (const mode of ['refused', 'incomplete', 'unavailable']) {
+test('a provider error or a missing receipt never completes an extra email challenge', async () => {
+  await enterAdmin();
+  await request('/api/auth/logout', {});
+  for (const mode of ['unavailable', 'incomplete', 'refused']) {
+    advance(61000);
     provider = mode;
     await login(502);
-    assert.equal(jar.size, 0);
     assert.equal(db.load().sessions.length, 0);
-    advance(61000);
   }
-  assert.equal(fs.existsSync(path.join(scratch, 'outbox')), false);
-  provider = 'accepted';
-  await enterAdmin();
 });
 
 test('a test email is confirmed by the recipient, not by Resend acceptance', async () => {
   Object.assign(process.env, { NODE_ENV: 'staging', ADMIN_EMAIL_OTP_ENABLED: 'false' });
-  await login();
+  await identity.google(request);
+  await fixture.enroll(request, password);
   const route = '/api/admin/test-delivery';
   const start = await request(route, { current: password });
   assert.equal(start.step, 'email-otp');
@@ -274,7 +293,7 @@ test('password change requires current password, fresh code and exact pending ch
   const route = '/api/admin/password';
   await request(route, { current: random(), next }, 400);
   assert.equal(mailRequests().length, 1);
-  const pending = await request(route, { current: password, next });
+  const pending = await request(route, { current: password, next, appCode: nextApp() });
   assert.equal(pending.step, 'email-otp');
   assert.ok(db.load().admin.passHash === before);
   const code = readCode();
@@ -288,36 +307,26 @@ test('password change requires current password, fresh code and exact pending ch
   assert.equal((await adminView()).security.emailOtp, true);
 });
 
-test('admin email changes require confirmation in both inboxes and retire the old recovery credential', async () => {
+test('the verified owner is fixed after setup; the legacy email editor is retired', async () => {
   await enterAdmin();
-  await registerCode();
-  advance(61000);
-  const path = '/api/admin/email';
-  const input = { current: password, next: 'new-owner@fixture.invalid' };
-  assert.equal((await request(path, input)).step, 'email-otp');
-  assert.equal(mailRequests().at(-1).to[0], admin);
-  const pending = await request(path, { ...input, code: readCode() });
-  assert.equal(pending.step, 'new-email-otp');
-  assert.equal(mailRequests().at(-1).to[0], input.next);
-  assert.equal(db.load().admin.email, admin);
-  const done = await request(path, { next: input.next, addressCode: readCode() });
-  assert.ok(done.ok && done.notified);
-  assert.equal(messages.at(-1).to[0], admin);
-  const record = (await adminView()).security;
-  assert.equal(record.email, input.next);
-  assert.equal(record.recoverySet, false);
+  process.env.GOOGLE_OWNER_EMAIL = 'different@fixture.invalid';
+  try {
+    await request('/api/admin/email', {}, 404);
+    await request('/api/admin/authenticator', {}, 404);
+    assert.equal((await adminView()).google.owner, admin);
+  } finally { process.env.GOOGLE_OWNER_EMAIL = admin; }
 });
 
 test('workspace membership and UPI destination wait for separate fresh confirmations', async () => {
   await enterAdmin();
-  const members = { current: password, members: ['staff@fixture.invalid'] };
+  const members = { current: password, appCode: nextApp(), members: ['staff@fixture.invalid'] };
   const staffPath = '/api/admin/google-members';
   assert.equal((await request(staffPath, members, 200, 'PUT')).step, 'email-otp');
   assert.equal((await adminView()).google.members.length, 0);
   const approved = await request(staffPath, { ...members, code: readCode() }, 200, 'PUT');
   assert.equal(approved.google.members.length, 1);
   advance(61000);
-  const payment = { current: password, upiId: 'fixture@bank', qrMinutes: 5 };
+  const payment = { current: password, appCode: nextApp(), upiId: 'fixture@bank', qrMinutes: 5 };
   const payPath = '/api/admin/payment';
   assert.equal((await request(payPath, payment, 200, 'PUT')).step, 'email-otp');
   assert.notEqual((await adminView()).payment.upiId, payment.upiId);
@@ -365,52 +374,224 @@ test('replacement retires the previous code, and the new recovery code expires',
   await request('/api/auth/logout', {});
   await login(401, { backup: first });
   advance(366 * 86400000);
+  await identity.google(request);
   await login(401, { backup: replacement });
   assert.equal(db.load().sessions.length, 0);
   assert.equal(sec.adminSecurity(db.load().admin).recoverySet, false);
 });
 
-// Public RFC 6238 Appendix B test identity, not an account or external device.
-// The SHA-1 vector at 2,000,000,000 seconds ends in 279037.
-test('an opted-in owner pairs an app after recovery and email verification', async t => {
-  process.env.QD_TOTP_KEY = crypto.randomBytes(32).toString('hex');
-  const bytes = crypto.randomBytes;
-  t.mock.method(crypto, 'randomBytes', size => size === 20 ? Buffer.from('12345678901234567890') : bytes(size));
-  clock = 2000000000000 - 65000;
-  await enterAdmin();
-  await registerCode();
-  advance(65000);
-  const path = '/api/admin/authenticator';
-  const challenge = await request(path,{operation:'enroll',current:password});
-  assert.equal(challenge.step, 'email-otp');
-  const setup = await request(path,{operation:'enroll',code:readCode()});
-  assert.ok(setup.image?.startsWith('data:image/png;base64,'));
-  assert.equal((await adminView()).security.authenticator, false);
-  await request(path,{operation:'activate',appCode:'279037'});
-  assert.equal((await adminView()).security.authenticator, true);
-  const saved = db.load();
-  assert.ok(saved.admin.authenticator.encrypted && !saved.sessions[0].enrollment);
-  assert.ok(!JSON.stringify(saved).includes(setup.image));
-  assert.equal(saved.admin.authenticator.used, Math.floor(clock / 30000));
-  await request('/api/auth/logout',{});
-  clock = 20000000000000;
-  // Second published SHA-1 vector, to exercise the complete app + email login.
-  const signin = await login(200, { appCode: '353130' });
-  assert.equal(signin.step,'email-otp');
-  assert.equal((await request('/api/auth/direct/email-otp', { code:readCode() })).ok,true);
-  delete process.env.QD_TOTP_KEY;
+test('authenticator uses the RFC 6238 device and accepts a time step only once', async () => {
+  clock = 2000000000 * 1000;
+  assert.equal(fixture.appCode(), '279037');
+  process.env.ADMIN_EMAIL_OTP_ENABLED = 'false';
+  await identity.google(request);
+  await fixture.enroll(request, password);
+  await request('/api/auth/logout', {});
+  await request('/api/auth/login', { password, appCode: fixture.appCode() }, 401);
+  assert.equal((await login()).ok, true);
 });
 
-test('standalone password guesses are capped per account without locking team sign-in', async () => {
-  clock = 30000000000000;
-  for (let i = 0; i < 10; i++) await request('/api/auth/direct/login', { email: admin, password: random() }, 401);
-  assert.equal(db.load().directFails.count, 10);
-  assert.equal(db.load().loginFails?.count || 0, 0, 'shared account lockout is untouched');
-  advance(16 * 60000);
-  db.load().directFails = { count: 10, at: clock };
-  const blocked = await request('/api/auth/direct/login', { email: admin, password }, 429);
-  assert.match(blocked.error, /Too many wrong attempts/);
-  advance(16 * 60000);
-  assert.equal((await login()).step, 'email-otp');
-  assert.equal(db.load().directFails, undefined);
+// Scheduled GETs use a separate server credential. No browser session is sent.
+async function runCron(secret, expected = 200) {
+  const answer = await sendLocal(origin + '/api/cron/reminders', {
+    headers: secret ? { Authorization: `Bearer ${secret}` } : {},
+  });
+  assert.equal(answer.status, expected);
+  assert.equal(answer.headers.get('cache-control'), 'no-store');
+  return answer.json();
+}
+function receivable(id, total, paid, extra = {}) {
+  return {
+    id, number: 'QT-' + id, invoiceNumber: 'INV-' + id, status: paid === total ? 'paid' : 'accepted',
+    client: { name: 'Customer ' + id, email: id + '@fixture.invalid' },
+    createdAt: new Date().toISOString(), acceptedAt: new Date().toISOString(),
+    extraction: { source: 'catalog', items: [] }, pricing: { total }, paidAmount: paid, payments: paid ? [{ id: 'pay-' + id, amount: paid }] : [], ...extra,
+  };
+}
+const reminderList = () => request('/api/admin/reminders', undefined, 200, 'GET');
+
+test('collection dates use the accepted invoice in India, not delivery or project estimates', () => {
+  const { timing } = require('../backend/src/reminders');
+  const q = receivable('Dates', 100, 50, {
+    acceptedAt: '2026-12-19T19:00:00.000Z', provisional: { dueAt: '2026-12-21' },
+    payments: [{ amount: 50, at: '2026-12-23T20:00:00.000Z' }],
+  });
+  const collection = (when, day = '2026-12-26') => timing(q, { key: 'balance', when }, day);
+  for (const when of ['Net 14', 'Within 14 days of invoice', '14 days after acceptance',
+    'By 3 Jan 2027', 'Due on 03/01/2027', '2027-01-03']) {
+    const row = collection(when);
+    assert.equal(row.dueOn, '2027-01-03', when);
+    assert.equal(row.timing, 'upcoming');
+    assert.equal(row.dateText, 'Collect by 3 Jan 2027');
+    assert.equal(row.followUpOn, null);
+  }
+  assert.equal(collection('On acceptance').dueOn, '2026-12-20');
+  assert.equal(collection('Net 14', '2027-01-03').timing, 'today');
+  assert.equal(collection('Net 14', '2027-01-04').timing, 'overdue');
+  for (const when of ['On go-live', 'Within 14 days of delivery', '31/02/2027', '']) {
+    const row = collection(when);
+    assert.equal(row.dueOn, null);
+    assert.equal(row.timing, 'follow-up');
+    assert.equal(row.followUpOn, '2026-12-31', 'review seven days after the latest receipt');
+    assert.equal(collection(when, '2027-01-05').followUpOn, '2027-01-05');
+  }
+});
+
+test('a half-paid invoice supplies the due date, amount and percentage without manual reminder entry', async () => {
+  await enterAdmin();
+  process.env.CRON_SECRET = random();
+  const acceptedAt = new Date(clock).toISOString();
+  const terms = { milestones: [
+    { key: 'advance', label: 'Advance', pct: 50, when: 'On acceptance' },
+    { key: 'balance', label: 'Balance', pct: 50, when: 'Net 14' },
+  ] };
+  db.load().quotes.push(receivable('Half', 100000, 50000, { acceptedAt, terms }));
+  db.save();
+  const { rows: [row], day, delivery, preview } = await reminderList();
+  assert.deepEqual(delivery.recipients, [admin]);
+  assert.equal(row.dueOn, new Date(Date.parse(day) + 14 * 86400000).toISOString().slice(0, 10));
+  assert.equal(row.amount, 50000);
+  assert.equal(row.balance, 50000);
+  assert.equal(row.remainingPct, 50);
+  assert.equal(row.milestone, 'Balance');
+  assert.match(preview.text, /₹50,000 left of ₹1,00,000 · ₹50,000 received · Half the payment is pending \(50%\)/);
+  assert.ok(preview.text.includes(`${row.dateText} — ₹50,000 (Balance)`));
+  assert.equal(messages.length, 1, 'preview does not send an email');
+  assert.equal((await runCron(process.env.CRON_SECRET)).status, 'accepted');
+  assert.equal(messages.at(-1).text, preview.text);
+  assert.equal(messages.at(-1).subject, preview.subject);
+  assert.deepEqual(messages.at(-1).to, [admin]);
+});
+
+test('a 40/40/20 invoice distinguishes the unpaid half from the next instalment and a review date', async () => {
+  await enterAdmin();
+  const acceptedAt = new Date(clock).toISOString();
+  db.load().quotes.push(receivable('Stages', 100, 50, { acceptedAt }));
+  db.save();
+  const { rows: [row], balance, next, preview } = await reminderList();
+  assert.equal(balance, 50);
+  assert.equal(next, 30);
+  assert.equal(row.dueOn, null);
+  assert.equal(row.timing, 'follow-up');
+  assert.match(preview.text, /Half the payment is pending \(50%\)/);
+  assert.match(preview.text, /Follow up by .* — ₹30 \(Beta\)/);
+  assert.match(preview.text, /Internal follow-up only/);
+  assert.doesNotMatch(preview.text, /Overdue|Collect by|Due today/);
+});
+
+test('open invoices drive the owner list, partial ₹30 balance and one summary per India day', async () => {
+  await enterAdmin();
+  const secret = random();
+  process.env.CRON_SECRET = secret;
+  await runCron('', 401);
+  assert.equal((await runCron(secret)).status, 'empty');
+  db.load().quotes.push(
+    receivable('Part', 100, 70), receivable('Paid', 200, 200),
+    receivable('Waiting', 500, 0, { payRequests: [{ status: 'claimed' }] }),
+    receivable('Open', 300, 0, { payRequests: [{ status: 'open', expiresAt: new Date(clock + 60000).toISOString() }] }),
+    receivable('Draft', 200, 0, { status: 'ready', invoiceNumber: undefined }),
+    receivable('Unissued', 250, 0, { status: 'sent', invoiceNumber: undefined }),
+    receivable('Discarded', 60, 0, { status: 'discarded', invoiceNumber: undefined }),
+  );
+  db.save();
+  const snapshot = JSON.stringify(db.load().quotes);
+  const result = await reminderList();
+  assert.equal(result.rows.length, 3);
+  assert.equal(result.balance, 830);
+  assert.equal(result.checking, 2);
+  const partial = result.rows.find(row => row.id === 'Part');
+  assert.equal(partial.balance, 30);
+  assert.equal(partial.remainingPct, 30);
+  assert.equal(result.next, partial.amount);
+  assert.equal(result.rows.find(row => row.id === 'Waiting').state, 'verify');
+  assert.equal(result.rows.find(row => row.id === 'Open').state, 'progress');
+  for (const row of result.rows.filter(row => row.state !== 'collect')) {
+    assert.equal(row.dueOn, null);
+    assert.equal(row.followUpOn, null);
+    assert.equal(row.timing, 'hold');
+  }
+  assert.equal((await getStatus()).reminderCount, 3);
+  assert.deepEqual(await reminderList(), result);
+  assert.equal(messages.length, 1, 'page reads never dispatch notifications');
+  const jobs = await Promise.all([runCron(secret), runCron(secret)]);
+  assert.deepEqual(jobs.map(job => job.status).sort(), ['accepted', 'already-sent']);
+  assert.equal(messages.length, 2);
+  const report = messages.at(-1);
+  assert.deepEqual(report.to, [admin]);
+  assert.match(report.text, /INV-Part\n₹30 left/);
+  assert.match(report.text, /Verify payment first/);
+  assert.match(report.text, /Payment in progress/);
+  assert.doesNotMatch(report.text, /INV-Paid|Customer Draft|Customer Unissued|Customer Discarded|\?t=|@fixture/);
+  assert.equal(JSON.stringify(db.load().quotes), snapshot);
+  assert.equal((await reminderList()).delivery.last.state, 'accepted');
+  const day = db.load().reminderDigest.day;
+  clock = Date.parse(day + 'T23:59:59.999+05:30');
+  assert.equal((await runCron(secret)).status, 'already-sent');
+  advance(1);
+  assert.equal((await runCron(secret)).status, 'accepted');
+  assert.equal(messages.length, 3);
+});
+
+test('a recorded payment clears the balance immediately; a settled invoice produces no email', async () => {
+  await enterAdmin();
+  process.env.CRON_SECRET = random();
+  db.load().quotes.push(receivable('Remaining', 100, 70, { events: [] }));
+  db.save();
+  assert.equal((await reminderList()).balance, 30);
+  await request('/api/quotes/Remaining/pay', { mode: 'Cash', amount: 30, expectedPaid: 70 });
+  assert.equal((await reminderList()).rows.length, 0);
+  assert.equal((await getStatus()).reminderCount, 0);
+  assert.equal((await runCron(process.env.CRON_SECRET)).status, 'empty');
+  assert.equal(messages.length, 1);
+});
+
+test('unconfirmed daily delivery uses one retry key and never changes the recipient or payload', async () => {
+  await enterAdmin();
+  const secret = random();
+  process.env.CRON_SECRET = secret;
+  db.load().quotes.push(receivable('Hold', 300, 0));
+  db.save();
+  provider = 'unavailable';
+  assert.equal((await runCron(secret, 503)).status, 'unconfirmed');
+  assert.equal((await reminderList()).delivery.last.state, 'unconfirmed');
+  const reserved = keys.at(-1);
+  const recipient = db.load().googleBindings;
+  db.load().googleBindings = [];
+  db.save();
+  assert.equal((await runCron(secret, 503)).status, 'not-configured');
+  db.load().googleBindings = recipient;
+  db.load().quotes.push(receivable('Other', 250, 0));
+  db.save();
+  assert.equal((await runCron(secret, 503)).status, 'changed');
+  db.load().quotes.pop();
+  db.save();
+  provider = 'accepted';
+  assert.equal((await runCron(secret)).status, 'accepted');
+  assert.ok(reserved && keys.at(-1) === reserved);
+  assert.equal(messages.length, 3);
+  assert.deepEqual(messages.at(-1), messages.at(-2));
+});
+
+test('legacy owner receipts prevent another same-day send after upgrade', async () => {
+  await enterAdmin();
+  process.env.CRON_SECRET = random();
+  db.load().quotes.push(receivable('Legacy', 100, 50));
+  const day = (await reminderList()).day;
+  db.load().reminderDigest = { day, state: 'accepted', at: new Date(clock).toISOString(), fingerprint: random() };
+  db.save();
+  assert.equal((await runCron(process.env.CRON_SECRET)).status, 'already-sent');
+  assert.equal(messages.length, 1);
+});
+
+test('a paused owner inbox receives no reminder, even if its role is still active', async () => {
+  await enterAdmin();
+  process.env.CRON_SECRET = random();
+  db.load().quotes.push(receivable('Paused', 100, 50));
+  require('../backend/src/emailcheck').suppress(admin, 'bounce');
+  const { delivery } = await reminderList();
+  assert.deepEqual(delivery.recipients, []);
+  assert.equal(delivery.paused, 1);
+  assert.equal(delivery.status, 'suppressed');
+  assert.equal((await runCron(process.env.CRON_SECRET, 503)).status, 'not-configured');
+  assert.equal(messages.length, 1);
 });

@@ -6,8 +6,8 @@
 
 | Integration | Role and fallback | Verification boundary |
 | --- | --- | --- |
-| Google Identity / optional Auth0 | Owner-approved staff versus personal portal. Standalone admin and explicit MFA are independent. | Hosted HTTPS origin, callback, logout, email delivery and physical device return must be confirmed. |
-| Resend | Transactional mail, inbox intake, bounce and complaint events. A business outbox is separate from short-lived verification messages. | Offline mail fixtures do not prove sender reputation or inbox arrival. |
+| Google Identity / optional Auth0 | Google owner + mandatory authenticator and admin password. Approved staff have separate permissions. Optional Auth0 applies only to personal records. | Check the exact HTTPS origin, Google subject binding, recovery mail and sign-out in isolated staging. |
+| Resend | Transactional mail, owner payment digest, inbox intake, bounce and complaint events. The business outbox is separate from verification and the daily digest. | Provider acceptance and offline fixtures do not prove inbox delivery. |
 | Direct UPI | Merchant QR and reference. No Razorpay account needed to display the QR. Manual bank reconciliation is the default. | A UPI URI, app launch, screenshot, timer and payer report are **not** settlement evidence. Check bank terms and charges directly. |
 | Merchant feed | Optional server-to-server receipt of signed final credits via a bank-specific adapter. | Interface implemented and locally exercised, **not** connected to an acquiring bank. No debit or refund initiation. |
 | Optional Razorpay | Provider-managed fixed-amount, single-use QR, capture notifications, status checks and conditional duplicate refund. | Verify eligibility, charges, webhook and refund policy in provider test mode. Do not enable automatic refunds by assumption. |
@@ -61,9 +61,11 @@ Catalogue and current owner references come first. **Off by default.** For the s
 - The application ignores prices in the generated answer. It filters attributed excerpts for a matching name and unit, an explicit pre-tax marker and a single INR amount. Two distinct qualifying source domains are required for a researched range. No evidence means no suggestion. A lookup date is not a publication date, a guarantee of recency or proof that the vendors are independent. Check the original package, currency, taxes and ongoing fees yourself.
 - The owner checks the source, opens a separate custom-line review and decides whether to add the rate. The app does not save the search excerpts or automatically change a draft. Only local response fixtures were used. Confirm service availability, citation fields, actual costs and policy on an approved test account before enabling it. Disable the feature by removing the opt-in setting.
 
-## Optional authenticator
+## Owner authenticator and scheduled mail
 
-Keep the hosted email factor and recovery procedure available. An operator provisions a separate `QD_TOTP_KEY` consisting of 64 hexadecimal characters, consistently on every instance, from managed secret storage. It protects the enrolled app seed. Back up the key separately, not with the records it protects. Do not change it without a planned re-enrolment and a tested recovery path. An enabled account requires an app code for sign-in and protected changes; ordinary email verification remains a separate confirmation. See the [account guide](sign-in.md).
+Provision `GOOGLE_CLIENT_ID`, the designated `GOOGLE_OWNER_EMAIL` and a separate `QD_TOTP_KEY` of 64 hexadecimal characters. Use a secret manager for the key and preserve it separately from the protected data. A fresh authenticator code is required for owner login and sensitive changes. `ADMIN_EMAIL_OTP_ENABLED=true` adds an inbox step. Do not change keys without a recovery and re-enrollment plan.
+
+For automatic payment summaries, configure `RESEND_API_KEY` and a verified `EMAIL_FROM` once. Standalone Node schedules 09:00 IST automatically, with same-day catch-up. Vercel production uses `GET /api/cron/reminders` at 03:30 UTC and also needs `CRON_SECRET`. Each verified workspace owner and admin gets a separate email based on the same invoices as the dashboard. An uncertain payment is marked for verification, not collection. See the [account guide](sign-in.md#reminders-and-reports).
 
 ## Archive worker contract
 

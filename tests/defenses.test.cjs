@@ -82,22 +82,17 @@ test('shared scope cache projects only reusable catalogue fields and upgrades ol
   assert.ok(!Object.hasOwn(entry.tf, 'samplestudio'));
 });
 
-test('local dashboard and enquiry pages serve the hosted frontend script policy', async () => {
-  for (const page of ['/', '/enquiry.html']) {
-    const response = await transport(origin + page);
-    assert.equal(response.status, 200);
-    const policy = response.headers.get('content-security-policy');
-    if (page === '/') assert.match(policy, /script-src 'self' https:\/\/accounts.google.com\/gsi\/client;/);
-    else {
-      // The public form never loads Google sign-in: no third-party script, no inline styles.
-      assert.match(policy, /script-src 'self';/);
-      assert.match(policy, /style-src 'self';/);
-      assert.doesNotMatch(policy, /unsafe-inline|accounts\.google\.com/);
-    }
-    assert.match(policy, /script-src-attr 'none'/);
-    assert.match(policy, /object-src 'none'/);
-    await response.text();
-  }
+test('the dashboard serves the hosted policy and the customer form is retired', async () => {
+  const response = await transport(origin + '/');
+  assert.equal(response.status, 200);
+  const policy = response.headers.get('content-security-policy');
+  assert.match(policy, /script-src 'self' https:\/\/accounts.google.com\/gsi\/client;/);
+  assert.match(policy, /script-src-attr 'none'/);
+  assert.match(policy, /object-src 'none'/);
+  await response.text();
+  const removed = await transport(origin + '/enquiry.html');
+  assert.equal(removed.status, 404);
+  await removed.text();
 });
 
 test('missing static files return a typed, headered 404', async () => {
@@ -139,8 +134,8 @@ test('API accepts supported structured fields and rejects wrong types without pa
   for (const value of [{ name: ['a'] }, { items: [null] }, { catalog: 'none' }, { amount: Infinity }]) {
     assert.throws(() => security.sanitize(value), { code: 400 });
   }
-  await post('/api/public/enquiry', { name: { first: 'A' } }, 400);
-  await post('/api/public/enquiry', { website: 'fixture' }, 400, { 'Content-Type': 'text/plain' });
+  await post('/api/public/scope', { name: { first: 'A' } }, 400, { 'X-Requested-With': 'quotedesk' });
+  await post('/api/public/scope', { text: 'fixture' }, 400, { 'Content-Type': 'text/plain', 'X-Requested-With': 'quotedesk' });
   assert.equal(db.load().quotes.length, 0);
 });
 
@@ -164,6 +159,52 @@ test('selected and full CSV exports preserve the same client text, including Uni
     assert.equal(security.csvCell(value), expected);
     assert.equal(csvField(value), expected.startsWith('"') ? expected : `"${expected}"`);
   }
+});
+
+test('owner exports use distinct payment rows, safe text, and no private fields', async () => {
+  const reports = require('../backend/src/exports');
+  const payment = { quoteId: 'Fixture', at: '2026-02-22T12:34:56Z', type: 'payment', number: 'Q-11',
+    invoice: 'INV-01', client: '+91 Studio', company: 'Studio "A", Pune', text: 'UPI', ref: '00001', amount: 30, token: 'not exported' };
+  const rows = reports.identify('history', [payment, { ...payment }]);
+  const keys = rows.map(r => r.exportKey);
+  assert.notEqual(keys[0], keys[1]);
+  const data = { kind: 'history', format: 'csv', keys };
+  const chosen = reports.prepare(reports.validate(data), rows);
+  const csv = (await reports.encode(chosen)).toString();
+  assert.ok(csv.startsWith('\uFEFF"Time (ISO)"'));
+  assert.equal(csv.split('\r\n').length, 3);
+  assert.ok(csv.includes(`"'+91 Studio","Studio ""A"", Pune","UPI","00001","30"`));
+  assert.doesNotMatch(csv, /not exported|exportKey/);
+  assert.throws(() => reports.validate({ ...data, keys: [keys[0], keys[0]] }), { code: 400 });
+  assert.throws(() => reports.validate({ ...data, keys: [] }), { code: 400 });
+  assert.throws(() => reports.validate({ ...data, format: 'doc' }), { code: 400 });
+  assert.throws(() => reports.validate({ ...data, format: 'pdf', keys: Array(1001).fill(keys[0]) }), { code: 413 });
+});
+
+test('reminders export a real workbook and paginated report without requesting another pending payment', async () => {
+  const reports = require('../backend/src/exports');
+  const records = Array.from({ length: 24 }, (_, i) => ({
+    id: `Sample${i}`, invoice: `INV-${i}`, client: 'पुणे Design', company: 'Café & Studio', issued: '2026-07-30T10:00:00Z',
+    total: 100, paid: 70, balance: 30, remainingPct: 30, milestone: 'Delivery', when: 'After handover',
+    state: i === 0 ? 'verify' : 'collect', amount: 30,
+  }));
+  const keys = reports.identify('reminders', records).map(row => row.exportKey);
+  async function file(format) {
+    const input = reports.validate({ kind: 'reminders', keys, format });
+    return reports.encode(reports.prepare(input, records));
+  }
+  const data = JSON.parse(await file('json'));
+  assert.equal(data[0].nextINR, null);
+  assert.equal(data[0].balanceINR, 30);
+  assert.equal(data[1].nextINR, 30);
+  assert.equal(data[1].client, records[1].client);
+  const pdf = (await file('pdf')).toString('latin1');
+  assert.match(pdf, /^%PDF-/);
+  assert.match(pdf, /%%EOF\s*$/);
+  assert.ok(pdf.match(/\/Type \/Page\b/g).length >= 2);
+  const book = await file('xlsx');
+  assert.equal(book.subarray(0, 2).toString(), 'PK');
+  assert.ok(book.includes('xl/worksheets/sheet1.xml'));
 });
 
 test('dashboard requests keep catalogue scope and account context without following redirects', async t => {
@@ -191,14 +232,14 @@ test('browser writes require the intended origin and app header, including throu
   await post(route, {}, 403);
   await post(route, {}, 403, { ...app, Origin: 'https://other.fixture.invalid' });
   await post(route, {}, 403, { ...app, 'Sec-Fetch-Site': 'cross-site' });
-  await post('/api/public/enquiry', { website: 'fixture' }, 200);
-  await post('/api/public/enquiry', { website: 'fixture' }, 403, { Origin: 'https://other.fixture.invalid' });
+  await post('/api/public/enquiry', {}, 404, app);
+  await post('/api/public/scope', { text: 'A simple website' }, 403, { ...app, Origin: 'https://other.fixture.invalid' });
 });
 
 test('browser request policy uses a same-origin referrer as fallback and preserves external GET links', () => {
   const req = { canonicalBase: origin, method: 'POST' };
   const check = headers => urls.browserWrite({ ...req, headers }, false);
-  assert.equal(check({ referer: origin + '/enquiry.html' }), true);
+  assert.equal(check({ referer: origin + '/#new' }), true);
   assert.equal(check({ referer: 'https://other.fixture.invalid/' }), false);
   assert.equal(check({ origin: 'null' }), false);
   assert.equal(urls.browserWrite({ ...req, method: 'GET', headers: { 'sec-fetch-site': 'cross-site' } }, false), true);

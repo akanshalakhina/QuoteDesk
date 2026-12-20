@@ -15,11 +15,10 @@ for (const key of Object.keys(process.env)) {
   }
 }
 const scratch = fs.mkdtempSync(path.join(__dirname, '..', '.audit-test-authorization-'));
-const credentials = { email: 'owner@fixture.invalid', password: crypto.randomBytes(32).toString('hex') };
+const credentials = { email: 'owner@fixture.invalid', password: crypto.randomBytes(32).toString('hex') + 'A1' };
 Object.assign(process.env, {
   DATA_DIR: scratch, NODE_ENV: 'test', ADMIN_EMAIL_OTP_ENABLED: 'false',
-  ADMIN_EMAIL: credentials.email, ADMIN_PASSWORD: credentials.password,
-  GOOGLE_CLIENT_ID: 'fixture.apps.googleusercontent.com', GOOGLE_OWNER_EMAIL: 'staff-fixture@gmail.com',
+  GOOGLE_CLIENT_ID: 'fixture.apps.googleusercontent.com', GOOGLE_OWNER_EMAIL: credentials.email,
 });
 const transport = global.fetch;
 const resolveMx = dns.resolveMx;
@@ -29,11 +28,20 @@ global.fetch = async url => {
   return Response.json({ keys: [{ ...keys.publicKey.export({ format: 'jwk' }), kid: 'test', alg: 'RS256' }] });
 };
 dns.resolveMx = async () => [{ exchange: 'mx.fixture.invalid', priority: 1 }];
+const fixture = require('./owner-fixture.cjs');
+fixture.testDevice();
+const accounts = require('../backend/src/accounts');
 const db = require('../backend/src/db');
 const { match } = require('../backend/src/authorization');
 const server = http.createServer(require('../backend/server'));
 const guest = new Map();
-const admin = new Map();
+let admin;
+const realNow = Date.now;
+let clock = realNow();
+const nextApp = () => {
+  clock += 31000;
+  return fixture.appCode(clock);
+};
 let origin, customer, staff, quote;
 
 async function request(browser, method, route, expected = 200, body = {}, headers = {}) {
@@ -61,7 +69,7 @@ async function google(email, subject = 'fixture-' + email) {
   const browser = new Map();
   const challenge = await request(browser, 'POST', '/api/team/google/start');
   const { SignJWT } = await import('jose');
-  const token = await new SignJWT({ email, email_verified: true, nonce: challenge.nonce })
+  const token = await new SignJWT({ email, hd: 'fixture.invalid', email_verified: true, nonce: challenge.nonce })
     .setProtectedHeader({ alg: 'RS256', kid: 'test' }).setIssuedAt().setExpirationTime('5m')
     .setSubject(subject).setIssuer('https://accounts.google.com')
     .setAudience(challenge.clientId).sign(keys.privateKey);
@@ -69,22 +77,38 @@ async function google(email, subject = 'fixture-' + email) {
   return browser;
 }
 
+// Historical links predate removal of customer submissions. Only test data
+// receives this immutable association; new owner entries have no portal key.
+async function historical(email, fields, subject = 'fixture-' + email) {
+  const saved = await request(admin, 'POST', '/api/inquiries', 201, { ...fields, email });
+  const record = db.load().quotes.find(row => row.number === saved.number);
+  record.accountKey = accounts.accountKey({ iss: 'https://accounts.google.com', sub: subject });
+  db.save();
+  return record;
+}
+
 before(async () => {
+  Date.now = () => clock;
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
   process.env.PUBLIC_URL = origin;
-  await request(admin, 'POST', '/api/auth/direct/login', 200, credentials);
-  staff = await google(process.env.GOOGLE_OWNER_EMAIL);
-  customer = await google('customer@fixture.invalid');
-  const created = await request(customer, 'POST', '/api/account/enquiries', 201, {
-    name: 'Portal customer', serviceId: 'web_pages', units: 1,
+  admin = await google(credentials.email);
+  const post = (url, body) => request(admin, 'POST', url, 200, body);
+  assert.equal((await fixture.enroll(post, credentials.password)).ok, true);
+  const member = 'staff-fixture@gmail.com';
+  await request(admin, 'PUT', '/api/admin/google-members', 200, {
+    current: credentials.password, appCode: nextApp(), members: [member],
+    profiles: [{ email: member, scope: 'own', canSeeInvoices: true, canDraft: true }],
   });
-  quote = db.load().quotes.find(row => row.number === created.number);
+  staff = await google(member);
+  customer = await google('customer@fixture.invalid');
+  quote = await historical('customer@fixture.invalid', { name: 'Portal customer', serviceId: 'web_pages', units: 1 });
   assert.ok(quote?.accountKey);
 });
 
 after(async () => {
+  Date.now = realNow;
   server.closeAllConnections();
   await new Promise(done => server.close(done));
   global.fetch = transport;
@@ -133,7 +157,7 @@ test('a portal tab detects a new sign-in even when the display email is unchange
   const oldView = { 'X-QuoteDesk-View': first.portalView };
   await request(next, 'GET', '/api/account/enquiries', 401, {}, oldView);
   const count = db.load().quotes.length;
-  await request(next, 'POST', '/api/account/enquiries', 401, { name: 'Unsent draft' }, oldView);
+  await request(next, 'POST', '/api/account/enquiries', 404, { name: 'Unsent draft' }, oldView);
   assert.equal(db.load().quotes.length, count);
   const rows = await request(next, 'GET', '/api/account/enquiries', 200, {}, {
     'X-QuoteDesk-View': current.portalView,
@@ -142,7 +166,7 @@ test('a portal tab detects a new sign-in even when the display email is unchange
 });
 
 test('a customer draft keeps its verified recipient and hides unpublished amounts', async () => {
-  const { number } = await request(customer, 'POST', '/api/account/enquiries', 201, {
+  const { number } = await historical('customer@fixture.invalid', {
     name: 'Review customer', text: 'A custom bespoke service for an unusual workflow',
   });
   const draft = db.load().quotes.find(row => row.number === number);
@@ -160,9 +184,8 @@ test('customers sharing an email keep separate quotes, invoices and payment summ
   const second = await google(email, 'billing-second');
   const portal = '/api/account/enquiries';
   const list = browser => request(browser, 'GET', portal);
-  const submit = (browser, name, units) => request(browser, 'POST', portal, 201, {
-    name, serviceId: 'web_pages', units,
-  });
+  const submit = (browser, name, units) => historical(email, { name, serviceId: 'web_pages', units },
+    browser === first ? 'billing-first' : 'billing-second');
   const a = await submit(first, 'First customer', 1);
   const b = await submit(second, 'Second customer', 2);
   // A separately entered quote for the same mailbox belongs to neither portal.
@@ -217,13 +240,19 @@ test('public document, acceptance and payment operations have separate method ru
   assert.equal(match('GET', root + `pay/${id}/check`), null);
 });
 
-test('staff can read the workspace without receiving client link tokens or ownership keys', async () => {
-  for (const path of ['stats', 'history', 'ratecard', 'templates', 'auth/me', `quotes/${quote.id}/invoice`]) {
+test('staff can read their own submissions without client link tokens or ownership keys', async () => {
+  const own = await request(staff, 'POST', '/api/staff/drafts', 201, {
+    name: 'Member submission', mode: 'catalog', items: [{ id: 'web_pages', qty: 1 }],
+  });
+  await request(staff, 'GET', `/api/quotes/${quote.id}`, 404);
+  await request(staff, 'GET', `/api/quotes/${quote.id}/invoice`, 404);
+  for (const path of ['stats', 'history', 'ratecard', 'templates', 'auth/me', `quotes/${own.id}/invoice`]) {
     await request(staff, 'GET', '/api/' + path);
   }
   const rows = await request(staff, 'GET', '/api/quotes');
-  const detail = await request(staff, 'GET', `/api/quotes/${quote.id}`);
-  assert.equal(detail.number, quote.number);
+  const detail = await request(staff, 'GET', `/api/quotes/${own.id}`);
+  assert.equal(detail.number, own.number);
+  assert.deepEqual(rows.map(row => row.id), [own.id]);
   for (const record of [...rows, detail]) {
     assert.ok(!Object.hasOwn(record, 'token'));
     assert.ok(!Object.hasOwn(record, 'accountKey'));
@@ -234,14 +263,14 @@ test('exports, configuration, AI, pricing and workspace changes require an admin
   const settings = structuredClone(db.load().settings);
   const rates = db.getRateCard();
   for (const browser of [staff, customer]) {
-    for (const path of ['admin/settings', 'admin/starters', 'admin/archives', 'history.csv']) {
+    for (const path of ['admin/settings', 'admin/reminders', 'admin/starters', 'admin/archives', 'history.csv']) {
       await request(browser, 'GET', '/api/' + path, 403);
     }
     for (const path of ['admin/company', 'admin/google-members', 'admin/payment', 'ratecard']) {
       await request(browser, 'PUT', '/api/' + path, 403);
     }
     for (const path of [
-      'admin/ai/catalog-suggestions', 'admin/backup', 'admin/archives', 'admin/archives/download', 'admin/mail/retry', 'admin/email', 'admin/logout-all', 'admin/password',
+      'admin/export', 'admin/ai/catalog-suggestions', 'admin/backup', 'admin/archives', 'admin/archives/download', 'admin/mail/retry', 'admin/logout-all', 'admin/password',
       'admin/recovery-code', 'admin/templates', 'admin/test-delivery', 'price', 'inquiries',
     ]) await request(browser, 'POST', '/api/' + path, 403);
   }
@@ -263,7 +292,7 @@ test('all quote and payment changes are checked before business processing', asy
   assert.deepEqual(db.load().quotes, before);
 });
 
-test('standalone administration permits business operations, not a portal or staff identity', async () => {
+test('verified Google owner administration permits business operations, not a portal or staff identity', async () => {
   await request(admin, 'GET', '/api/admin/settings');
   await request(admin, 'GET', '/api/history.csv');
   const draft = await request(admin, 'POST', '/api/inquiries', 201, {
@@ -273,40 +302,64 @@ test('standalone administration permits business operations, not a portal or sta
   await request(admin, 'GET', '/api/account/enquiries', 403);
   await request(admin, 'POST', '/api/auth/login', 403);
   await request(customer, 'POST', '/api/auth/login', 403);
-  await request(staff, 'POST', '/api/auth/direct/login', 400);
+  await request(staff, 'POST', '/api/auth/direct/login', 404);
+  await request(staff, 'POST', '/api/auth/login', 403);
 });
 
-test('ending elevation restores read-only access on the same staff sign-in', async () => {
+test('reports use current owner records, preserve ordering, and reject a changed selection', async () => {
+  const report = (keys, status) => request(admin, 'POST', '/api/admin/export', status, { kind: 'quotes', format: 'json', keys });
+  const draft = await request(admin, 'POST', '/api/inquiries', 201, {
+    name: 'Selected report row', mode: 'catalog', items: [{ id: 'web_pages', qty: 1 }], autoSend: false,
+  });
+  const rows = await request(admin, 'GET', '/api/quotes');
+  const chosen = rows.find(r => r.id === draft.id);
+  const first = rows.find(r => r.id !== draft.id);
+  const keys = [first.exportKey, chosen.exportKey];
+  const result = await report(keys, 200);
+  assert.deepEqual(result.map(r => r.quote), [first.number, chosen.number]);
+  assert.equal(result[1].quotedINR, draft.pricing.total);
+  assert.equal(result[1].balanceINR, null);
+  assert.deepEqual(Object.keys(result[1]), ['quote','invoice','client','company','status','created','quotedINR','receivedINR','balanceINR']);
+  await request(admin, 'POST', `/api/quotes/${draft.id}/discard`);
+  assert.match((await report(keys, 409)).error, /changed/i);
+});
+
+test('ending elevation locks business data on the same owner sign-in', async () => {
   const browser = await google(process.env.GOOGLE_OWNER_EMAIL);
-  await request(browser, 'POST', '/api/auth/login', 200, credentials);
+  await request(browser, 'POST', '/api/auth/login', 200, { password: credentials.password, appCode: nextApp() });
   await request(browser, 'GET', '/api/history.csv');
   await request(browser, 'POST', '/api/auth/logout');
   // A tab still displaying the old role cannot renew that elevation.
   await request(browser, 'POST', '/api/session/activity', 401, { role: 'admin' });
-  await request(browser, 'GET', '/api/history');
+  await request(browser, 'GET', '/api/history', 403);
   await request(browser, 'GET', '/api/history.csv', 403);
-  assert.equal((await request(browser, 'GET', '/api/team/me')).session.role, 'team');
+  assert.equal((await request(browser, 'GET', '/api/team/me')).session.role, 'owner');
 });
 
-test('admin inactivity drops privileges while the underlying staff session is active', async t => {
+test('admin inactivity drops privileges while the Google owner session is active', async t => {
   const browser = await google(process.env.GOOGLE_OWNER_EMAIL);
-  await request(browser, 'POST', '/api/auth/login', 200, credentials);
+  await request(browser, 'POST', '/api/auth/login', 200, { password: credentials.password, appCode: nextApp() });
   const later = Date.now() + 31 * 60000;
   t.mock.method(Date, 'now', () => later);
   await request(browser, 'GET', '/api/admin/settings', 403);
-  await request(browser, 'GET', '/api/quotes');
+  await request(browser, 'GET', '/api/quotes', 403);
   assert.equal((await request(browser, 'GET', '/api/team/me')).admin, false);
 });
 
-test('removing staff approval ends both shared access and its bound elevation', async () => {
+test('new staff default to own records only, and removal ends access', async () => {
   const member = 'temporary-staff-fixture@gmail.com';
   const update = members => request(admin, 'PUT', '/api/admin/google-members', 200, {
-    current: credentials.password, members,
+    current: credentials.password, appCode: nextApp(), members,
   });
   await update([member]);
   const browser = await google(member);
-  await request(browser, 'POST', '/api/auth/login', 200, credentials);
-  await request(browser, 'GET', '/api/admin/settings');
+  const info = await request(browser, 'GET', '/api/team/me');
+  assert.equal(info.scope, 'own');
+  assert.equal(info.canSeeInvoices, false);
+  assert.equal(info.canDraft, false);
+  assert.deepEqual(await request(browser, 'GET', '/api/quotes'), []);
+  await request(browser, 'POST', '/api/auth/login', 403);
+  await request(browser, 'GET', '/api/admin/settings', 403);
   await update([]);
   await request(browser, 'GET', '/api/admin/settings', 403);
   await request(browser, 'GET', '/api/history', 403);
@@ -316,7 +369,7 @@ test('removing staff approval ends both shared access and its bound elevation', 
 test('an owner delegates own-only draft preparation and sees its activity', async () => {
   const email = 'drafter-fixture@gmail.com';
   const update = (scope, canDraft) => request(admin, 'PUT', '/api/admin/google-members', 200, {
-    current: credentials.password, members: [email], profiles: [{ email, scope, canDraft }],
+    current: credentials.password, appCode: nextApp(), members: [email], profiles: [{ email, scope, canDraft }],
   });
   const settings = await update('own', true);
   const person = await google(email);
@@ -335,8 +388,8 @@ test('an owner delegates own-only draft preparation and sees its activity', asyn
   const item = log.rows.find(r => r.record === draft.number);
   assert.ok(item.actor.includes(settings.google.profiles[0].id.slice(0, 8)));
   assert.ok(!JSON.stringify(item).includes(email));
-  await update('workspace', false);
+  await update('own', false);
   assert.equal((await request(person, 'GET', '/api/team/me')).canDraft, false);
-  assert.ok((await request(person, 'GET', '/api/stats')).total > 1);
-  await request(admin, 'PUT', '/api/admin/google-members', 200, { current: credentials.password, members: [] });
+  assert.equal((await request(person, 'GET', '/api/stats')).total, 1);
+  await request(admin, 'PUT', '/api/admin/google-members', 200, { current: credentials.password, appCode: nextApp(), members: [] });
 });

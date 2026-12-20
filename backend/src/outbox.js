@@ -99,7 +99,7 @@ function cancelRecipient(to) {
 
 async function submit(job, message) {
   if (mode === 'outbox') {
-    const dir = path.join(db.DATA_DIR, 'outbox');
+    const dir = path.join(db.DATA_DIR, 'outbox', db.isPrimary() ? '' : db.workspaceId());
     fs.mkdirSync(dir, { recursive: true });
     const file = `${job.key}.html`;
     const target = path.join(dir, file);
@@ -122,7 +122,8 @@ async function submit(job, message) {
   }
   const result = await response.json();
   if (typeof result?.id !== 'string' || !result.id.trim()) throw issue('No delivery receipt.', 502);
-  return { channel: 'email (Resend)', id: result.id };
+  const preview = process.env.NODE_ENV === 'test' && process.env.QD_DEMO_MAIL === 'preview';
+  return { channel: preview ? 'demo preview' : 'email (Resend)', id: result.id };
 }
 
 async function dispatch(job) {

@@ -47,6 +47,8 @@ export async function quotes(view, ctx) {
   const { quotes: all, top, staticSite } = await api('/api/quotes?view=shortcuts');
   if (!location.hash.startsWith('#quotes')) return;
   const active = FILTERS.find((f) => f[0] === sub) || FILTERS[0];
+  const discarded = active[0] === 'discarded';
+  const universe = all.filter(q => (q.status === 'discarded') === discarded);
 
   view.innerHTML = `
     <div class="head"><div><h1>Quotes</h1><p>Every quotation and tax invoice, newest first.</p></div></div>
@@ -75,9 +77,12 @@ export async function quotes(view, ctx) {
         <td class="c-hide muted">${esc(fmtDate(q.createdAt))}</td>
         <td class="n c-total">${inr(q.pricing.total)}</td></tr>`).join('')}</tbody></table></div>`
       : `<div class="empty">${I.search}<b>${all.length ? 'No quotes match' : 'No quotes yet'}</b><span>${all.length ? 'Try another filter or search.' : 'Create the first one from a client message.'}</span>${all.length || !canManage ? '' : `<a class="u-mt-8px btn" href="#new">${I.plus}New quote</a>`}</div>`;
-    selectRows(view, rows, canManage, 'quotes', () => {
-      if (location.hash.startsWith('#quotes')) quotes(view, ctx);
-      refreshNav();
+    selectRows(view, rows, canManage, 'quotes', {
+      universe, label: discarded ? 'discarded' : 'quotes',
+      reload: () => {
+        if (location.hash.startsWith('#quotes')) quotes(view, ctx);
+        refreshNav();
+      },
     });
   }
   draw();

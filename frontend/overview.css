@@ -199,7 +199,16 @@ body:has(.is-overview.ov-dark:not([hidden])) { background: #0b1823; }
 .ov-intro strong { display: block; font-size: clamp(23px, 2.4cqi, 31px); line-height: 1.24; font-weight: 685; letter-spacing: -.043em; }
 .ov-intro span { display: block; color: var(--ov-dim); font-size: 13px; margin-top: 4px; }
 .ov-tools { flex: none; }
-.ov-date, .ov-mode, .ov-tools .ov-bell, .ov-heading .ov-sync, .ov-tools .ov-cta {
+.ov-tools .ov-staff-link { padding: 0 12px; }
+.ov-tools .ov-staff-link:hover { background: var(--ov-track); }
+@media (max-width: 1240px) {
+  .ov-tools .ov-staff-link { padding: 0; width: 37px; }
+  .ov-staff-link span { display: none; }
+}
+@media (max-width: 640px) {
+  .ov-tools .ov-staff-link { display: none; }
+}
+.ov-date, .ov-mode, .ov-tools .ov-bell, .ov-heading .ov-sync, .ov-tools .ov-cta, .ov-tools .ov-staff-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;

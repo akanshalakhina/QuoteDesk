@@ -1,6 +1,7 @@
 // Administrator verification only. No API keys, provider responses or OTPs are logged.
 const crypto = require('node:crypto');
 const db = require('./db');
+const { digest } = require('./operations');
 const { suppression } = require('./emailcheck');
 const { providerFetch } = require('./urls');
 
@@ -43,7 +44,7 @@ const purposes = Object.freeze({
   test: 'delivery check',
 });
 
-async function send(to, subject, text, timeout = 9000) {
+async function send(to, subject, text, timeout = 9000, deliveryKey = `admin-${crypto.randomUUID()}`) {
   const cfg = mailConfig();
   if (!cfg || !validAddress(to) || suppression(to)) return false;
   try {
@@ -52,7 +53,7 @@ async function send(to, subject, text, timeout = 9000) {
       headers: {
         Authorization: `Bearer ${cfg.key}`,
         'Content-Type': 'application/json',
-        'Idempotency-Key': `admin-${crypto.randomUUID()}`,
+        'Idempotency-Key': deliveryKey,
       },
       body: JSON.stringify({ from: cfg.from, to: [to], subject, text }),
     });
@@ -69,7 +70,7 @@ async function send(to, subject, text, timeout = 9000) {
 // it with the server-only verifier to derive a per-challenge MAC key. Neither
 // that key nor an OTP appears in API JSON, audit records or the challenge store.
 function proof(nonce, purpose, context, code) {
-  const key = crypto.createHmac('sha256', db.load().admin.passHash)
+  const key = crypto.createHmac('sha256', db.principal().admin.passHash)
     .update('quotedesk:admin:challenge:v2:').update(nonce, 'hex').digest();
   const mac = (label, input) => crypto.createHmac('sha256', key)
     .update(JSON.stringify(['quotedesk:admin:v2', purpose, label, input])).digest('hex');
@@ -121,4 +122,24 @@ async function notify(to, event) {
     `${messages[event]} If this was not you, contact the workspace owner immediately.`, 4000);
 }
 
-module.exports = { policy, validAddress, issue, verify, notify, ttl };
+// A team invitation contains only the public sign-in address. It is never
+// an access token. The named Google account still has to be approved at use.
+function sendStaffInvite(email, base, workspaceId) {
+  const subject = 'Your QuoteDesk staff workspace is ready';
+  const text = [
+    'An administrator has set up your private staff workspace in QuoteDesk.', '',
+    'Open the site and sign in with the Google account that received this invitation:',
+    `${base}/?access=account#overview`, '',
+    'If you work with multiple businesses, choose the appropriate staff workspace in the menu.',
+    'You do not need an administrator password. If you did not expect this, contact your administrator.',
+  ].join('\n');
+  const key = digest('staff invitation', db.workspaceId(), workspaceId, email, base,
+    new Date(Date.now()).toISOString().slice(0, 10));
+  return send(email, subject, text, 7000, 'qd-invite-' + key);
+}
+
+// Automatic admin reminders use the same approved sender and a durable key for each inbox.
+function sendDigest(to, subject, text, deliveryKey) {
+  return send(to, subject, text, 7000, deliveryKey);
+}
+module.exports = { policy, validAddress, issue, verify, notify, ttl, sendDigest, sendStaffInvite };

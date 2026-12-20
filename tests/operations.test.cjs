@@ -53,6 +53,8 @@ global.fetch = async (url, init) => {
   if (!acknowledged.has(key)) acknowledged.set(key, 'receipt-' + acknowledged.size);
   return Response.json({ id: acknowledged.get(key) });
 };
+const fixture = require('./owner-fixture.cjs');
+const identity = fixture.install(owner.email);
 const db = require('../backend/src/db');
 const ops = require('../backend/src/operations');
 const ledger = require('../backend/src/ledger');
@@ -100,7 +102,8 @@ before(async () => {
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
   process.env.PUBLIC_URL = origin;
-  await request('/api/auth/direct/login', owner);
+  await identity.google(request);
+  await fixture.enroll(request, owner.password);
 });
 after(async () => {
   Date.now = realClock;
@@ -288,7 +291,7 @@ test('16: repeated temporary failures stop after the third scheduled retry', asy
   for (const minutes of [1, 5, 30]) {
     assert.equal((await retry()).status, 'none');
     clock += minutes * 60000;
-    if (minutes === 30) await request('/api/auth/direct/login', owner);
+    if (minutes === 30) await request('/api/auth/login', { password: owner.password, appCode: fixture.appCode() });
     const result = await retry();
     assert.equal(result.status, minutes === 30 ? 'held' : 'queued');
   }

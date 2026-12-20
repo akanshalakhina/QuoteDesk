@@ -10,6 +10,7 @@ const path = require('path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { randomUUID } = require('node:crypto');
 const sessions = require('./sessions');
+const spaces = require('./workspaces');
 const { providerFetch, storageConfig } = require('./urls');
 const ops = require('./operations');
 const ledger = require('./ledger');
@@ -17,7 +18,9 @@ const ledger = require('./ledger');
 const BUNDLED = path.join(__dirname, '..', 'data');
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : process.env.VERCEL ? '/tmp/invoice-data' : BUNDLED;
 const DB_FILE = path.join(DATA_DIR, 'db.json');
-const RATECARD_FILE = path.join(DATA_DIR, 'ratecard.json');
+// The shipped starter card is immutable. Local edits must not turn one company's
+// prices into the starter card for businesses created after a restart.
+const RATECARD_FILE = path.join(DATA_DIR, DATA_DIR === BUNDLED ? 'local-ratecard.json' : 'ratecard.json');
 
 const config = storageConfig();
 const { origin: REDIS_URL, token: REDIS_TOKEN, prefix: PREFIX } = config;
@@ -58,10 +61,110 @@ const scope = new AsyncLocalStorage();
 const newState = () => ({
   db: null, rateCard: null, dirtyDb: false, dirtyRc: false, lock: null, rev: '0', sync: '',
   business: false, afterCommit: [],
+  selected: spaces.PRIMARY, businesses: [], principals: [], actor: null,
 });
 const local = newState();
 const state = () => scope.getStore() || local;
 const requestScope = fn => scope.run(newState(), fn);
+
+// A deployment is one atomic persistence boundary. Keep the original store in
+// place for single-business installations. An envelope is private to the adapter:
+// load(), backups, reports and business logic only ever see one business.
+function unpack(st, saved) {
+  if (saved?.format !== 'qd-workspaces-v1') {
+    st.db = normalize(saved);
+    st.businesses = [];
+    st.principals = [];
+    return;
+  }
+  const ids = new Set([spaces.PRIMARY]);
+  st.db = normalize(saved.primary);
+  st.businesses = saved.businesses;
+  st.principals = saved.principals;
+  for (const space of st.businesses) {
+    if (ids.has(space.id) || !spaces.validId(space.id) || !space.owner?.sub || !space.owner.email) {
+      throw busy('The workspace directory needs review.');
+    }
+    ids.add(space.id);
+    normalize(space.store);
+  }
+}
+function pack(st) {
+  if (!st.businesses.length && !st.principals.length) return st.db;
+  return { format: 'qd-workspaces-v1', primary: st.db, businesses: st.businesses, principals: st.principals };
+}
+function identityStore() {
+  return state().db || load();
+}
+function workspaceId() { return state().selected; }
+function companySettings() {
+  return state().db ? load().settings.company : null;
+}
+function isPrimary() { return workspaceId() === spaces.PRIMARY; }
+function selectedBusiness() {
+  const st = state();
+  const current = st.businesses.find(row => row.id === st.selected);
+  if (!current) throw busy('Workspace unavailable. Reopen QuoteDesk.');
+  return current;
+}
+function directory() {
+  const st = state();
+  if (!st.db) load();
+  const designated = (process.env.GOOGLE_OWNER_EMAIL || '').trim().toLowerCase();
+  const owner = spaces.primaryOwner(st.db, designated);
+  return [{ id: spaces.PRIMARY, owner, store: st.db }, ...st.businesses];
+}
+function selectWorkspace(id, person = null) {
+  const st = scope.getStore();
+  if (!st || !st.db || !directory().some(space => space.id === id)) {
+    throw Object.assign(new Error('Workspace unavailable.'), { code: 403 });
+  }
+  st.selected = id;
+  st.actor = person && { email: person.email, sub: person.sub };
+}
+function addWorkspace(person, name) {
+  const st = scope.getStore();
+  if (!st?.lock) throw busy('A locked workspace is required.');
+  const entry = spaces.create(directory(), person, name, () => normalize(empty()));
+  st.businesses.push(entry);
+  save();
+  return entry;
+}
+// Passwords, app factors, recovery and login throttling belong to the person,
+// not to every business they enter. Never copy an owner's authenticator.
+function principal(person = state().actor) {
+  const st = state();
+  if (!person) {
+    if (!isPrimary()) throw busy('Confirm the account first.');
+    return st.db || load();
+  }
+  const primary = directory()[0].owner;
+  if (person.email === primary.email && (!primary.sub || person.sub === primary.sub)) return st.db;
+  let profile = st.principals.find(row => spaces.samePerson(row, person));
+  if (!profile) {
+    profile = { email: person.email, sub: person.sub, sessions: [], audit: [] };
+    st.principals.push(profile);
+  }
+  return profile;
+}
+// A scheduler must not create a principal or inherit the operator's account.
+function verifiedAdministrator(person) {
+  if (!person?.email || !person.sub) return false;
+  const profile = spaces.samePerson(directory()[0].owner, person) ? state().db :
+    state().principals.find(row => spaces.samePerson(row, person));
+  const a = profile?.admin;
+  return a?.email === person.email && a.googleSub === person.sub && !!a.authenticator;
+}
+function otpScope() {
+  const person = state().actor;
+  const account = person && principal(person) !== state().db ? person.sub : '';
+  return spaces.namespace(PREFIX, workspaceId(), account);
+}
+function storageScope(action) {
+  if (action.startsWith('archive-')) return spaces.namespace(PREFIX, workspaceId());
+  if (action.startsWith('code-')) return otpScope();
+  return PREFIX;
+}
 
 // The file adapter is for one Node process. Give each HTTP request its own
 // working copy; a reader never sees an in-progress invoice or payment.
@@ -75,8 +178,10 @@ async function initLocal(st, lock) {
     }
     st.lock = local.lock = randomUUID();
   }
-  local.db ||= readLocal();
+  if (!local.db) unpack(local, readLocal());
   st.db = structuredClone(local.db);
+  st.businesses = structuredClone(local.businesses);
+  st.principals = structuredClone(local.principals);
   st.rev = local.rev;
 }
 
@@ -99,8 +204,10 @@ function flushLocal(st) {
   if (st.lock && (local.lock !== st.lock || local.rev !== st.rev)) throw busy('The workspace has changed. Refresh and retry.');
   if (!st.lock && (local.lock || local.rev !== st.rev)) return;
   if (st.dirtyDb) {
-    atomicJson(DB_FILE, st.db);
+    atomicJson(DB_FILE, pack(st));
     publishLocal(st.db);
+    local.businesses = structuredClone(st.businesses);
+    local.principals = structuredClone(st.principals);
   }
   if (st.dirtyRc) atomicJson(RATECARD_FILE, st.rateCard);
   st.rev = local.rev = String(Number(local.rev) + 1);
@@ -123,7 +230,7 @@ async function postgres(action, data = {}) {
     const response = await providerFetch('supabase', `${config.origin}/rest/v1/rpc/quotedesk_store`, {
       method: 'POST', signal: AbortSignal.timeout(6500),
       headers: { apikey: config.token, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ p_scope: PREFIX, p_action: action, p_data: data }),
+      body: JSON.stringify({ p_scope: storageScope(action), p_action: action, p_data: data }),
     });
     if (response.ok) return await response.json();
   } catch { /* Never fall back to a different workspace. */ }
@@ -253,7 +360,7 @@ async function init({ lock = false } = {}) {
   }
   if (!Array.isArray(snapshot) || snapshot.length !== 3) throw busy('Could not read a complete workspace snapshot.');
   const [d, rc, rev] = snapshot;
-  st.db = normalize(d ? JSON.parse(d) : empty());
+  unpack(st, d ? JSON.parse(d) : empty());
   st.rateCard = rc ? catalogDefaults(JSON.parse(rc)) : bundledRateCard();
   if (!rc && st.lock) st.dirtyRc = true; // seed only an empty rate card, inside the first durable write
   st.rev = String(rev || '0');
@@ -265,7 +372,11 @@ async function flush({ release: free = false } = {}) {
   if (!remote && st === local) return;
   if (!st.dirtyDb && !st.dirtyRc) { if (free) await release(); return; }
   if (st.dirtyDb) {
-    prepare(st.db);
+    prepare(load());
+    if (!isPrimary()) pruneSessions(st.db);
+    for (const profile of st.principals) {
+      profile.sessions = profile.sessions.filter(row => sessions.bounds('admin', row));
+    }
   }
   if (!remote) {
     try {
@@ -277,7 +388,7 @@ async function flush({ release: free = false } = {}) {
     }
     return;
   }
-  const dbJson = st.dirtyDb ? JSON.stringify(st.db) : '';
+  const dbJson = st.dirtyDb ? JSON.stringify(pack(st)) : '';
   const rcJson = st.dirtyRc ? JSON.stringify(st.rateCard) : '';
   st.dirtyDb = false; st.dirtyRc = false;
   if (usePostgres) {
@@ -360,7 +471,7 @@ async function settle(code = 200, outcome = '') {
     }
     if (st.lock && st.command && (st.dirtyDb || st.dirtyRc || failedEdit || (code < 400 && st.command.interactive))) {
       const { interactive, operator, ...command } = st.command;
-      ops.activity(st.db, command, code >= 400 ? 'Not completed' : outcome || (code === 201 ? 'Created' : 'Completed'));
+      ops.activity(load(), command, code >= 400 ? 'Not completed' : outcome || (code === 201 ? 'Created' : 'Completed'));
       st.dirtyDb = true;
       st.command = null;
     }
@@ -385,7 +496,7 @@ async function settle(code = 200, outcome = '') {
 }
 
 function readLocal() {
-  try { return normalize(JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))); }
+  try { return JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
   catch (err) {
     if (err.code !== 'ENOENT') throw err;
     return normalize(empty());
@@ -395,24 +506,37 @@ function load() {
   requireStorage();
   const st = state();
   if (!st.db && remote) throw busy('A fresh workspace snapshot is required.');
-  return st.db ||= readLocal();
+  if (!st.db) unpack(st, readLocal());
+  return isPrimary() ? st.db : selectedBusiness().store;
 }
 function prepare(store) {
   ledger.validate(store);
   ops.retain(store);
+  pruneSessions(store);
+}
+function pruneSessions(store) {
   store.sessions = store.sessions.filter(row => sessions.bounds('admin', row));
   for (const row of store.sessions) if (row.enrollment?.until <= Date.now()) delete row.enrollment;
-  if (store.teamSessions) store.teamSessions = store.teamSessions.filter(row => sessions.bounds('team', row));
+  if (store.teamSessions) {
+    store.teamSessions = store.teamSessions.filter(row => sessions.bounds('team', row));
+    for (const row of store.teamSessions) {
+      if (row.setup && row.setup.until <= Date.now()) delete row.setup;
+    }
+  }
 }
 function save() {
   requireStorage();
   if (remote || scope.getStore()) { state().dirtyDb = true; return; }
   prepare(local.db);
-  atomicJson(DB_FILE, local.db);
+  atomicJson(DB_FILE, pack(local));
 }
 
 function getRateCard() {
   requireStorage();
+  if (!isPrimary()) {
+    const saved = selectedBusiness().rateCard;
+    return saved ? catalogDefaults(structuredClone(saved)) : bundledRateCard();
+  }
   if (remote || state().rateCard) return structuredClone(state().rateCard || bundledRateCard());
   return catalogDefaults(JSON.parse(fs.readFileSync(RATECARD_FILE, 'utf8')));
 }
@@ -425,6 +549,11 @@ async function readCatalogCard() {
 }
 function saveRateCard(rc) {
   requireStorage();
+  if (!isPrimary()) {
+    selectedBusiness().rateCard = structuredClone(rc);
+    save();
+    return;
+  }
   if (remote || scope.getStore()) { state().rateCard = rc; state().dirtyRc = true; return; }
   atomicJson(RATECARD_FILE, rc);
 }
@@ -544,23 +673,22 @@ const allowDirectAdmin = (source) => allow('admin-auth', source, 10, 100, 15 * 6
 
 // One administrator per namespace. Reserve before sending; count guesses and consume
 // a correct challenge atomically, even across different serverless instances.
-function otpStore(purpose) {
-  return {
-    keys: ['challenge', 'cooldown', 'sends'].map(k => `${PREFIX}:{${purpose}}:${k}`),
-    local: { row: null, pauseUntil: 0, windowUntil: 0, sends: 0 },
-  };
-}
-const otpStores = new Map([
-  ['login', otpStore('admin-email-otp')],
-  ['recovery', otpStore('admin-recovery-otp')],
-  ['change', otpStore('admin-change-otp')],
-  ['address', otpStore('admin-address-otp')],
-  ['test', otpStore('admin-mail-check')],
+const otpNames = new Map([
+  ['login', 'admin-email-otp'], ['recovery', 'admin-recovery-otp'],
+  ['change', 'admin-change-otp'], ['address', 'admin-address-otp'], ['test', 'admin-mail-check'],
 ]);
+const otpStores = new Map();
 function otpState(purpose) {
-  const selected = otpStores.get(purpose);
-  if (!selected) throw new Error('Unknown verification purpose');
-  return selected;
+  const name = otpNames.get(purpose);
+  if (!name) throw new Error('Unknown verification purpose');
+  const slot = `${otpScope()}:{${name}}`;
+  if (!otpStores.has(slot)) {
+    otpStores.set(slot, {
+      keys: ['challenge', 'cooldown', 'sends'].map(k => `${slot}:${k}`),
+      local: { row: null, pauseUntil: 0, windowUntil: 0, sends: 0 },
+    });
+  }
+  return otpStores.get(slot);
 }
 const otpLife = 300, otpPause = 60, otpWindow = 900, otpMaxSends = 5, otpMaxGuesses = 5;
 async function reserveOtp(id, context, proof, purpose = 'login') {
@@ -606,4 +734,6 @@ async function consumeOtp(id, context, proof, purpose = 'login') {
   return false;
 }
 
-module.exports = { track, noteActor, beginBusiness, cancelBusiness, afterCommit, otpLife, missingServices, release, settle, allow, reserveOtp, cancelOtp, consumeOtp, allowDirectAdmin, putCustomer, getCustomer, touchCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, saveArchive, listArchives, readArchive, storage: config.backend || 'unavailable' };
+module.exports = {
+  workspaceId, isPrimary, directory, selectWorkspace, addWorkspace, principal, verifiedAdministrator, identityStore, companySettings,
+  track, noteActor, beginBusiness, cancelBusiness, afterCommit, otpLife, missingServices, release, settle, allow, reserveOtp, cancelOtp, consumeOtp, allowDirectAdmin, putCustomer, getCustomer, touchCustomer, dropCustomer, requestScope, init, flush, load, save, getRateCard, readCatalogCard, saveRateCard, nextQuoteNumber, nextInvoiceNumber, DATA_DIR, saveArchive, listArchives, readArchive, storage: config.backend || 'unavailable' };

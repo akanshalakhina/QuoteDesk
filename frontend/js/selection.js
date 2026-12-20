@@ -1,4 +1,5 @@
-import { $, $$, esc, inr, api, openDialog, toast } from './ui.js';
+import { exportMenu } from './export.js';
+import { $, $$, esc, inr, I, api, openDialog, toast } from './ui.js';
 
 export function copyForClient(q) {
   const custom = q.extraction.custom || [];
@@ -63,10 +64,12 @@ export async function deleteQuotes(rows, after) {
   });
 }
 
-// Selection is scoped to the filtered view. Hidden rows can never be exported by mistake.
-export function selectRows(view, data, canManage, kind = 'quotes', reload) {
+// Selecting or changing a filter never implicitly includes hidden rows.
+export function selectRows(view, data, canManage, kind = 'quotes', { reload, universe = data, label } = {}) {
+  if (!canManage) return;
   const table = $('.list', view);
-  if (!table || !canManage || !data.length) return;
+  const options = { kind, visible: data, all: universe, label };
+  if (!table || !data.length) return exportMenu(view, options);
   const history = kind === 'history';
   const restoring = !history && data.every(item => item.status === 'discarded');
   const rows = $$('tbody tr', table);
@@ -83,7 +86,7 @@ export function selectRows(view, data, canManage, kind = 'quotes', reload) {
     <button type="button" class="btn sm" data-clear-selection hidden>Clear</button>
     ${!history && reload ? `<button type="button" class="btn sm ${restoring ? '' : 'danger'}" data-delete-selected disabled>${restoring ? 'Restore selected' : 'Delete selected'}</button>
     ${restoring ? '<button type="button" class="btn sm danger" data-permanent disabled>Delete permanently</button>' : ''}` : ''}
-    <button type="button" class="btn sm" data-export-selected disabled>Export selected</button>`;
+    <button type="button" class="btn sm" data-export-selected disabled>Export selected${I.down}</button>`;
   table.closest('.tablecard').prepend(bar);
   $('thead tr', table).insertAdjacentHTML('afterbegin', '<th scope="col" class="select-cell"><span class="sr-only">Select</span></th>');
   const all = $('[data-select-all]', bar);
@@ -145,19 +148,7 @@ export function selectRows(view, data, canManage, kind = 'quotes', reload) {
     else if (selection !== '') choose(item => (history ? item.type : item.status) === groups[Number(selection)]);
     event.target.value = '';
   };
-  download.onclick = () => {
-    const header = history ? ['Time (ISO)', 'Type', 'Quote', 'Invoice', 'Client', 'Company', 'Details', 'Reference', 'Amount (INR)']
-      : ['Quote', 'Invoice', 'Client', 'Company', 'Status', 'Created (ISO)', 'Quoted (INR)', 'Received (INR)', 'Balance due (INR)'];
-    const cells = data.filter((_, i) => selected.has(i)).map(row => history
-      ? [row.at, row.type, row.number, row.invoice, row.client, row.company, row.text, row.ref, row.amount]
-      : [row.number, row.invoiceNumber, row.client.name, row.client.company, row.status, row.createdAt, row.pricing.total, row.paidAmount || 0, row.balance]);
-    const csv = [header, ...cells].map(row => row.map(csvField).join(',')).join('\r\n');
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }));
-    link.download = `quotedesk-${kind}-${new Date().toISOString().slice(0, 10)}.csv`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  };
+  exportMenu(view, { ...options, selected: () => data.filter((_, i) => selected.has(i)) });
 }
 // Match the full history export's text handling, but quote every cell in a
 // selection. Normalise only for the prefix check, not the displayed name.

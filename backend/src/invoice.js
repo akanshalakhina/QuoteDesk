@@ -1,7 +1,8 @@
-// Renders a printable quotation / proforma invoice (HTML -> browser "Save as PDF", or puppeteer in prod)
-// and emails quotations and tax invoices to the client through Resend.
+// Printable HTML, PDF downloads and Resend mail use the saved document and receipts.
+const db = require('./db');
 const outbox = require('./outbox');
 const payments = require('./payments');
+const { dueDate } = require('./reminders');
 const working = require('./provisional');
 
 // Wording built from the quote's own billing terms (Admin → Payments), never hard-coded.
@@ -15,64 +16,120 @@ const kickoffText = (q) => {
 };
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
+const inr = (n) => '₹' + Number(n).toLocaleString('en-IN', {
+  minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2,
+});
+const fmtDate = d => new Date(d).toLocaleDateString('en-IN', {
+  timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric',
+});
 const { noLinks } = require('./safetext');
 const plain = (s) => esc(noLinks(s));
 
 const env = (k) => (process.env[k] || '').trim();
 // Business details: what the admin saved in Admin -> Business details, else the COMPANY_* env vars
 const ENV_COMPANY = { name: env('COMPANY_NAME') || 'Quote Desk', gstin: env('COMPANY_GSTIN'), email: env('COMPANY_EMAIL'), phone: env('COMPANY_PHONE'), address: env('COMPANY_ADDRESS') };
-const COMPANY = { ...ENV_COMPANY };
-function applySettings(saved = {}) {
-  for (const k of Object.keys(ENV_COMPANY)) COMPANY[k] = (saved[k] || '').trim() || ENV_COMPANY[k];
+// Derive the company from this request's selected business. A process-global
+// mutable company would mix branding between concurrent mail and PDF renders.
+function company() {
+  const saved = db.companySettings() || {};
+  const defaults = db.isPrimary() ? ENV_COMPANY : { name: 'QuoteDesk' };
+  return Object.fromEntries(Object.keys(ENV_COMPANY).map(key =>
+    [key, (saved[key] || '').trim() || defaults[key] || '']));
 }
-const company = () => ({ ...COMPANY });
 // Clients see the business they deal with, so emails and client pages carry its initial, not the QuoteDesk logo.
-const initial = () => (Array.from(String(COMPANY.name || '').trim())[0] || 'Q').toUpperCase();
-const companyLines = () => [COMPANY.address, COMPANY.gstin && `GSTIN ${COMPANY.gstin}`, COMPANY.email, COMPANY.phone].filter(Boolean);
+const initial = () => (Array.from(String(company().name || '').trim())[0] || 'Q').toUpperCase();
+const companyLines = (seller = company()) => [seller.address, seller.gstin && `GSTIN ${seller.gstin}`, seller.email, seller.phone].filter(Boolean);
+
+function taxes(p, invoice) {
+  if (p.gstLines?.length) return p.gstLines;
+  // Retain the exact tax split printed on pre-upgrade invoices.
+  if (!invoice) return [{ label: `GST @ ${p.gstPercent || 0}%`, amount: p.gst || 0 }];
+  const half = Math.round(p.gst / 2);
+  return [{ label: `CGST @ ${p.gstPercent / 2}%`, amount: half },
+    { label: `SGST @ ${p.gstPercent / 2}%`, amount: p.gst - half }];
+}
+
+function paymentTerm(q, milestone) {
+  const date = q.invoiceNumber && dueDate(q, milestone);
+  return date ? `Due ${fmtDate(date)}` : milestone.when || '';
+}
+
+function paymentNotice(q) {
+  const active = payments.unresolved(payments.displaySnapshot(q));
+  if (!active) return '';
+  return active.status === 'open' ? 'A payment request is open. Check its status before paying.' :
+    'Payment awaiting verification. Do not pay again until the deposit has been checked.';
+}
+
+// Only customer-facing fields go into the download. No account, document
+// tokens, internal notes, QR payloads or private transaction references.
+function documentData(q) {
+  const p = q.pricing, c = q.client, seller = q.issuer || company();
+  const isTax = !!q.invoiceNumber;
+  const title = isTax ? 'Tax invoice' : q.provisional ? `Working estimate · v${q.provisional.revision}` : 'Quotation';
+  const issued = fmtDate(isTax ? q.acceptedAt : q.createdAt);
+  const reference = isTax ? `Against quotation ${q.number}` : `Valid till ${fmtDate(Date.parse(q.createdAt) + 15 * 864e5)}`;
+  const paid = q.paidAmount || 0;
+  const balance = Math.max(0, payments.balanceOf(q));
+  const costs = [
+    p.contingency && ['Contingency buffer', p.contingency],
+    p.rush && ['Rush delivery surcharge', p.rush],
+    p.discount && [p.discountLabel || 'Returning client discount', -p.discount],
+    ['Subtotal', p.subtotal ?? p.total],
+    ...taxes(p, isTax).map(row => [row.label, row.amount]),
+  ].filter(Boolean);
+  const totalLabel = isTax ? 'Invoice total' : q.provisional ? 'Estimated total' : 'Quotation total';
+  const milestones = payments.schedule(q).map(m => ({ ...m, term: paymentTerm(q, m) }));
+  const note = isTax ? paymentNotice(q) : q.provisional ? working.notice : 'This quotation becomes a tax invoice on acceptance.';
+  return {
+    title, number: q.invoiceNumber || q.number, issued, reference, isTax, note,
+    seller: [seller.name, ...companyLines(seller)],
+    buyer: [c.name, c.company, c.buyerGstin && `GSTIN: ${c.buyerGstin}`, c.billingAddress, c.email].filter(Boolean),
+    summary: q.extraction?.summary || '',
+    items: p.lines.map(line => ({
+      name: line.description, note: line.scopeNote || '', hours: String(line.hours || 0), amount: line.amount,
+      quantity: line.overhead ? '' : `${line.qty} ${line.unit || ''}`.trim(),
+      unitPrice: line.fixed || line.custom ? line.rate : null,
+    })),
+    costs, totalLabel, total: p.total, paid, balance, milestones,
+    effort: `Estimated effort ${p.totalHours || 0} hours · delivery in about ${p.timelineWeeks || 1} week(s) · complexity: ${p.complexity || 'standard'}.`,
+  };
+}
 
 function render(q, links = {}, nonce = '') {
-  const p = q.pricing;
-  const rows = p.lines.map((l) => `<tr><td>${esc(l.description)}${l.scopeNote ? `<br><small class=muted>${esc(l.scopeNote)}</small>` : ''}</td><td class=n>${l.overhead ? '' : esc(l.qty + ' ' + l.unit)}</td><td class=n>${esc(l.hours)}</td><td class=n>${inr(l.amount)}</td></tr>`).join('');
-  const extra = [
-    ['Contingency buffer', p.contingency],
-    p.rush ? ['Rush delivery surcharge', p.rush] : null,
-    p.discount ? [esc(p.discountLabel || 'Returning client discount'), -p.discount] : null,
-  ].filter(Boolean).map(([k, v]) => `<tr><td colspan=3>${k}</td><td class=n>${v < 0 ? '−' + inr(-v) : inr(v)}</td></tr>`).join('');
-  const valid = new Date(new Date(q.createdAt).getTime() + 15 * 864e5).toLocaleDateString('en-IN');
-  const isTax = !!q.invoiceNumber;
-  const half = Math.round(p.gst / 2);
-  const gstRows = isTax
-    ? `<tr><td colspan=3>CGST @ ${p.gstPercent / 2}%</td><td class=n>${inr(half)}</td></tr><tr><td colspan=3>SGST @ ${p.gstPercent / 2}%</td><td class=n>${inr(p.gst - half)}</td></tr>`
-    : `<tr><td colspan=3>GST @ ${esc(p.gstPercent)}%</td><td class=n>${inr(p.gst)}</td></tr>`;
-  const paid = q.paidAmount || 0;
-  const payRows = paid ? `<tr><td colspan=3>Received</td><td class=n>−${inr(paid)}</td></tr><tr class=tot><td colspan=3>Balance due</td><td class=n>${inr(Math.max(0, p.total - paid))}</td></tr>` : '';
-  const meta = isTax
-    ? `${esc(q.invoiceNumber)} · ${new Date(q.acceptedAt).toLocaleDateString('en-IN')} · against quotation ${esc(q.number)}`
-    : `${esc(q.number)} · ${new Date(q.createdAt).toLocaleDateString('en-IN')} · valid till ${valid}`;
-  return `<!DOCTYPE html><html><head><meta charset=utf-8><title>${esc(isTax ? q.invoiceNumber : q.number)}</title>
+  const d = documentData(q);
+  const rows = d.items.map(line => `<tr><td>${esc(line.name)}${line.note ? `<br><small class=muted>${esc(line.note)}</small>` : ''}</td>
+    <td class=n>${esc(line.quantity)}${line.unitPrice != null ? `<br><small class=muted>@ ${inr(line.unitPrice)}</small>` : ''}</td>
+    <td class=n>${esc(line.hours)}</td><td class=n>${inr(line.amount)}</td></tr>`).join('');
+  const extra = d.costs.map(([label, value]) => `<tr><td colspan=3>${esc(label)}</td>
+    <td class=n>${value < 0 ? '−' : ''}${inr(Math.abs(value))}</td></tr>`).join('');
+  const payRows = d.isTax ? `<tr><td colspan=3>Received</td><td class=n>${inr(d.paid)}</td></tr>
+    <tr class=tot><td colspan=3>Balance due</td><td class=n>${inr(d.balance)}</td></tr>` : '';
+  const schedule = d.milestones.map(m => `<tr><td>${esc(m.label)} · ${m.pct}%<br><small class=muted>${esc(m.term)}</small></td>
+    <td class=n>${inr(m.amount)}</td>${d.isTax ? `<td class=n>${inr(m.paid)}</td><td class=n>${inr(m.due)}</td>` : ''}</tr>`).join('');
+  return `<!DOCTYPE html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(d.number)}</title>
 <link rel=stylesheet href="/doc.css"></head><body>
-<div class=top><div><h1>${isTax ? 'Tax invoice' : q.provisional ? `Working estimate · v${esc(q.provisional.revision)}` : 'Quotation'}</h1><div class=muted>${meta}</div></div>
-<div><b>${esc(COMPANY.name)}</b><br><span class=muted>${companyLines().map(esc).join('<br>')}</span></div></div>
-<p><b>Bill to:</b> ${esc(q.client.name)}${q.client.company ? ', ' + esc(q.client.company) : ''}${q.client.buyerGstin ? `<br>GSTIN: ${esc(q.client.buyerGstin)}` : ''}${q.client.billingAddress ? `<br>${esc(q.client.billingAddress)}` : ''}<br><span class=muted>${esc(q.client.email)}</span></p>
-${q.extraction.summary ? `<p class=muted>${esc(q.extraction.summary)}</p>` : ''}
-<table><thead><tr><th>Item</th><th class=n>Qty</th><th class=n>Hours</th><th class=n>Amount</th></tr></thead><tbody>${rows}${extra}
-<tr><td colspan=3>Subtotal</td><td class=n>${inr(p.subtotal)}</td></tr>
-${gstRows}
-<tr class=tot><td colspan=3>${isTax ? 'Invoice total' : q.provisional ? 'Estimated total' : 'Total payable'}</td><td class=n>${inr(p.total)}</td></tr>${payRows}</tbody></table>
-<p class=muted>Estimated effort ${esc(p.totalHours)} hours · delivery in about ${esc(p.timelineWeeks)} week(s) · complexity: ${esc(p.complexity)}.<br>
-Payment terms: ${esc(termsLine(q))}.${isTax ? ' GST split assumes an intra-state supply; inter-state clients are billed IGST.' : q.provisional ? ` ${working.notice}` : ' This quotation becomes a tax invoice on acceptance.'}</p>
-${(q.payments || []).length ? `<table><thead><tr><th>Payment received</th><th>Mode</th><th>Transaction ID</th><th class=n>Amount</th></tr></thead><tbody>${q.payments.map((x) => `<tr><td>${new Date(x.at).toLocaleDateString('en-IN')}</td><td>${esc(x.mode || '')}</td><td>${esc(x.ref || '—')}</td><td class=n>${inr(x.amount)}</td></tr>`).join('')}</tbody></table>` : ''}
-<p>${isTax && links.pay && p.total - paid > 0 ? `<a class=paylink href="${esc(links.pay)}">Pay online by UPI</a>` : ''}<button id=print>Print or save as PDF</button></p>
+<div class=top><div><h1>${esc(d.title)}</h1><div class=muted>${esc(d.number)} · ${d.issued} · ${esc(d.reference)}</div></div>
+<div><b>${esc(d.seller[0])}</b><br><span class=muted>${d.seller.slice(1).map(esc).join('<br>')}</span></div></div>
+<div class=actions><a class=paylink href="?format=pdf" download>Download PDF</a><button id=print>Print or save as PDF</button>
+${d.isTax && links.pay && d.balance > 0 ? `<a href="${esc(links.pay)}">${d.note ? 'Check payment status' : 'Pay online by UPI'}</a>` : ''}</div>
+<p><b>Bill to:</b> ${d.buyer.map(esc).join('<br>')}</p>
+${d.summary ? `<p class=muted>${esc(d.summary)}</p>` : ''}
+<div class=scroll><table><thead><tr><th>Item</th><th class=n>Qty</th><th class=n>Hours</th><th class=n>Amount</th></tr></thead><tbody>${rows}${extra}
+<tr class=tot><td colspan=3>${esc(d.totalLabel)}</td><td class=n>${inr(d.total)}</td></tr>${payRows}</tbody></table></div>
+<p class=muted>${esc(d.effort)}<br>Payment terms: ${esc(termsLine(q))}.</p>
+${d.note ? `<p class=note>${esc(d.note)}</p>` : ''}
+<div class=scroll><table><thead><tr><th>Milestone</th><th class=n>Amount</th>${d.isTax ? '<th class=n>Received</th><th class=n>Pending</th>' : ''}</tr></thead><tbody>${schedule}</tbody></table></div>
+${q.payments?.length ? `<div class=scroll><table><thead><tr><th>Payment received</th><th>Mode</th><th class=n>Amount</th></tr></thead><tbody>${q.payments.map(x => `<tr><td>${fmtDate(x.at)}</td><td>${esc(x.mode || '')}</td><td class=n>${inr(x.amount)}</td></tr>`).join('')}</tbody></table></div>` : ''}
 <script nonce="${esc(nonce)}">document.getElementById('print').onclick = () => print(); if (location.search) history.replaceState(null, '', location.pathname);</script></body></html>`;
 }
 
 // Rendering is part of the business transaction. The exact message is
 // dispatched from the durable outbox only after the transaction commits.
 function deliver(q, kind, subject, html) {
-  const from = (process.env.EMAIL_FROM || '').trim() || `${COMPANY.name.replace(/[<>"]/g, '')} <onboarding@resend.dev>`;
+  const from = (process.env.EMAIL_FROM || '').trim() || `${company().name.replace(/[<>"]/g, '')} <onboarding@resend.dev>`;
   return outbox.enqueue(q, kind, {
-    from, to: [q.client.email], subject, html, ...(COMPANY.email ? { reply_to: COMPANY.email } : {}),
+    from, to: [q.client.email], subject, html, ...(company().email ? { reply_to: company().email } : {}),
   });
 }
 
@@ -114,7 +171,6 @@ function headline(q) {
   return txt.charAt(0).toUpperCase() + txt.slice(1);
 }
 
-const fmtDate = (d) => new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
 const btn = (href, label, primary) => `<a href="${esc(href)}" style="display:inline-block;padding:13px 24px;border-radius:8px;text-decoration:none;font-weight:700;font-size:15px;${primary ? `background:${BLUE};color:#ffffff;border:1px solid ${BLUE}` : `background:#ffffff;color:${INK};border:1px solid #d1d5db`}">${esc(label)}</a>`;
 const label = (t) => `<div style="font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:${MUTE};margin:0 0 8px">${t}</div>`;
 const section = (title, inner) => `<tr><td style="padding:24px 32px 0">${label(title)}${inner}</td></tr>`;
@@ -135,24 +191,26 @@ function scopeTable(q, { tax } = {}) {
   const supportRow = support ? `<tr><td style="${td}"><div style="font-weight:600;color:${INK}">Project management, testing &amp; quality</div><div style="font-size:13px;color:${MUTE};margin-top:2px">Planning, weekly updates, QA on every feature and a buffer for small changes</div></td><td style="${num};color:${MUTE};padding-left:12px">Included</td><td style="${num};padding-left:12px">${inr(support)}</td></tr>` : '';
   const adj = [p.rush ? ['Priority delivery', p.rush] : null, p.discount ? [esc(p.discountLabel || 'Returning client discount'), -p.discount] : null].filter(Boolean)
     .map(([k, v]) => `<tr><td colspan="2" style="${td}">${k}</td><td style="${num}">${v < 0 ? '−' + inr(-v) : inr(v)}</td></tr>`).join('');
-  const half = Math.round(p.gst / 2);
-  const gst = tax
-    ? `<tr><td colspan="2" style="padding:6px 0;font-size:14px;color:${MUTE}">CGST @ ${p.gstPercent / 2}%</td><td style="padding:6px 0;font-size:14px;text-align:right">${inr(half)}</td></tr><tr><td colspan="2" style="padding:6px 0;font-size:14px;color:${MUTE}">SGST @ ${p.gstPercent / 2}%</td><td style="padding:6px 0;font-size:14px;text-align:right">${inr(p.gst - half)}</td></tr>`
-    : `<tr><td colspan="2" style="padding:6px 0;font-size:14px;color:${MUTE}">GST @ ${esc(p.gstPercent)}%</td><td style="padding:6px 0;font-size:14px;text-align:right">${inr(p.gst)}</td></tr>`;
+  const gst = taxes(p, tax).map(line => `<tr><td colspan="2" style="padding:6px 0;font-size:14px;color:${MUTE}">${esc(line.label)}</td><td style="padding:6px 0;font-size:14px;text-align:right">${inr(line.amount)}</td></tr>`).join('');
   return `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse">
 <tr><td style="padding:0 0 8px;font-size:12px;color:${MUTE};border-bottom:1px solid ${INK}">Item</td><td style="padding:0 0 8px 12px;font-size:12px;color:${MUTE};text-align:right;border-bottom:1px solid ${INK}">Qty</td><td style="padding:0 0 8px 12px;font-size:12px;color:${MUTE};text-align:right;border-bottom:1px solid ${INK}">Amount</td></tr>
 ${rows}${supportRow}${adj}
 <tr><td colspan="2" style="padding:14px 0 6px;font-size:14px;color:${MUTE}">Subtotal</td><td style="padding:14px 0 6px;font-size:14px;text-align:right">${inr(p.subtotal)}</td></tr>
 ${gst}
 <tr><td colspan="3" style="padding:10px 0 0"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#eff6ff;border-radius:8px"><tr>
-<td style="padding:14px 16px;font-size:15px;font-weight:700;color:${INK}">${tax ? 'Invoice total' : 'Total payable'} <span style="font-weight:400;color:${MUTE};font-size:13px">incl. GST</span></td>
+<td style="padding:14px 16px;font-size:15px;font-weight:700;color:${INK}">${tax ? 'Invoice total' : q.provisional ? 'Estimated total' : 'Quotation total'} <span style="font-weight:400;color:${MUTE};font-size:13px">incl. GST</span></td>
 <td style="padding:14px 16px;font-size:20px;font-weight:700;color:${BLUE};text-align:right;white-space:nowrap">${inr(p.total)}</td></tr></table></td></tr></table>`;
 }
 
-function paySchedule(q, { highlightFirst } = {}) {
+function paySchedule(q) {
   const row = (k, when, v, hi) => `<tr><td style="padding:10px 0;border-bottom:1px solid ${LINE};font-size:14px"><b style="color:${hi ? BLUE : INK}">${k}</b> <span style="color:${MUTE}">· ${when}</span></td><td style="padding:10px 0;border-bottom:1px solid ${LINE};font-size:14px;text-align:right;white-space:nowrap;font-weight:${hi ? 700 : 400};color:${hi ? BLUE : INK}">${inr(v)}</td></tr>`;
   return `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse">
-${payments.schedule(q).map((m, i) => row(`${esc(m.pct)}% ${esc(lower(m.label))}`, esc(lower((i === 0 && highlightFirst ? 'Due now, ' : '') + (m.when || ''))) || '&nbsp;', m.amount, i === 0 && highlightFirst)).join('')}</table>`;
+${payments.schedule(q).map(m => {
+  const label = q.invoiceNumber && m.status === 'paid' ? 'Paid' : paymentTerm(q, m);
+  const remaining = m.paid && m.due ? ` · ${inr(m.due)} pending` : '';
+  return row(`${esc(m.pct)}% ${esc(lower(m.label))}`, esc(label + remaining) || '&nbsp;', m.amount,
+    q.invoiceNumber && m.status === 'due');
+}).join('')}</table>`;
 }
 
 const steps = (items) => `<table role="presentation" width="100%" cellspacing="0" cellpadding="0">${items.map((t, i) =>
@@ -166,12 +224,12 @@ function wrap({ kind, number, preheader, body }) {
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f3f4f6"><tr><td align="center" style="padding:28px 12px">
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:620px;background:#ffffff;border-radius:14px;border:1px solid ${LINE};overflow:hidden">
 <tr><td style="background:${INK};padding:22px 32px"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>
-<td style="font-size:18px;font-weight:700;color:#ffffff"><span style="display:inline-block;width:30px;height:30px;line-height:30px;border-radius:8px;background:#2563eb;color:#ffffff;text-align:center;font-size:16px;font-weight:700;margin-right:10px;vertical-align:middle">${esc(initial())}</span><span style="vertical-align:middle">${esc(COMPANY.name)}</span></td>
+<td style="font-size:18px;font-weight:700;color:#ffffff"><span style="display:inline-block;width:30px;height:30px;line-height:30px;border-radius:8px;background:#2563eb;color:#ffffff;text-align:center;font-size:16px;font-weight:700;margin-right:10px;vertical-align:middle">${esc(initial())}</span><span style="vertical-align:middle">${esc(company().name)}</span></td>
 <td style="text-align:right;font-size:12px;color:#d1d5db;letter-spacing:.06em;text-transform:uppercase">${kind}<div style="font-size:14px;color:#ffffff;letter-spacing:0;text-transform:none;font-weight:700;margin-top:2px">${esc(number)}</div></td>
 </tr></table></td></tr>
 ${body}
 <tr><td style="padding:28px 32px;border-top:1px solid ${LINE};margin-top:28px;background:${SOFT}">
-<div style="font-size:13px;font-weight:700;color:${INK}">${esc(COMPANY.name)}</div>
+<div style="font-size:13px;font-weight:700;color:${INK}">${esc(company().name)}</div>
 ${contact.length ? `<div style="font-size:12px;color:${MUTE};line-height:1.6;margin-top:4px">${contact.map(esc).join(' · ')}</div>` : ''}
 <div style="font-size:12px;color:${MUTE};margin-top:8px">Questions? Just reply to this email.</div>
 </td></tr></table></td></tr></table></body></html>`;
@@ -198,23 +256,26 @@ ${q.provisional ? section('Confirm your scope', working.notice) : section('What 
 }
 
 function invoiceEmail(q, links) {
-  const p = q.pricing, c = q.client, due = payments.nextDue(q) || { label: 'Balance', due: 0 }, adv = due.due;
+  const p = q.pricing, c = q.client, due = payments.nextDue(q), seller = q.issuer || company();
+  const hold = paymentNotice(q);
+  const next = hold || (due ? `Next instalment: ${due.label} · ${inr(due.due)}${paymentTerm(q, due) ? ` · ${paymentTerm(q, due)}` : ''}.` : 'Your balance is clear.');
+  const buyer = [c.company, c.buyerGstin && `GSTIN: ${c.buyerGstin}`, c.billingAddress, c.email].filter(Boolean);
   const body = `
 <tr><td style="padding:28px 32px 0">
 <p style="font-size:15px;margin:0 0 6px">Hi ${plain(c.name.split(' ')[0] || c.name)},</p>
-<p style="font-size:15px;line-height:1.6;margin:0;color:#374151">Thank you for accepting quotation ${esc(q.number)} for <b style="color:${INK}">${esc(headline(q))}</b>. Your tax invoice is below. ${adv ? `The ${esc(lower(due.label))} payment is due now.` : 'Your balance is clear.'}</p>
+<p style="font-size:15px;line-height:1.6;margin:0;color:#374151">Thank you for accepting quotation ${esc(q.number)} for <b style="color:${INK}">${esc(headline(q))}</b>. Your tax invoice is below. ${esc(next)}</p>
 </td></tr>
-<tr><td style="padding:20px 32px 0">${facts([['Invoice date', fmtDate(q.acceptedAt)], ['Invoice total', inr(p.total)], ['Due now', inr(adv)]])}</td></tr>
+<tr><td style="padding:20px 32px 0">${facts([['Invoice total', inr(p.total)], ['Received', inr(q.paidAmount || 0)], ['Balance', inr(payments.balanceOf(q))]])}</td></tr>
 <tr><td style="padding:24px 32px 0"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>
-<td valign="top" style="width:50%;padding-right:12px">${label('Billed to')}<div style="font-size:14px;line-height:1.6"><b>${plain(c.name)}</b>${c.company ? `<br>${plain(c.company)}` : ''}<br><span style="color:${MUTE}">${esc(c.email)}</span></div></td>
-<td valign="top" style="width:50%">${label('Billed by')}<div style="font-size:14px;line-height:1.6"><b>${esc(COMPANY.name)}</b>${companyLines().length ? `<br><span style="color:${MUTE}">${companyLines().map(esc).join('<br>')}</span>` : ''}</div></td>
+<td valign="top" style="width:50%;padding-right:12px">${label('Billed to')}<div style="font-size:14px;line-height:1.6"><b>${plain(c.name)}</b><br>${buyer.map(esc).join('<br>')}</div></td>
+<td valign="top" style="width:50%">${label('Billed by')}<div style="font-size:14px;line-height:1.6"><b>${esc(seller.name)}</b><br>${companyLines(seller).map(esc).join('<br>')}</div></td>
 </tr></table></td></tr>
-${section('Invoice details', scopeTable(q, { tax: true }))}
-${section('Payment schedule', paySchedule(q, { highlightFirst: true }))}
-<tr><td style="padding:24px 32px 32px">${links.pay && adv ? `${btn(links.pay, `Pay ${inr(adv)} ${lower(due.label)} by UPI`, true)}&nbsp;&nbsp;${btn(links.view, 'View or download invoice')}
+${section(`Invoice details · ${fmtDate(q.acceptedAt)}`, scopeTable(q, { tax: true }))}
+${section('Payment schedule', paySchedule(q))}
+<tr><td style="padding:24px 32px 32px">${links.pay && due && !hold ? `${btn(links.pay, `Pay ${inr(due.due)} ${esc(lower(due.label))} by UPI`, true)}&nbsp;&nbsp;${btn(links.view, 'View or download invoice')}
 <div style="font-size:12px;color:${MUTE};margin-top:14px;line-height:1.5">The payment page shows your current balance and a timed QR. If you have already paid, check its status instead of paying twice.</div>` : btn(links.view, 'View or download invoice', true)}
-<div style="font-size:12px;color:${MUTE};margin-top:14px;line-height:1.5">GST is split as CGST and SGST for an intra-state supply; inter-state clients are billed IGST. Keep this email for your records.</div></td></tr>`;
-  return wrap({ kind: 'Tax invoice', number: q.invoiceNumber, preheader: `Tax invoice ${q.invoiceNumber}: ${inr(p.total)}. ${due.label} due now ${inr(adv)}.`, body });
+<div style="font-size:12px;color:${MUTE};margin-top:14px;line-height:1.5">Keep this email for your records. Open the invoice to see the latest balance.</div></td></tr>`;
+  return wrap({ kind: 'Tax invoice', number: q.invoiceNumber, preheader: `Tax invoice ${q.invoiceNumber}: ${inr(p.total)}. ${next}`, body });
 }
 
 const sendQuoteEmail = (q, links) => deliver(q, 'quote',
@@ -225,18 +286,19 @@ function reminderEmail(q, links, { message, due }) {
   const paragraphs = String(message).split(/\n{2,}/).map((t) => `<p style="font-size:15px;line-height:1.6;margin:0 0 12px;color:#374151">${esc(t).replace(/\n/g, '<br>')}</p>`).join('');
   const body = `
 <tr><td style="padding:28px 32px 0"><p style="font-size:15px;margin:0 0 10px">Hi ${plain(first)},</p>${paragraphs}</td></tr>
-<tr><td style="padding:12px 32px 0">${facts([['Invoice', esc(q.invoiceNumber)], [`${esc(due.label)} due`, inr(due.due)], ['Balance', inr(payments.balanceOf(q))]])}</td></tr>
+<tr><td style="padding:12px 32px 0">${facts([['Invoice', esc(q.invoiceNumber)], [`${esc(due.label)}${paymentTerm(q, due) ? ` · ${esc(paymentTerm(q, due))}` : ''}`, inr(due.due)], ['Balance', inr(payments.balanceOf(q))]])}</td></tr>
 <tr><td style="padding:24px 32px 32px">${links.pay ? `${btn(links.pay, `Pay ${inr(due.due)} by UPI`, true)}&nbsp;&nbsp;` : ''}${btn(links.view, 'View invoice')}</td></tr>`;
-  return wrap({ kind: 'Payment reminder', number: q.invoiceNumber, preheader: `${due.label} of ${inr(due.due)} is due for ${q.invoiceNumber}`, body });
+  const term = paymentTerm(q, due);
+  return wrap({ kind: 'Payment reminder', number: q.invoiceNumber, preheader: `${due.label}: ${inr(due.due)}${term ? ` · ${term}` : ''} · ${q.invoiceNumber}`, body });
 }
 const sendReminderEmail = (q, links, opts) => deliver(q, 'reminder', opts.subject, reminderEmail(q, links, opts));
 const sendInvoiceEmail = (q, links) => deliver(q, 'invoice',
-  `Tax invoice ${q.invoiceNumber} · ${inr(q.pricing.total)} · ${COMPANY.name}`, invoiceEmail(q, links));
+  `Tax invoice ${q.invoiceNumber} · ${inr(q.pricing.total)} · ${company().name}`, invoiceEmail(q, links));
 
 // Pages the client sees after clicking a link in the email
-const clientPage = (title, inner, privateNonce = '') => `<!DOCTYPE html><html lang="en"><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
-<link rel=stylesheet href="/client.css"></head><body><div class=top><b class=badge aria-hidden=true>${esc(initial())}</b>${esc(COMPANY.name)}<span>${esc(title)}</span></div><main>${inner}
-<p class="note center">${esc([COMPANY.name, ...companyLines()].join(' · '))}</p></main>${privateNonce ? `<script nonce="${esc(privateNonce)}">if (location.search) history.replaceState(null, '', location.pathname);</script>` : ''}</body></html>`;
+const clientPage = (title, inner, privateNonce = '', branded = true) => `<!DOCTYPE html><html lang="en"><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
+<link rel=stylesheet href="/client.css"></head><body><div class=top><b class=badge aria-hidden=true>${branded ? esc(initial()) : 'Q'}</b>${branded ? esc(company().name) : 'QuoteDesk'}<span>${esc(title)}</span></div><main>${inner}
+<p class="note center">${branded ? esc([company().name, ...companyLines()].join(' · ')) : ''}</p></main>${privateNonce ? `<script nonce="${esc(privateNonce)}">if (location.search) history.replaceState(null, '', location.pathname);</script>` : ''}</body></html>`;
 
 const compactItems = (q, totalLabel) => {
   const p = q.pricing;
@@ -245,7 +307,7 @@ const compactItems = (q, totalLabel) => {
   return `<ul class=items>${main.map((l) => `<li><span>${esc(l.description)} <span class=muted>× ${esc(l.qty)}</span></span><span>${inr(l.amount)}</span></li>`).join('')}
 ${support ? `<li><span>Project management, testing &amp; quality</span><span>${inr(support)}</span></li>` : ''}
 ${p.rush ? `<li><span>Priority delivery</span><span>${inr(p.rush)}</span></li>` : ''}${p.discount ? `<li><span>${esc(p.discountLabel || 'Returning client discount')}</span><span>−${inr(p.discount)}</span></li>` : ''}
-<li><span class=muted>GST @ ${esc(p.gstPercent)}%</span><span>${inr(p.gst)}</span></li>
+${taxes(p, !!q.invoiceNumber).map(line => `<li><span class=muted>${esc(line.label)}</span><span>${inr(line.amount)}</span></li>`).join('')}
 <li class=tot><span>${totalLabel}</span><span>${inr(p.total)}</span></li></ul>`;
 };
 
@@ -268,19 +330,21 @@ function confirmPage(q, view, nonce = '') {
 // After accepting: confirmation, the invoice, what to pay now and what happens next
 function acceptedPage(q, view, pay, nonce = '') {
   const p = q.pricing, first = plain(q.client.name.split(' ')[0] || q.client.name), due = payments.nextDue(q) || { label: 'Balance', due: 0 }, adv = due.due;
+  const term = adv ? paymentTerm(q, due) : '';
+  const hold = paymentNotice(q);
   const later = payments.schedule(q).filter(m => m.status === 'upcoming');
   const mailed = q.invoiceDelivery && !q.invoiceDelivery.error;
-  const reply = COMPANY.email ? `<a class="b b2" href="mailto:${esc(COMPANY.email)}?subject=${encodeURIComponent(`Invoice ${q.invoiceNumber}`)}">Contact us</a>` : '';
+  const reply = company().email ? `<a class="b b2" href="mailto:${esc(company().email)}?subject=${encodeURIComponent(`Invoice ${q.invoiceNumber}`)}">Contact us</a>` : '';
   return clientPage(`Invoice ${q.invoiceNumber}`, `<div class=card>
 <div class=ok>✓</div><h1>Thank you, ${first}! Your project is confirmed.</h1>
 <p class=muted>You accepted quotation ${esc(q.number)} for ${esc(headline(q).replace(/^./, (m) => m.toLowerCase()))}.</p>
-<div class=facts><div><small>Tax invoice</small><b>${esc(q.invoiceNumber)}</b></div><div><small>Invoice total</small><b>${inr(p.total)}</b></div><div><small>${esc(due.label)} due now</small><b class=hi>${inr(adv)}</b></div></div>
-${pay && p.total - (q.paidAmount || 0) > 0 ? `<a class=b href="${esc(pay)}">Pay ${esc(lower(due.label))} by UPI</a><a class="b b2" href="${esc(view)}">View or download invoice</a>` : `<a class=b href="${esc(view)}">View or download invoice</a>`}${reply}
+<div class=facts><div><small>Tax invoice</small><b>${esc(q.invoiceNumber)}</b></div><div><small>Invoice total</small><b>${inr(p.total)}</b></div><div><small>${adv ? `Next · ${esc(due.label)}` : 'Balance'}</small><b class=hi>${inr(adv)}</b>${term ? `<small>${esc(term)}</small>` : ''}</div></div>
+${pay && p.total - (q.paidAmount || 0) > 0 ? `<a class=b href="${esc(pay)}">${hold ? 'Check payment status' : `Pay ${esc(lower(due.label))} by UPI`}</a><a class="b b2" href="${esc(view)}">View or download invoice</a>` : `<a class=b href="${esc(view)}">View or download invoice</a>`}${reply}
 </div>
 <div class=card><h2>What happens next</h2><ol class=steps>
 <li class=done><b>Quotation accepted</b><span class=muted>${fmtDate(q.acceptedAt)}</span></li>
-<li class=${mailed ? 'done' : ''}><b>${mailed ? 'Tax invoice emailed' : 'Tax invoice created'}</b><span class=muted>${mailed ? `Sent to ${esc(q.client.email)}. Not in your inbox? Check spam or promotions.` : 'Email delivery has not been confirmed. Use the invoice link above to save your copy.'}</span></li>
-<li class=${adv ? '' : 'done'}><b>${adv ? `${esc(due.label)} due: ${inr(adv)}` : 'Paid in full'}</b><span class=muted>${adv ? 'Scan the QR on the payment page. Already paid? Check your status before paying again.' : 'Thank you, we received your payment.'}</span></li>
+<li class=${mailed ? 'done' : ''}><b>${mailed ? 'Tax invoice submitted for email' : 'Tax invoice created'}</b><span class=muted>${mailed ? `Addressed to ${esc(q.client.email)}. Not in your inbox? Check spam or promotions.` : 'Email delivery has not been confirmed. Use the invoice link above to save your copy.'}</span></li>
+<li class=${adv ? '' : 'done'}><b>${adv ? `${esc(due.label)}: ${inr(adv)}${term ? ` · ${esc(term)}` : ''}` : 'Paid in full'}</b><span class=muted>${hold ? esc(hold) : adv ? 'Use the payment page. Already paid? Check your status before paying again.' : 'Thank you, we received your payment.'}</span></li>
 <li><b>Kick-off call</b><span class=muted>${esc(kickoffText(q))}, to plan screens, content and timelines.</span></li>
 <li><b>Delivery in about ${esc(p.timelineWeeks)} week${p.timelineWeeks > 1 ? 's' : ''}</b><span class=muted>${later.length ? esc(later.map((m) => `${m.pct}% ${lower(m.when || m.label)}`).join(', ')) + '.' : 'No further instalments scheduled.'}</span></li>
 </ol></div>
@@ -296,13 +360,13 @@ const js = value => JSON.stringify(value).replace(/[<>&\u2028\u2029]/g,
 function payPage(q, sched, nonce = '', bankFeed = false, active = null) {
   const first = plain(q.client.name.split(' ')[0] || q.client.name);
   const balance = q.pricing.total - (q.paidAmount || 0);
-  const rows = sched.map((m) => `<li><span><b>${esc(m.label)} · ${esc(m.pct)}%</b><br><span class=muted>${esc(m.when)}</span></span><span class=right>${inr(m.amount)}<br><span class="tag ${esc(m.status)}">${m.status === 'paid' ? 'Paid' : m.status === 'due' ? (m.paid ? `${inr(m.due)} due now` : 'Due now') : 'Later'}</span></span></li>`).join('');
+  const rows = sched.map((m) => `<li><span><b>${esc(m.label)} · ${esc(m.pct)}%</b><br><span class=muted>${esc(paymentTerm(q, m))}</span></span><span class=right>${inr(m.amount)}<br><span class="tag ${esc(m.status)}">${m.status === 'paid' ? 'Paid' : m.status === 'due' ? (m.paid ? `${inr(m.due)} pending` : 'Next') : 'Later'}</span></span></li>`).join('');
   const due = sched.find((m) => m.status === 'due');
   const previous = payments.unresolved(q);
   const initial = active || (previous && { id: previous.id, gateway: previous.gateway, status: previous.status, expiresAt: previous.expiresAt });
   return clientPage(`Pay invoice ${q.invoiceNumber}`, `<div class=card><h1>${balance > 0 ? `Hi ${first}, pay for invoice ${esc(q.invoiceNumber)}` : 'This invoice is fully paid'}</h1>
 <p class=muted>${esc(headline(q))}</p>
-<div class=facts><div><small>Invoice total</small><b>${inr(q.pricing.total)}</b></div><div><small>Received</small><b>${inr(q.paidAmount || 0)}</b></div><div><small>${due ? `${esc(due.label)} due now` : 'Balance'}</small><b class=hi>${inr(due ? due.due : balance)}</b></div></div>
+<div class=facts><div><small>Invoice total</small><b>${inr(q.pricing.total)}</b></div><div><small>Received</small><b>${inr(q.paidAmount || 0)}</b></div><div><small>${due ? `Next · ${esc(due.label)}` : 'Balance'}</small><b class=hi>${inr(due ? due.due : balance)}</b>${due && paymentTerm(q, due) ? `<small>${esc(paymentTerm(q, due))}</small>` : ''}</div></div>
 <h2>Payment schedule</h2><ul class=items>${rows}</ul></div>
 ${due ? `<div class=card id=paycard><h2>Pay ${inr(due.due)} by UPI</h2>
 ${(q.paidAmount || 0) > 0 ? `<div class=note role=status>Payment confirmed · ${inr(q.paidAmount)} received for this invoice. This is the next instalment. Check your bank for your own debit.</div>` : ''}
@@ -461,4 +525,4 @@ if ($('make')) {
 </script>`);
 }
 
-module.exports = { render, sendQuoteEmail, sendInvoiceEmail, sendReminderEmail, clientPage, confirmPage, acceptedPage, payPage, applySettings, company, esc, inr, emailMode: outbox.mode };
+module.exports = { render, documentData, paymentTerm, paymentNotice, sendQuoteEmail, sendInvoiceEmail, sendReminderEmail, clientPage, confirmPage, acceptedPage, payPage, company, esc, inr, emailMode: outbox.mode };

@@ -15,7 +15,7 @@ const random = () => crypto.randomBytes(32).toString('hex');
 const email = 'operator@fixture.invalid';
 const password = random() + 'A1';
 Object.assign(process.env, {
-  NODE_ENV: 'test', DATA_DIR: scratch, ADMIN_EMAIL: email, ADMIN_PASSWORD: password,
+  NODE_ENV: 'test', DATA_DIR: scratch,
   UPI_ID: 'merchant@fixture', QD_BANK_FEED_KEY: random(), OPENROUTER_API_KEY: random(),
   ADMIN_EMAIL_OTP_ENABLED: 'true', RESEND_API_KEY: random(), EMAIL_FROM: 'business@fixture.invalid',
 });
@@ -37,6 +37,8 @@ global.fetch = async (url, opts) => {
   }
   throw new Error('External services are disabled in this suite');
 };
+const fixture = require('./owner-fixture.cjs');
+const provider = fixture.install(email);
 const db = require('../backend/src/db');
 const { price } = require('../backend/src/pricing');
 const server = http.createServer(require('../backend/server'));
@@ -64,9 +66,10 @@ before(async () => {
   origin = `http://127.0.0.1:${server.address().port}`;
   process.env.PUBLIC_URL = origin;
   Date.now = () => clock;
-  const pending = await post('/api/auth/direct/login', { email, password });
+  assert.equal((await provider.google(post)).workspace, 'owner');
+  const pending = await fixture.enroll(post, password);
   assert.equal(pending.step, 'email-otp');
-  assert.equal((await post('/api/auth/direct/email-otp', { code: latestCode() })).ok, true);
+  assert.equal((await post('/api/auth/email-otp', { code: latestCode() })).ok, true);
 });
 after(async () => {
   Date.now = realTime;
@@ -81,7 +84,7 @@ const live = id => db.load().quotes.find(q => q.id === id);
 const quote = async fields => post('/api/inquiries', { ...web, autoSend: false, ...fields });
 async function confirmSetting(path, values, method = 'POST') {
   advance();
-  const start = await request(path, method, { current: password, ...values });
+  const start = await request(path, method, { current: password, appCode: fixture.appCode(), ...values });
   assert.equal(start.step, 'email-otp');
   return request(path, method, { ...values, code: latestCode() });
 }
@@ -718,7 +721,7 @@ test('workspace rules distinguish drafts, own records and invoices for each appr
   const members = ['writer@fixture.invalid', 'finance@fixture.invalid'];
   const profiles = [
     { email: members[0], scope: 'own', canDraft: true, canSeeInvoices: false },
-    { email: members[1], scope: 'workspace', canDraft: false, canSeeInvoices: true },
+    { email: members[1], scope: 'own', canDraft: false, canSeeInvoices: true },
   ];
   const result = await confirmSetting('/api/admin/google-members', { members, profiles }, 'PUT');
   const [writer, finance] = result.google.profiles;
@@ -727,20 +730,18 @@ test('workspace rules distinguish drafts, own records and invoices for each appr
   assert.equal(sec.canRead(writer, { staffId: writer.id }), true);
   assert.equal(sec.canRead(writer, { staffId: finance.id }), false);
   assert.equal(sec.canRead(writer, { staffId: writer.id, invoiceNumber: 'INV-1' }), false);
-  assert.equal(sec.canRead(finance, { staffId: writer.id, invoiceNumber: 'INV-1' }), true);
+  assert.equal(sec.canRead(finance, { staffId: writer.id, invoiceNumber: 'INV-1' }), false);
+  assert.equal(sec.canRead(finance, { staffId: finance.id, invoiceNumber: 'INV-2' }), true);
+  assert.equal(sec.canRead({ ...finance, scope: 'workspace' }, { staffId: writer.id }), false);
   assert.equal(result.devices.filter(row => row.current).length, 1);
   assert.ok(result.notices.some(row => row.text.includes('workspace access list')));
 });
 
-test('an email change needs both inboxes and a password change needs fresh verification; notices stay in Admin', async () => {
-  const next = 'updated@fixture.invalid';
-  const pending = await confirmSetting('/api/admin/email', { next });
-  assert.equal(pending.step, 'new-email-otp');
+test('owner address follows Google and a verified password change stays in Admin', async () => {
+  await assert.rejects(post('/api/admin/email', { next: 'retired@fixture.invalid' }), { status: 404 });
   assert.equal((await request('/api/admin/settings')).security.email, email);
-  assert.equal((await post('/api/admin/email', { next, addressCode: latestCode() })).ok, true);
-  assert.equal((await request('/api/admin/settings')).security.email, next);
   assert.equal((await confirmSetting('/api/admin/password', { next: random() + 'Z9' })).ok, true);
   const changes = (await request('/api/admin/settings')).notices.map(row => row.text);
-  assert.ok(changes.includes('Admin sign-in email changed'));
+  assert.ok(!changes.includes('Admin sign-in email changed'));
   assert.ok(changes.includes('Password changed'));
 });

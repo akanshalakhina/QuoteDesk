@@ -6,12 +6,13 @@ The diagrams describe the normal implementation. Route identifiers are HTTP path
 
 ```mermaid
 sequenceDiagram
-    participant Person as Owner / staff / customer
+    participant Person as Owner / permitted staff
+    participant Client as Document recipient
     participant App as QuoteDesk HTTP service
     participant Price as Scope and pricing
     participant Store as Workspace and journal
     participant Mail as Business mail
-    Person->>App: Enquiry or selected catalogue items
+    Person->>App: Internal brief or selected catalogue items
     App->>Price: Validate scope and role, choose services
     Price-->>App: Lines, questions, total and review flags
     App->>Store: Save quotation and review state
@@ -21,7 +22,7 @@ sequenceDiagram
         App->>Mail: Submit with original delivery identity
         App->>Store: Record outcome
     end
-    Person->>App: Confirm the current published document
+    Client->>App: Confirm the current published document
     alt Working estimate
         App->>Store: Save confirmed revision, approved total and target
         Person->>App: Owner finalises or reopens
@@ -34,7 +35,7 @@ sequenceDiagram
 | Input | Processing | Output or stopping condition |
 | --- | --- | --- |
 | `POST /api/public/scope` | Local candidate and scope rules | Suggestions only. No invoice, model call or private history. |
-| `POST /api/public/enquiry` or `POST /api/account/enquiries` | Structured details and brief, server checks, optional portal ownership | Stored enquiry. Explicit choices override inferred additions. |
+| `POST /api/inquiries` | Owner enters scope or selected items in New quote. Public and customer enquiry submission have been removed. | Stored quote. Explicit choices override inferred additions. |
 | `POST /api/staff/drafts` | Recheck staff grant, accept allowed fields, assign stable staff identity | Review draft; no AI, automatic send, discount or collection. |
 | `POST /api/inquiries` or quote `copy` | Create or reuse scope, apply current approved rates, validate total | New identity. Copied work always needs review. |
 | `POST /api/admin/compare` | Catalogue first, like-unit recent references, optional grouping or a separate owner-requested cited search on a generic name and unit | Known service, comparison or clarification. No change to a price without explicit action. |
@@ -67,7 +68,13 @@ The original email link is validated for the current publication. A 30-minute do
 
 For a separate statement entry on a paid or retired direct QR, the owner submits `bank-extra`. The hold creates a `credit-review` journal event, not a payment. The Overview review filter shows the entry even on a fully paid invoice. `bank-return` records a confirmed return and a `credit-returned` event. The archive verifier rebuilds the exception states, including entries selected from tied credits, independently of billed and received totals.
 
-## 3. Stored action to audit and recovery
+## 3. Admin payment reminders and downloads
+
+- `GET /api/admin/reminders` reads issued invoices, subtracts posted receipts and checks outstanding QR requests. The list, preview and exports share the same amounts and dates. The next milestone uses the saved invoice terms. If they specify an event instead of a date, an internal follow-up replaces a collection deadline. Pending receipts stay visible but are excluded from collection totals. A read does not send email or create payments.
+- The protected cron or standalone timer runs at 09:00 IST. Each business’s verified owner and admins receive individual messages. Immediately before each send, the job rechecks the workspace role, Google binding, account verification and mailbox suppression under a write lease. Each India-day delivery records a per-inbox outcome and fingerprint, not the email body. A retry skips previously accepted inboxes. The dashboard always shows current balances.
+- `POST /api/admin/export` accepts the report type, format and ordered row keys from an authenticated owner. The server rechecks the selected versions, records the export request and renders only the allowed columns. It rejects stale selections rather than mixing record versions. PDF, Excel, CSV and JSON reports are not restorable backups.
+
+## 4. Stored action to audit and recovery
 
 1. The application attributes a supported action to a short role/device label when available. Committed changes, selected verification outcomes and processed commands carry start and finish times. For refused, authorised workspace edits the logger records “Not completed” against the committed snapshot, not the partially edited record. Ordinary views and network outages are outside this timeline.
 2. Business mail is reserved with the record before delivery. A delivery result is recorded separately. An uncertain result requires reconciliation, not another invoice or duplicate send.

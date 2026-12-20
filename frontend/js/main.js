@@ -8,8 +8,10 @@ import { detail } from './views/detail.js';
 import { settings, publicPricing } from './views/settings.js';
 import { templateView } from './views/templates.js';
 import { history } from './views/history.js';
-import { admin } from './views/admin.js';
-import { login, adminLogin, personalPortal } from './views/login.js';
+import { admin, staffReview } from './views/admin.js';
+import { reminders } from './views/reminders.js';
+import { login, personalPortal } from './views/login.js';
+import { showWorkspace, watchWorkspaceForms, offerReminderWorkspace } from './workspaces.js';
 
 // The CSP blocks inline style attributes. Data-driven sizes (progress bars) and
 // chart segments are set through the CSSOM from numeric data attributes only.
@@ -37,13 +39,14 @@ if (typeof MutationObserver === 'function') {
 applyGeometry(document.body);
 
 const view = $('#view');
+watchWorkspaceForms(view);
 let rateCard = null;
 let team = null;
 let current = null; // view handle with optional tick()
 
 // ---------- static chrome ----------
-const NAV = { overview: [I.overview, 'Overview'], review: [I.inbox, 'Review desk'], archive: [I.archive, 'Archive'], quotes: [I.file, 'Quotes'], history: [I.clock, 'History'], settings: [I.sliders, 'Rate card'], admin: [I.shield, 'Admin'] };
-$$('.nav a').forEach((a) => { const [ic, label] = NAV[a.dataset.nav]; a.innerHTML = `${ic}<span>${label}</span>${a.dataset.nav === 'review' ? '<span class="count" data-count></span>' : a.dataset.nav === 'archive' ? '<span class="count" data-archive-count></span>' : ''}`; });
+const NAV = { overview: [I.overview, 'Overview'], review: [I.inbox, 'Review desk'], archive: [I.archive, 'Archive'], quotes: [I.file, 'Quotes'], history: [I.clock, 'History'], reminders: [I.bell, 'Reminders'], settings: [I.sliders, 'Rate card'], admin: [I.shield, 'Admin'], invite: [I.member, 'Staff workspaces'] };
+$$('.nav a').forEach((a) => { const [ic, label] = NAV[a.dataset.nav]; a.innerHTML = `${ic}<span>${label}</span>${a.dataset.nav === 'reminders' ? '<span class="count" data-reminder-count></span>' : a.dataset.nav === 'review' ? '<span class="count" data-count></span>' : a.dataset.nav === 'archive' ? '<span class="count" data-archive-count></span>' : ''}`; });
 $('.newbtn').innerHTML = `${I.plus}New quote`;
 $('#openNav').innerHTML = I.menu;
 $('#closeNav').innerHTML = I.x;
@@ -91,6 +94,7 @@ async function refreshNav(records) {
   try {
     const qs = Array.isArray(records) ? records : await api('/api/quotes');
     if (team?.workspace !== 'team') return;
+    if (team.admin) $('[data-reminder-count]').textContent = qs.filter(q => q.status === 'accepted' && q.invoiceNumber && q.balance > 0).length || '';
     const open = qs.filter(q => isDraft(q) && q.reviewBucket !== 'archive');
     $('[data-archive-count]').textContent = qs.filter(q => q.reviewBucket === 'archive').length || '';
     const risk = open.some((q) => stageOf(q) !== 'on_track');
@@ -111,7 +115,7 @@ function guestView(name) {
     quotes: ['Quotes', 'Quotations and invoices are private. Sign in to view the records you can access.'],
     quote: ['Quote details', 'Use the link in your invoice email, or verify your account to view this record.'],
     history: ['History', 'Sales history, payments and transaction references are private.'],
-    new: ['New quote', 'You can send an enquiry without an account. Creating team quotes requires admin access.'],
+    new: ['New quote', 'Only the owner and approved staff can create quotes.'],
   };
   const [title, description] = pages[name] || ['Workspace', 'Choose a section in the sidebar.'];
   view.innerHTML = `<div class="head"><div><h1>${title}</h1><p>Guest workspace</p></div></div>
@@ -182,17 +186,37 @@ async function route(soft = false) {
   current = null;
   if (name === 'overview') return showOverview(version, soft);
   const y = window.scrollY;
-  // Render the sign-in flow in its own tab mount. An in-flight verification cannot
-  // paint a password form into a different tab after navigation.
-  if (name === 'admin' && !team?.admin) {
+  if (name === 'reminders' && sub && team?.workspace === 'team' && sub !== team.workspaceId) {
+    document.title = 'Reminders · QuoteDesk';
+    return offerReminderWorkspace(view, team, sub);
+  }
+  if (['admin', 'invite', 'reminders'].includes(name) && !team?.admin) {
+    if (team?.workspace === 'guest') location.replace('/?access=account#' + name);
+    else location.replace('#overview');
+    return;
+  }
+  if (name === 'invite' && sub) {
     const mount = document.createElement('div');
     view.replaceChildren(mount);
-    document.title = 'Admin sign in · QuoteDesk';
-    adminLogin(mount, () => {
-      const back = takeReturn();
-      if (back) window.history.replaceState(null, '', '/?view=dashboard' + back);
-      location.reload();
-    }, { direct: team?.workspace !== 'team', recoveryEnabled: team?.recoveryEnabled });
+    document.title = 'Staff workspace · QuoteDesk';
+    await staffReview(mount, sub);
+    if (!soft && mount.isConnected) {
+      view.focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    }
+    return;
+  }
+  if (name === 'reminders') {
+    const mount = document.createElement('div');
+    view.replaceChildren(mount);
+    document.title = 'Reminders · QuoteDesk';
+    current = reminders(mount, number => {
+      if (!locked.on && version === routeVersion) $('[data-reminder-count]').textContent = number || '';
+    });
+    if (!soft) {
+      view.focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    }
     return;
   }
   if (name === 'settings' && sub === 'templates') {
@@ -216,7 +240,7 @@ async function route(soft = false) {
     return;
   }
   if (team?.workspace === 'personal') {
-    if (['overview', 'quotes', 'history', 'quote', 'new'].includes(name)) {
+    if (['overview', 'quotes', 'history', 'quote'].includes(name)) {
       await personalPortal(view, team, name);
     } else {
       const title = NAV[name]?.[1] || 'Workspace';
@@ -232,7 +256,7 @@ async function route(soft = false) {
     const ctx = { canManage: team?.admin === true, canDraft: team?.admin || team?.canDraft, sub, id: sub, rateCard, refreshNav, setRateCard: (rc) => { rateCard = rc; } };
     if (locked.on || version !== routeVersion) return;
     if (name === 'new' && !ctx.canManage && !team.canDraft) {
-      view.innerHTML = '<div class="head"><div><h1>New quote</h1><p>Ask the owner for permission to create drafts.</p></div></div>';
+      view.innerHTML = '<div class="head"><div><h1>New quote</h1><p>Ask your admin for permission to create drafts.</p></div></div>';
       document.title = 'New quote · QuoteDesk';
       return;
     }
@@ -250,10 +274,12 @@ async function route(soft = false) {
     }
     else if (name === 'settings') await settings(view, ctx);
     else if (name === 'history') await history(view, ctx);
-    else if (name === 'admin') await admin(view, ctx);
+    else if (name === 'admin' || name === 'invite') {
+      await admin(view, { ...ctx, sub: name === 'invite' ? 'invite' : sub });
+    }
     else { location.hash = 'overview'; return; }
     if (locked.on || version !== routeVersion) return;
-    document.title = `${{ new: 'New quote', review: 'Review desk', archive: 'Archive', quotes: 'Quotes', quote: 'Quote', history: 'History', settings: 'Rate card', admin: 'Admin' }[name] || 'Overview'} · QuoteDesk`;
+    document.title = `${{ new: 'New quote', review: 'Review desk', archive: 'Archive', quotes: 'Quotes', quote: 'Quote', history: 'History', settings: 'Rate card', admin: 'Admin', invite: 'Staff workspaces' }[name] || 'Overview'} · QuoteDesk`;
   } catch (e) {
     view.innerHTML = `<div class="card"><div class="empty"><b>Could not load this page</b><span>${esc(e.message)}</span><button class="u-mt-8px btn" data-retry>Try again</button></div></div>`;
     $('[data-retry]', view)?.addEventListener('click', route);
@@ -275,13 +301,15 @@ function takeReturn() {
   try {
     const hash = sessionStorage.getItem(RETURN_KEY) || '';
     sessionStorage.removeItem(RETURN_KEY);
-    return /^#[\w-]{1,80}$/.test(hash) && hash !== '#admin' ? hash : '';
+    return /^#[\w-]{1,80}$/.test(hash) ? hash : '';
   } catch { return ''; }
 }
-function sessionEnded() {
+function sessionEnded(reason) {
   if (locked.on) return;
   const adminWasOpen = team?.admin;
-  rememberReturn();
+  const switched = reason === 'workspace';
+  if (switched) takeReturn();
+  else rememberReturn();
   locked.on = true;
   stopSession();
   clearTab();
@@ -296,18 +324,21 @@ function sessionEnded() {
   view.replaceChildren();
   $('[data-who]').textContent = '';
   $('[data-ov-profile]').replaceChildren();
+  showWorkspace({});
   $('#toasts').replaceChildren();
   const dialog = $('#dlg');
   if (dialog.open) dialog.close();
   dialog.replaceChildren();
-  document.title = 'Session ended · QuoteDesk';
+  const title = switched ? 'Workspace changed' : 'Session ended';
+  document.title = title + ' · QuoteDesk';
   const host = $('#login');
-  host.innerHTML = `<section class="card session-ended"><h1>Session ended</h1>
-    <p>Sign in again to open your workspace.</p>
-    <button class="primary" type="button" data-return>Sign in again</button></section>`;
+  host.innerHTML = `<section class="card session-ended"><h1>${title}</h1>
+    <p>${switched ? 'Your active business or access changed. This tab has been cleared.' : 'Sign in again to open your workspace.'}</p>
+    <button class="primary" type="button" data-return>${switched ? 'Open current workspace' : 'Sign in again'}</button></section>`;
   const button = $('[data-return]', host);
   button.onclick = () => {
-    window.history.replaceState(null, '', adminWasOpen ? '/?view=dashboard#admin' : '/?access=account');
+    const destination = adminWasOpen ? '/?view=dashboard#admin' : '/?access=account';
+    window.history.replaceState(null, '', switched ? '/#overview' : destination);
     location.reload();
   };
   button.focus();
@@ -325,12 +356,25 @@ function locked() {
   login($('#login'), unlocked);
 }
 function syncRole() {
+  const staff = team.workspace === 'team' && !team.admin;
+  showWorkspace(team);
+  $('[data-nav="admin"]').hidden = !team.admin;
+  $('[data-nav="invite"]').hidden = !team.admin;
+  $('[data-nav="reminders"]').hidden = !team.admin;
+  $('[data-reminder-count]').textContent = team.admin && team.reminderCount || '';
+  $('.nav-label').textContent = staff ? 'Staff workspace' : 'Workspace';
+  $('.nav-group').textContent = team.admin ? 'Management' : 'Services';
+  $('[data-nav="quotes"] span').textContent = staff ? 'My quotes' : 'Quotes';
+  $('.newbtn').innerHTML = I.plus + (staff ? 'New draft' : 'New quote');
+  $('#mNew').setAttribute('aria-label', staff ? 'New draft' : 'New quote');
+  $('[data-nav="review"] span').textContent = staff ? 'Awaiting review' : 'Review desk';
+  for (const key of ['review', 'archive']) $('[data-nav="' + key + '"]').hidden = team.workspace === 'personal';
   $('[data-ov-profile]').innerHTML = profileMarkup(team);
   $('.newbtn').hidden = !(team?.admin || team?.canDraft);
   $('#mNew').hidden = !(team?.admin || team?.canDraft);
-  $('[data-role-label]').textContent = team.admin ? 'Administrator' : team.workspace === 'team' ? (team.scope === 'own' ? 'My records' : 'Team workspace') : team.workspace === 'personal' ? 'Client account' : 'Guest workspace';
+  $('[data-role-label]').textContent = team.admin ? (team.workspaceRole === 'owner' ? 'Owner · Administrator' : 'Administrator') : team.workspace === 'team' ? 'Staff · My records' : team.workspace === 'personal' ? 'Client account' : 'Guest workspace';
   const guest = team.workspace === 'guest';
-  $('[data-who]').textContent = guest ? 'Guest workspace' : `${team.email} · ${team.admin ? 'Admin' : team.workspace === 'team' ? 'Team' : 'My account'}`;
+  $('[data-who]').textContent = guest ? 'Guest workspace' : `${team.email} · ${team.admin ? 'Admin' : team.workspace === 'team' ? 'Staff' : 'My account'}`;
   $('[data-signout]').innerHTML = `${I.logout}${guest ? 'Exit' : 'Sign out'}`;
   if (guest) {
     $('[data-count]').textContent = '';
@@ -347,9 +391,19 @@ async function unlocked(me) {
   $('#shell').hidden = false;
   syncRole();
   stopSession();
-  stopSession = watchSession(me, api, sessionEnded, toast);
+  stopSession = watchSession(me, api, sessionEnded, toast, showWorkspace);
   if (!locked.on) route();
 }
+window.addEventListener('quotedesk-workspaces-updated', async () => {
+  const currentAccount = team;
+  try {
+    const listing = await api('/api/workspaces');
+    if (team === currentAccount && listing.workspaceContext === team?.workspaceContext) {
+      team.workspaces = listing.workspaces;
+      showWorkspace(team);
+    }
+  } catch { /* A status refresh checks membership independently. */ }
+});
 onSignedOut(sessionEnded);
 locked();
 
@@ -358,6 +412,7 @@ setInterval(() => {
   if (document.hidden || locked.on || team?.workspace !== 'team') return;
   current?.tick?.();
   const name = (location.hash || '#overview').slice(1).split('-')[0];
+  if (name === 'reminders') return;
   if (['overview', 'review', 'archive', 'quotes', ''].includes(name) && !document.querySelector('input:focus, select:focus, textarea:focus, [data-select-row]:checked') && !$('#dlg').open) route(true);
   else refreshNav();
 }, 60000);

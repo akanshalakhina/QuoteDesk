@@ -19,7 +19,7 @@ Object.assign(process.env, {
   AUTH0_DOMAIN: 'accounts.desk.invalid', AUTH0_CLIENT_ID: 'fixture-app', AUTH0_CLIENT_SECRET: random(),
   ADMIN_ACCOUNT_SUB: 'auth0|owner-fixture',
   GOOGLE_CLIENT_ID: 'fixture.apps.googleusercontent.com', GOOGLE_OWNER_EMAIL: 'fixtureowner@gmail.com',
-  ADMIN_PASSWORD: random(), RAZORPAY_WEBHOOK_SECRET: random(), RAZORPAY_KEY_ID: random(),
+  ADMIN_PASSWORD: random() + 'Z9', RAZORPAY_WEBHOOK_SECRET: random(), RAZORPAY_KEY_ID: random(),
   RAZORPAY_KEY_SECRET: random(), RESEND_WEBHOOK_SECRET: 'whsec_' + crypto.randomBytes(32).toString('base64'),
 });
 const networkFetch = global.fetch;
@@ -44,6 +44,15 @@ global.fetch = async (url, opts) => {
   throw new Error('Unexpected external request');
 };
 dns.resolveMx = async () => [{ exchange: 'mx.desk.invalid', priority: 1 }];
+const fixture = require('./owner-fixture.cjs');
+fixture.testDevice();
+const realNow = Date.now;
+let shift = 0;
+Date.now = () => realNow() + shift;
+function freshCode() {
+  shift += 31000;
+  return fixture.appCode();
+}
 const handler = require('../backend/server');
 const db = require('../backend/src/db');
 const sec = require('../backend/src/security');
@@ -67,6 +76,7 @@ async function httpCall(route, method = 'GET', body, headers = {}) {
   return { status: res.status, headers: res.headers, value: res.headers.get('content-type')?.includes('application/json') ? JSON.parse(content) : content };
 }
 after(async () => {
+  Date.now = realNow;
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
   fs.rmSync(scratch, { recursive: true, force: true });
@@ -119,33 +129,32 @@ test('anonymous requests cannot read private routes; logout does not create anon
   assert.equal(db.load().audit.length, n);
 });
 test('bounded request reader supports JSON and rejects wrong shape or oversized input', async () => {
-  assert.equal((await httpCall('/api/public/enquiry', 'POST', [])).status, 400);
-  assert.equal((await httpCall('/api/public/enquiry', 'POST', 'x'.repeat(1000001))).status, 413);
-  assert.equal((await httpCall('/api/public/enquiry', 'POST', { website: 'bot' })).status, 200);
+  assert.equal((await httpCall('/api/public/scope', 'POST', [], appHeaders)).status, 400);
+  assert.equal((await httpCall('/api/public/scope', 'POST', 'x'.repeat(1000001), appHeaders)).status, 413);
+  assert.equal((await httpCall('/api/public/enquiry', 'POST', {}, appHeaders)).status, 404);
 });
 test('team-bound admin login cannot be initiated without a provisioned internal team session', async () => {
   const res = await httpCall('/api/auth/login', 'POST', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }, appHeaders);
   assert.equal(res.status, 401);
   assert.equal(res.headers.get('set-cookie'), null);
 });
-test('standalone bootstrap checks env credentials and creates a browser-bound password session', async () => {
-  const attempt = await httpCall('/api/auth/direct/login', 'POST', {
-    email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD,
-  }, appHeaders);
-  assert.equal(attempt.status, 200);
-  assert.deepEqual(attempt.value, { ok: true, email: process.env.ADMIN_EMAIL });
-  const cookies = attempt.headers.getSetCookie().map(line => line.split(';')[0]);
-  const device = cookies.find(c => c.startsWith('qd_admin_device='));
-  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: device })).status, 401);
-  assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: cookies.join('; ') })).status, 200);
+test('standalone email/password administration is retired', async () => {
+  for (const path of ['/api/auth/direct/login', '/api/auth/direct/email-otp']) {
+    const response = await httpCall(path, 'POST', {}, appHeaders);
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get('set-cookie'), null);
+  }
 });
 
-test('team sign-in does not grant admin; verified admin email and password grant access in one step', async () => {
+test('owner signs in with Google and verifies the app before choosing a password', async () => {
   primary = await teamSignIn();
   assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, primaryAuth())).status, 403);
-  const result = await httpCall('/api/auth/login', 'POST', { email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }, primaryAuth());
+  const setup = body => httpCall('/api/auth/setup', 'POST', body, primaryAuth());
+  assert.equal((await setup({ action: 'start' })).value.step, 'verify');
+  assert.equal((await setup({ action: 'verify', appCode: fixture.appCode() })).value.step, 'password');
+  const result = await setup({ action: 'finish', next: process.env.ADMIN_PASSWORD });
   assert.equal(result.status, 200);
-  assert.deepEqual(result.value, { ok: true, email: process.env.ADMIN_EMAIL });
+  assert.deepEqual(result.value, { ok: true, email: process.env.GOOGLE_OWNER_EMAIL });
   const cookie = result.headers.get('set-cookie');
   assert.match(cookie, /HttpOnly/);
   assert.match(cookie, /SameSite=Strict/);
@@ -157,20 +166,20 @@ test('UPI settings need the app header and step-up authentication', async () => 
   const cfg = { upiId: 'merchant@bank', payeeName: 'Test', qrMinutes: 10 };
   assert.equal((await httpCall('/api/admin/payment', 'PUT', cfg, { cookie: `${primary}; ${session}` })).status, 403);
   assert.equal((await httpCall('/api/admin/payment', 'PUT', cfg, auth())).status, 400);
-  assert.equal((await httpCall('/api/admin/payment', 'PUT', { ...cfg, current: process.env.ADMIN_PASSWORD }, auth())).status, 200);
+  assert.equal((await httpCall('/api/admin/payment', 'PUT', { ...cfg, current: process.env.ADMIN_PASSWORD, appCode: freshCode() }, auth())).status, 200);
 });
 test('admin approval grants Google users read-only access, and removing approval invalidates their sessions', async () => {
   const member = { email: 'fixture-member@gmail.com', sub: 'member-fixture' };
   const changes = { members: [member.email] };
   assert.equal((await httpCall('/api/admin/google-members', 'PUT', changes, primaryAuth())).status, 403);
   assert.equal((await httpCall('/api/admin/google-members', 'PUT', changes, auth())).status, 400);
-  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { ...changes, current: process.env.ADMIN_PASSWORD }, auth())).status, 200);
+  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { ...changes, current: process.env.ADMIN_PASSWORD, appCode: freshCode() }, auth())).status, 200);
   const signed = await googleAttempt(member);
   assert.equal(signed.status, 200);
   const memberHeaders = { ...appHeaders, cookie: signed.headers.getSetCookie().find(c => c.startsWith('qd_team=')).split(';')[0] };
   assert.equal((await httpCall('/api/history', 'GET', undefined, memberHeaders)).status, 200);
   assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, memberHeaders)).status, 403);
-  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { members: [], current: process.env.ADMIN_PASSWORD }, auth())).status, 200);
+  assert.equal((await httpCall('/api/admin/google-members', 'PUT', { members: [], current: process.env.ADMIN_PASSWORD, appCode: freshCode() }, auth())).status, 200);
   assert.equal((await httpCall('/api/history', 'GET', undefined, memberHeaders)).status, 401);
 });
 test('dynamic templates cover the saved service catalogue and reprice without creating an enquiry', async () => {
@@ -205,7 +214,7 @@ test('a named template persists with scope only, stays team-only, and follows ch
     assert.equal(saved.status, 201);
     const id = saved.value.id;
     assert.equal((await httpCall('/api/admin/templates', 'POST', data, auth())).status, 400);
-    const internal = await httpCall('/api/templates', 'GET', undefined, primaryAuth());
+    const internal = await httpCall('/api/templates', 'GET', undefined, auth());
     assert.ok(internal.value.templates.some(t => t.id === id && t.name === data.name));
     assert.ok(!(await httpCall('/api/public/templates')).value.templates.some(t => t.id === id));
     const fromDisk = JSON.parse(fs.readFileSync(path.join(scratch, 'ratecard.json'), 'utf8'));
@@ -218,7 +227,7 @@ test('a named template persists with scope only, stays team-only, and follows ch
     assert.ok((await preview()).value.total > oldPrice);
     fromDisk.catalog = fromDisk.catalog.filter(c => c.id !== 'maintenance');
     db.saveRateCard(fromDisk);
-    const refreshed = await httpCall('/api/templates', 'GET', undefined, primaryAuth());
+    const refreshed = await httpCall('/api/templates', 'GET', undefined, auth());
     assert.equal(refreshed.value.templates.find(t => t.id === id).unavailable, true);
     assert.equal((await preview()).status, 400);
   } finally { db.saveRateCard(before); }
@@ -228,7 +237,7 @@ test('password rotation invalidates other sessions and outstanding login tickets
   db.load().sessions.push({ accountSid: db.load().sessions.find(s => s.accountSid).accountSid, hash: crypto.createHash('sha256').update(other).digest('hex'), until: Date.now() + 60000 });
   const next = random() + 'a1';
   rotatedPassword = next;
-  const result = await httpCall('/api/admin/password', 'POST', { current: process.env.ADMIN_PASSWORD, next }, auth());
+  const result = await httpCall('/api/admin/password', 'POST', { current: process.env.ADMIN_PASSWORD, appCode: freshCode(), next }, auth());
   assert.equal(result.status, 200);
   assert.equal(db.load().loginTicket, null);
   assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: `${primary}; qd_session=${other}` })).status, 403);
@@ -318,6 +327,8 @@ test('normal QR credit, manual payment, milestone balance and History still work
   quote.payRequests.push(second);
   const p = charge('pay_other');
   p.notes.request_id = second.id;
+  // The gateway association lookup for this second QR must list its own capture.
+  lookup = [p];
   assert.equal((await deliver(p, { id: second.gatewayId })).ok, true);
   const paid = await httpCall(`/api/quotes/${quote.id}/pay`, 'POST', { mode: 'Cash', amount: 100 }, auth());
   assert.equal(paid.value.paidAmount, 1100);
@@ -489,17 +500,29 @@ test('Redis write lock: overlapping saves both survive, stale or unlocked writer
     })().catch(e => { console.error(e); process.exit(1); });`);
   assert.equal(child.status, 0, child.stderr);
 });
-test('three simultaneous public enquiries on Redis all persist with distinct quote numbers', () => {
+test('three simultaneous owner entries on Redis all persist with distinct quote numbers', () => {
   const child = redisChild(`
     const http = require('node:http');
+    const fixture = require('./tests/owner-fixture.cjs');
     require('node:dns').promises.resolveMx = async () => [{ exchange: 'mx.desk.invalid', priority: 1 }];
     const realFetch = global.fetch;
     global.fetch = (url, opts) => String(url).startsWith('https://redis.invalid') ? mockRedis(opts) : realFetch(url, opts);
+    const idp = fixture.install('operator@fixture.invalid');
     const server = http.createServer(require('./backend/server'));
     server.listen(0, '127.0.0.1', async () => {
       try {
         const origin = 'http://127.0.0.1:' + server.address().port;
-        const send = n => realFetch(origin + '/api/public/enquiry', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        const jar = new Map();
+        const headers = () => ({ 'Content-Type': 'application/json', 'X-Requested-With': 'quotedesk', cookie: [...jar.values()].join('; ') });
+        const submit = async (route, data) => {
+          const reply = await realFetch(origin + route, { method: 'POST', headers: headers(), body: JSON.stringify(data) });
+          for (const row of reply.headers.getSetCookie()) jar.set(row.split('=')[0],row.split(';')[0]);
+          assert.equal(reply.status, 200, route);
+          return reply.json();
+        };
+        await idp.google(submit);
+        await fixture.enroll(submit, process.env.ADMIN_PASSWORD);
+        const send = n => realFetch(origin + '/api/inquiries', { method: 'POST', headers: headers(),
           body: JSON.stringify({ name: 'Client ' + n, email: 'client' + n + '@desk.invalid', text: 'Need a simple 5 page company website with login' }) })
           .then(async r => ({ status: r.status, body: await r.json() }));
         const results = await Promise.all([send(1), send(2), send(3)]);
@@ -520,14 +543,26 @@ test('three simultaneous public enquiries on Redis all persist with distinct quo
 test('a client Accept click during a busy save gets a readable retry page, then succeeds on the next try', () => {
   const child = redisChild(`
     const http = require('node:http');
+    const fixture = require('./tests/owner-fixture.cjs');
     require('node:dns').promises.resolveMx = async () => [{ exchange: 'mx.desk.invalid', priority: 1 }];
     const realFetch = global.fetch;
     global.fetch = (url, opts) => String(url).startsWith('https://redis.invalid') ? mockRedis(opts) : realFetch(url, opts);
+    const idp = fixture.install('operator@fixture.invalid');
     const server = http.createServer(require('./backend/server'));
     server.listen(0, '127.0.0.1', async () => {
       try {
         const origin = 'http://127.0.0.1:' + server.address().port;
-        const made = await realFetch(origin + '/api/public/enquiry', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        const jar = new Map();
+        const headers = () => ({ 'Content-Type': 'application/json', 'X-Requested-With': 'quotedesk', cookie: [...jar.values()].join('; ') });
+        const submit = async (route, data) => {
+          const reply = await realFetch(origin + route, { method: 'POST', headers: headers(), body: JSON.stringify(data) });
+          for (const row of reply.headers.getSetCookie()) jar.set(row.split('=')[0],row.split(';')[0]);
+          assert.equal(reply.status, 200, route);
+          return reply.json();
+        };
+        await idp.google(submit);
+        await fixture.enroll(submit, process.env.ADMIN_PASSWORD);
+        const made = await realFetch(origin + '/api/inquiries', { method: 'POST', headers: headers(),
           body: JSON.stringify({ name: 'Accept client', email: 'accept@desk.invalid', text: 'Need a simple 5 page company website with login' }) });
         assert.equal(made.status, 201);
         const first = () => JSON.parse(store.get('quotedesk:db')).quotes[0];
@@ -667,7 +702,7 @@ test('cache-first enquiry: exactly ₹2 lakh sends, client acceptance emails the
     db.saveRateCard(rc);
     learn(brief, [{ id: 'web_pages', qty: 1 }], 'low', 'normal');
     const before = messages();
-    const send = await httpCall('/api/public/enquiry', 'POST', client);
+    const send = await httpCall('/api/inquiries', 'POST', client, auth());
     assert.equal(send.status, 201);
     const first = db.load().quotes.find(q => q.number === send.value.number);
     assert.equal(first.extraction.source, 'cache-exact');
@@ -688,12 +723,12 @@ test('cache-first enquiry: exactly ₹2 lakh sends, client acceptance emails the
 
     rc.rates.dev = 200001;
     db.saveRateCard(rc);
-    const held = await httpCall('/api/public/enquiry', 'POST', client);
+    const held = await httpCall('/api/inquiries', 'POST', client, auth());
     assert.equal(held.status, 201);
     const second = db.load().quotes.find(q => q.number === held.value.number);
     assert.equal(second.extraction.source, 'cache-exact');
     const url = `/api/quotes/${second.id}`;
-    const draft = (await httpCall(url, 'GET', undefined, primaryAuth())).value;
+    const draft = (await httpCall(url, 'GET', undefined, auth())).value;
     assert.equal(draft.pricing.total, 200001);
     assert.equal(draft.status, 'needs_review');
     assert.equal(draft.reviewBucket, 'archive');
@@ -851,7 +886,7 @@ test('AI text for clients is plain courtesy: links, contacts and payment talk ar
   assert.equal(safeAiSentence('<b>Thank you</b> for your enquiry about a booking app.'), 'Thank you for your enquiry about a booking app.');
   assert.equal(safeAiSentence('x'.repeat(400)), '');
 });
-test('the admin can edit the email opening line on a draft; AI summary needs a connected model', async () => {
+test('the owner edits the email opening line and builds a scope summary without AI', async () => {
   const outbox = path.join(scratch, 'outbox');
   const draft = (await httpCall('/api/inquiries', 'POST', { name: 'Opener Client', email: 'opener@desk.invalid', mode: 'catalog', items: [{ id: 'web_pages', qty: 1 }], text: 'A one page website for a bakery', autoSend: false }, auth())).value;
   assert.ok(['ready', 'needs_review'].includes(draft.status));
@@ -863,8 +898,9 @@ test('the admin can edit the email opening line on a draft; AI summary needs a c
   const mail = fs.readdirSync(outbox).filter(f => !before.has(f)).map(f => fs.readFileSync(path.join(outbox, f), 'utf8')).join('');
   assert.match(mail, /Lovely to hear about your bakery\. Here is our quotation for/);
   const brief = await httpCall(`/api/quotes/${draft.id}/brief`, 'POST', {}, auth());
-  assert.equal(brief.status, 400);
-  assert.match(brief.value.error, /AI is not connected/);
+  assert.equal(brief.status, 200);
+  assert.ok(brief.value.extraction.brief.length);
+  assert.ok(brief.value.extraction.brief.every(line => typeof line === 'string'));
 });
 test('payment reminders are drafted for the admin, sent only on approval, and limited per day', async () => {
   const outbox = path.join(scratch, 'outbox');
@@ -940,11 +976,9 @@ test('normal signups cannot become administrators or see another account’s rec
   }
   assert.equal((await httpCall('/api/auth/login', 'POST', {}, headers)).status, 403);
   const created = await httpCall('/api/account/enquiries', 'POST', { name: 'Fixture client', text: 'A landing page please', email: 'ignored@desk.invalid' }, headers);
-  assert.equal(created.status, 201);
+  assert.equal(created.status, 404);
   const own = await httpCall('/api/account/enquiries', 'GET', undefined, headers);
-  assert.equal(own.value.length, 1);
-  assert.equal(own.value[0].number, created.value.number);
-  assert.equal(db.load().quotes.find(q => q.number === created.value.number).client.email, 'a@desk.invalid');
+  assert.deepEqual(own.value, []);
   assert.deepEqual((await httpCall('/api/account/enquiries', 'GET', undefined, { cookie: other })).value, []);
 });
 test('unverified email and incomplete callback cannot create a normal account session', async () => {
@@ -962,12 +996,9 @@ test('admin session is bound to the specific internal team session', async () =>
     assert.equal((await httpCall(path, 'GET', undefined, auth())).status, 200);
   }
 });
-test('administrator email changes only after reconfirming the current password', async () => {
-  const change = { next: 'separate-admin@desk.invalid' };
-  assert.equal((await httpCall('/api/admin/email', 'POST', change, auth())).status, 400);
-  const accepted = await httpCall('/api/admin/email', 'POST', { ...change, current: rotatedPassword }, auth());
-  assert.equal(accepted.status, 200);
-  assert.equal(db.load().admin.email, change.next);
+test('administrator identity is the linked Google account, not a separately editable email', async () => {
+  assert.equal((await httpCall('/api/admin/email', 'POST', {}, auth())).status, 404);
+  assert.equal(db.load().admin.email, process.env.GOOGLE_OWNER_EMAIL);
 });
 
 test('team logout revokes both internal sessions', async () => {
@@ -982,7 +1013,7 @@ test('team logout revokes both internal sessions', async () => {
 
 test('retired enrollment and rotation routes cannot change the account', async () => {
   primary = await teamSignIn();
-  const login = await httpCall('/api/auth/login', 'POST', { email: db.load().admin.email, password: rotatedPassword }, primaryAuth());
+  const login = await httpCall('/api/auth/login', 'POST', { password: rotatedPassword, appCode: freshCode() }, primaryAuth());
   assert.equal(login.status, 200);
   session = login.headers.get('set-cookie').split(';')[0];
   for (const path of ['/api/admin/2fa/start', '/api/admin/2fa/confirm']) {
@@ -992,25 +1023,23 @@ test('retired enrollment and rotation routes cannot change the account', async (
   assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, auth())).status, 403);
 });
 
-test('all team records are readable without elevation; administrative mutations and exports are denied', async () => {
+test('a locked owner has no business access until Google, password and app are verified', async () => {
   const headers = primaryAuth();
-  assert.equal((await httpCall('/api/team/me', 'GET', undefined, headers)).value.admin, false);
-  const list = await httpCall('/api/quotes', 'GET', undefined, headers);
-  assert.equal(list.status, 200);
-  assert.ok(list.value.length >= 2);
-  assert.ok(list.value.every(q => !Object.hasOwn(q, 'token')));
-  for (const p of ['/api/stats', '/api/history', '/api/ratecard', `/api/quotes/${quote.id}`, `/api/quotes/${quote.id}/invoice`]) {
-    assert.equal((await httpCall(p, 'GET', undefined, headers)).status, 200);
+  const me = (await httpCall('/api/team/me', 'GET', undefined, headers)).value;
+  assert.equal(me.workspace, 'owner');
+  assert.equal(me.admin, false);
+  assert.equal(me.ownerAccess.step, 'login');
+  for (const p of ['/api/quotes', '/api/stats', '/api/history', '/api/ratecard', '/api/admin/reminders',
+    '/api/history.csv', `/api/quotes/${quote.id}`, `/api/quotes/${quote.id}/invoice`]) {
+    assert.equal((await httpCall(p, 'GET', undefined, headers)).status, 403);
   }
-  const q = list.value.find(row => row.id === quote.id);
+  const result = await httpCall('/api/auth/login', 'POST', { password: rotatedPassword, appCode: freshCode() }, headers);
+  assert.equal(result.status, 200);
+  session = result.headers.getSetCookie().find(row => row.startsWith('qd_session=')).split(';')[0];
+  const q = (await httpCall(`/api/quotes/${quote.id}`, 'GET', undefined, auth())).value;
   assert.equal(q.paidAmount, 1100);
   assert.deepEqual(q.schedule.map(part => part.pct), [40, 40, 20]);
   assert.equal(q.balance, q.pricing.total - q.paidAmount);
-  for (const [method, p] of [['GET','/api/admin/settings'],['GET','/api/history.csv'],['PUT','/api/admin/payment'],
-    ['PUT','/api/ratecard'],['POST','/api/inquiries'],['PUT',`/api/quotes/${q.id}`],['POST',`/api/quotes/${q.id}/pay`],
-    ['POST',`/api/quotes/${q.id}/verify-claim`],['POST',`/api/quotes/${q.id}/delete`]]) {
-    assert.equal((await httpCall(p, method, method === 'GET' ? undefined : {}, headers)).status, 403);
-  }
 });
 // Separate user journeys should not spend each other's one-minute quota.
 // Use the test clock, not looser runtime limits. Every start/verify in one
@@ -1032,7 +1061,8 @@ test('Google verifies every login; only approved authoritative identities get th
   try {
     process.env.GOOGLE_OWNER_EMAIL = 'owner@external.invalid';
     assert.equal((await googleAttempt({ email: 'owner@external.invalid' })).value.workspace, 'personal');
-    assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 401);
+    assert.equal((await httpCall('/api/quotes', 'GET', undefined, primaryAuth())).status, 403);
+    assert.equal((await httpCall('/api/quotes', 'GET', undefined, auth())).status, 200);
   } finally { process.env.GOOGLE_OWNER_EMAIL = owner; }
 });
 test('Google rejects a different application, issuer, or expired credential without creating an admin session', async t => {
@@ -1060,13 +1090,16 @@ test('workspace cannot be opened if Google client ID is missing, without fallbac
     assert.equal((await httpCall('/api/team/google/start', 'POST', {}, appHeaders)).value.configured, false);
   } finally { process.env.GOOGLE_CLIENT_ID = original; }
 });
-test('the welcome screen uses the Google button, does not unlock on click alone, and Admin uses one email/password submission', async () => {
-  const { login, adminLogin } = await import('../frontend/js/views/login.js');
+test('the welcome screen uses the Google button, does not unlock on click alone, and never requests a separate email or password here', async () => {
+  const { login } = await import('../frontend/js/views/login.js');
   const originalFetch = global.fetch, originalWindow = global.window, originalLocation = global.location;
   let googleOptions, googleRendered = false, navigated = false;
   global.window = { google: { accounts: { id: {
     initialize(options) { googleOptions = options; },
-    renderButton(element, options) { googleRendered = !!element && options.text === 'signin_with'; },
+    renderButton(element, options) {
+      googleRendered = !!element && options.text === 'signin_with' && options.shape === 'rectangular' &&
+        options.theme === 'outline' && options.logo_alignment === 'center';
+    },
   } } } };
   global.location = { search: '?access=account', replace(path) { navigated = path === '/'; } };
   const controls = new Map();
@@ -1074,10 +1107,6 @@ test('the welcome screen uses the Google button, does not unlock on click alone,
     if (!controls.has(k)) controls.set(k, {});
     return controls.get(k);
   } };
-  function field(value) { return { value, focus() {}, select() {} }; }
-  const form = { email: field('fixture'), password: field('fixture'), querySelector() { return {}; } };
-  controls.set('[data-f1]', form);
-  controls.set('[data-f2]', { code: field('fixture'), querySelector() { return {}; } });
   global.fetch = async url => {
     if (url === '/api/team/me') return Response.json({ email: null, admin: false });
     if (url === '/api/team/google/start') return Response.json({ configured: true, clientId: 'fixture', nonce: 'fixture-nonce' });
@@ -1094,16 +1123,11 @@ test('the welcome screen uses the Google button, does not unlock on click alone,
     assert.equal(navigated, false);
     await googleOptions.callback({ credential: 'fixture' });
     assert.equal(navigated, true);
-    let elevated = false;
-    adminLogin(host, () => { elevated = true; });
-    assert.match(host.innerHTML, /Admin email/); assert.match(host.innerHTML, /Admin password/);
-    await form.onsubmit({ preventDefault() {} });
-    assert.doesNotMatch(host.innerHTML, /6-digit code/);
-    assert.equal(elevated, true);
+    assert.doesNotMatch(host.innerHTML, /Admin email|Admin password|data-signin-fallback/);
   } finally { global.fetch = originalFetch; global.window = originalWindow; global.location = originalLocation; }
 });
 
-test('owner can use the existing admin email with verified Workspace, without an extra owner or team setting', async t => {
+test('a different verified Workspace account cannot replace the pinned Google owner', async t => {
   nextGoogleJourney(t);
   const previous = process.env.GOOGLE_OWNER_EMAIL;
   try {
@@ -1111,6 +1135,7 @@ test('owner can use the existing admin email with verified Workspace, without an
     const response = await googleAttempt({ email: process.env.ADMIN_EMAIL, hd: 'desk.invalid', sub: 'workspace-owner' });
     assert.equal(response.status, 200);
     assert.equal(response.value.admin, false);
+    assert.equal(response.value.workspace, 'personal');
   } finally { process.env.GOOGLE_OWNER_EMAIL = previous; }
 });
 
@@ -1128,8 +1153,8 @@ test('any verified Google account can use its personal portal; records belong to
   assert.equal(mine.value.workspace, 'personal');
   assert.deepEqual((await httpCall('/api/account/enquiries', 'GET', undefined, first)).value, []);
   const added = await httpCall('/api/account/enquiries', 'POST', { name: 'Portal fixture', text: 'A landing page with a contact form' }, first);
-  assert.equal(added.status, 201);
-  assert.equal((await httpCall('/api/account/enquiries', 'GET', undefined, first)).value[0].number, added.value.number);
+  assert.equal(added.status, 404);
+  assert.deepEqual((await httpCall('/api/account/enquiries', 'GET', undefined, first)).value, []);
   const different = personalHeaders(await googleAttempt({ ...person, sub: 'personal-fixture-b' }));
   assert.deepEqual((await httpCall('/api/account/enquiries', 'GET', undefined, different)).value, []);
   for (const endpoint of ['/api/quotes', '/api/stats', '/api/history', '/api/admin/settings']) {
@@ -1162,16 +1187,16 @@ test('personal Google session renders the customer portal rather than the intern
     await personalPortal(host, scope, 'overview');
     assert.match(host.innerHTML, /<h1>Overview<\/h1>/);
     await personalPortal(host, scope, 'quotes');
-    assert.match(host.innerHTML, /My enquiries/);
-    assert.match(host.innerHTML, /Request a quotation/);
+    assert.match(host.innerHTML, /My documents/);
+    assert.doesNotMatch(host.innerHTML, /Request a quotation|data-enquiry/);
     assert.doesNotMatch(host.innerHTML, /Open admin dashboard/);
   } finally { global.fetch = original; }
 });
 
-test('welcome screen has a single Sign in, no other options, and grants no session', async () => {
+test('branded welcome screen offers only Google sign-in and grants no session', async () => {
   const { login } = await import('../frontend/js/views/login.js');
   const priorFetch = global.fetch;
-  const root = { innerHTML: '' };
+  const root = { innerHTML: '', querySelector: () => ({}) };
   const calls = [];
   try {
     global.fetch = async url => {
@@ -1179,32 +1204,67 @@ test('welcome screen has a single Sign in, no other options, and grants no sessi
       return Response.json({ email: null, workspace: null, admin: false });
     };
     await login(root, () => assert.fail('The welcome screen cannot unlock a workspace'));
-    assert.match(root.innerHTML, /data-signin-fallback href="\/\?view=dashboard#admin" hidden>Sign in<\/a>/);
+    assert.doesNotMatch(root.innerHTML, /data-signin-fallback/);
     assert.match(root.innerHTML, /data-google aria-label="Sign in with Google"/);
     assert.doesNotMatch(root.innerHTML, /admin email|Request a quotation|View pricing|entry-foot/);
+    assert.match(root.innerHTML, /class="entry-story"/);
+    assert.match(root.innerHTML, /From enquiry<br>to final payment\./);
+    assert.match(root.innerHTML, /Sign in to QuoteDesk/);
+    assert.match(root.innerHTML, /New here\? Your account is created the first time you sign in\./);
+    assert.doesNotMatch(root.innerHTML, /<form|<select|<input|<a\s|data-switch-space|@demo/);
     assert.doesNotMatch(root.innerHTML, /not configured|guest workspace/i);
     assert.deepEqual(calls, ['/api/team/me', '/api/team/google/start']);
     const landing = await httpCall('/enquiry.html');
-    assert.equal(landing.status, 200);
+    assert.equal(landing.status, 404);
     assert.equal(landing.headers.get('set-cookie'), null);
     assert.equal((await httpCall('/api/admin/settings')).status, 401);
   } finally { global.fetch = priorFetch; }
 });
-test('welcome screen stays usable when Google cannot be reached', async () => {
+test('a locked Google account resumes with one Log in button and no identity, workspace or credential fields', async () => {
+  const { login } = await import('../frontend/js/views/login.js');
+  const original = global.fetch;
+  try {
+    const user = {
+      email: 'user@fixture.invalid', workspace: 'owner', workspaceId: 'main',
+      workspaces: [{ id: 'main', name: 'My Studio' }, { id: 'other', name: 'Other Business' }],
+      ownerAccess: { step: 'login', appRequired: true },
+    };
+    global.fetch = async url => {
+      assert.equal(url, '/api/team/me');
+      return Response.json(user);
+    };
+    const controls = new Map();
+    const host = { innerHTML: '', querySelector(selector) {
+      if (!controls.has(selector)) controls.set(selector, {});
+      return controls.get(selector);
+    } };
+    await login(host, () => assert.fail('A locked account is not an administrator session'));
+    assert.match(host.innerHTML, /data-resume>Log in<\/button>/);
+    assert.equal(host.innerHTML.match(/<button/g).length, 1);
+    assert.match(host.innerHTML, /class="entry-story"/);
+    assert.doesNotMatch(host.innerHTML, /@fixture|Studio|Other Business|<input|<select|<form|data-google|New here/);
+    controls.get('[data-resume]').onclick();
+    assert.match(host.innerHTML, /name="password"/);
+    assert.match(host.innerHTML, /name="appCode"/);
+    assert.doesNotMatch(host.innerHTML, /@fixture|<select|entry-story/);
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('a missing Google connection shows a message, not a credential fallback', async () => {
   const { login } = await import('../frontend/js/views/login.js');
   const priorFetch = global.fetch;
-  const area = { hidden: false }, fallback = { hidden: true }, note = { textContent: '' };
-  const parts = { '[data-google-area]': area, '[data-signin-fallback]': fallback, '[data-signin-note]': note };
-  const root = { innerHTML: '', querySelector: selector => parts[selector] || {} };
+  const alert = { textContent: '' };
+  const root = { innerHTML: '', querySelector: () => alert };
   try {
     global.fetch = async url => {
       if (url === '/api/team/me') return Response.json({ email: null, workspace: null, admin: false });
       throw new Error('network down');
     };
     await login(root, () => assert.fail('No session without verification'));
-    assert.equal(area.hidden, true);
-    assert.equal(fallback.hidden, false);               // Sign in still opens the administrator sign-in
-    assert.match(note.textContent, /quotations/);
+    assert.match(alert.textContent, /Cannot reach/);
+    assert.doesNotMatch(root.innerHTML, /Admin email|password|data-signin-fallback/i);
   } finally { global.fetch = priorFetch; }
 });
 
@@ -1233,66 +1293,19 @@ test('guest landing restores the Overview shell without fetching any private wor
   }
 });
 
-test('guest Admin tab shows credential fields immediately, exclusively in Admin, with no Google request', async () => {
-  const prev = { fetch: global.fetch, document: global.document, location: global.location, window: global.window, setInterval: global.setInterval };
-  const handlers = new Map(), calls = [], selectors = new Map();
-  function node() {
-    return { innerHTML: '', textContent: '', hidden: false, children: [], dataset: {},
-      classList: { toggle() {}, contains() { return false; } }, addEventListener() {}, focus() {},
-      replaceChildren(...items) { this.innerHTML = ''; this.children = items; },
-      querySelector(selector) { this.controls ||= new Map(); if (!this.controls.has(selector)) this.controls.set(selector, node()); const el = this.controls.get(selector); if (selector === '[data-f1]') el.email = { focus() {} }; return el; },
-    };
-  }
-  global.document = {
-    createElement: node, addEventListener() {}, querySelectorAll() { return []; },
-    querySelector(selector) { if (!selectors.has(selector)) selectors.set(selector, node()); return selectors.get(selector); },
-  };
-  global.location = new URL('http://localhost/?view=dashboard#overview');
-  global.window = { scrollY: 0, scrollTo() {}, addEventListener(name, fn) { handlers.set(name, fn); } };
-  global.setInterval = () => 0;
-  global.fetch = async url => {
-    calls.push(url);
-    if (url === '/api/team/me') return Response.json({ email: null, workspace: null, admin: false });
-    if (url === '/api/team/google/start') return Response.json({ configured: false });
-    if (url === '/api/public/ratecard') return Response.json({ currency: 'INR', gstPercent: 18,
-      hourly: [{ label: 'Developer', amount: 1234 }], services: [{ name: 'Fixture design', unit: 'page', basePrice: 3456 }] });
-    throw new Error('Unexpected private API request');
-  };
+test('admin and reminder bookmarks open Google when no account is signed in', async () => {
+  const { login } = await import('../frontend/js/views/login.js');
+  const priorLocation = global.location, priorFetch = global.fetch;
   try {
-    await import('../frontend/js/main.js');
-    await new Promise(resolve => setImmediate(resolve));
-    const view = global.document.querySelector('#view');
-    for (const tab of ['overview', 'review', 'quotes', 'history', 'settings', 'settings-catalog', 'new']) {
-      global.location.hash = tab;
-      handlers.get('hashchange')();
-      await new Promise(resolve => setImmediate(resolve));
-      if (tab === 'overview' || tab === 'settings') {
-        assert.match(view.children[0].innerHTML, /₹1,234/);
-        assert.doesNotMatch(view.children[0].innerHTML, />Private</);
-      }
-      if (tab === 'settings-catalog') {
-        assert.match(view.children[0].innerHTML, /href="#settings-templates">Dynamic templates/);
-        assert.match(view.children[0].innerHTML, /Fixture design/);
-        assert.match(view.children[0].innerHTML, /₹3,456/);
-      }
-      assert.doesNotMatch(view.innerHTML, /admin-access|Verify account|Request a quotation|data-f1|data-google/);
+    for (const hash of ['#admin', '#admin-workspace', '#reminders']) {
+      global.location = new URL('http://localhost/?view=dashboard' + hash);
+      global.fetch = async () => Response.json({ configured: false, workspace: null });
+      const host = { innerHTML: '', querySelector: () => ({}) };
+      await login(host, () => assert.fail('Private bookmark cannot open a guest workspace'));
+      assert.match(host.innerHTML, /Sign in with Google/);
+      assert.doesNotMatch(host.innerHTML, /Admin email|Admin password/);
     }
-    assert.deepEqual(calls.filter(url => url !== '/api/public/ratecard'), ['/api/team/me']);
-    global.location.hash = 'admin';
-    handlers.get('hashchange')();
-    await new Promise(resolve => setImmediate(resolve));
-    const card = view.children[0];
-    assert.match(card.innerHTML, /admin-access/);
-    assert.match(card.innerHTML, /Admin email<\/span><input[^>]*type="email"/);
-    assert.match(card.innerHTML, /Admin password<\/span><input[^>]*type="password"/);
-    assert.doesNotMatch(card.innerHTML, /data-google|Google sign-in|Team sign-in is not set up/);
-    assert.doesNotMatch(card.innerHTML, /Request a quotation/);
-    global.location.hash = 'history';
-    handlers.get('hashchange')();
-    assert.match(view.innerHTML, /<h1>History/);
-    assert.doesNotMatch(view.innerHTML, /admin-access|Verify account|data-f1/);
-    assert.deepEqual(calls.filter(url => url !== '/api/public/ratecard'), ['/api/team/me']);
-  } finally { Object.assign(global, prev); }
+  } finally { global.location = priorLocation; global.fetch = priorFetch; }
 });
 
 test('published catalogue follows the saved card, exposes only customer pricing, and is read-only', async () => {
@@ -1317,8 +1330,7 @@ test('published catalogue follows the saved card, exposes only customer pricing,
 });
 test('verified team Overview retains saved invoice and payment totals while guest cannot read those records', async t => {
   nextGoogleJourney(t);
-  const teamCookie = await teamSignIn();
-  const headers = { cookie: teamCookie };
+  const headers = auth();
   const stats = await httpCall('/api/stats', 'GET', undefined, headers);
   const list = await httpCall('/api/quotes', 'GET', undefined, headers);
   assert.equal(stats.status, 200); assert.equal(list.status, 200);
@@ -1365,134 +1377,6 @@ test('rate-card template picker renders catalogue rows and updates the visible e
   } finally { global.fetch = previous; }
 });
 
-test('standalone password login works without Google, binds the session to the browser, and logout revokes access', async () => {
-  const previous = process.env.GOOGLE_CLIENT_ID;
-  delete process.env.GOOGLE_CLIENT_ID;
-  try {
-    const credentials = { email: db.load().admin.email, password: rotatedPassword };
-    const wrong = await httpCall('/api/auth/direct/login', 'POST', { ...credentials, password: 'not-the-admin-password' }, appHeaders);
-    assert.equal(wrong.status, 401);
-    assert.equal(wrong.headers.get('set-cookie'), null);
-    const correct = await httpCall('/api/auth/direct/login', 'POST', credentials, appHeaders);
-    assert.equal(correct.status, 200);
-    const cookies = correct.headers.getSetCookie().map(c => c.split(';')[0]);
-    assert.equal(cookies.length, 2);
-    for (const fragment of cookies) {
-      assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: fragment })).status, 401);
-    }
-    const headers = { ...appHeaders, cookie: cookies.join('; ') };
-    assert.equal((await httpCall('/api/team/me', 'GET', undefined, headers)).value.admin, true);
-    assert.equal((await httpCall('/api/team/logout', 'POST', {}, headers)).status, 200);
-    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, headers)).status, 401);
-  } finally {
-    if (previous !== undefined) process.env.GOOGLE_CLIENT_ID = previous;
-  }
-});
-
-test('Admin tab in explicit password-only test mode waits for a successful server response', async () => {
-  const { adminLogin } = await import('../frontend/js/views/login.js');
-  const previous = global.fetch;
-  const controls = new Map();
-  const field = value => ({ value, focus() {} });
-  const button = {};
-  const form = { email: field('test'), password: field('test'), querySelector: () => button };
-  controls.set('[data-f1]', form);
-  const root = { innerHTML: '', querySelector(key) { if (!controls.has(key)) controls.set(key, {}); return controls.get(key); } };
-  let done = false;
-  const paths = [];
-  try {
-    global.fetch = async url => { paths.push(url); return Response.json({ error: 'Incorrect password' }, { status: 401 }); };
-    adminLogin(root, () => { done = true; }, { direct: true });
-    assert.doesNotMatch(root.innerHTML, /authenticator|QR|one-time-code/i);
-    await form.onsubmit({ preventDefault() {} });
-    assert.equal(done, false);
-    global.fetch = async url => { paths.push(url); return Response.json({ ok: true }); };
-    await form.onsubmit({ preventDefault() {} });
-    assert.equal(done, true);
-    assert.deepEqual(paths, ['/api/auth/direct/login', '/api/auth/direct/login']);
-  } finally { global.fetch = previous; }
-});
-
-// Capture only synthetic deliveries in process. No live email provider or inbox is used.
-test('admin email OTP: guarded delivery, same-browser verification, atomic one-time use and fail-closed errors', async () => {
-  const savedFetch = global.fetch, realNow = Date.now;
-  const envKeys = ['ADMIN_EMAIL_OTP_ENABLED', 'RESEND_API_KEY', 'EMAIL_FROM'];
-  const savedEnv = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
-  let clock = realNow() + 16 * 60000;
-  const mail = [];
-  let providerOK = true;
-  const credentials = { email: db.load().admin.email, password: rotatedPassword };
-  const key = random();
-  const codeFrom = msg => msg.text.match(/code is (\d{6})\./)[1];
-  const startDirect = body => httpCall('/api/auth/direct/login', 'POST', body || credentials, appHeaders);
-  const deviceFrom = res => res.headers.getSetCookie().map(item => item.split(';')[0]).join('; ');
-  const verifyDirect = (code, device) => httpCall('/api/auth/direct/email-otp', 'POST', { code }, { ...appHeaders, cookie: device || '' });
-  try {
-    Date.now = () => clock;
-    global.fetch = async (url, opts) => {
-      assert.equal(String(url), 'https://api.resend.com/emails');
-      assert.equal(opts.headers.Authorization, 'Bearer ' + key);
-      mail.push(JSON.parse(opts.body));
-      return Response.json(providerOK ? { id: 'mock-delivery' } : { message: 'mock error' }, { status: providerOK ? 200 : 403 });
-    };
-    // Password-only sessions created before enabling the feature cannot silently count as 2FA sessions.
-    process.env.ADMIN_EMAIL_OTP_ENABLED = 'false';
-    const old = await startDirect();
-    assert.equal(old.status, 200);
-    const oldCookies = old.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
-    process.env.ADMIN_EMAIL_OTP_ENABLED = 'true';
-    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: oldCookies })).status, 401);
-    delete process.env.RESEND_API_KEY;
-    assert.equal((await startDirect()).status, 502);
-    process.env.RESEND_API_KEY = key;
-    process.env.EMAIL_FROM = 'desk@sender.invalid';
-    assert.equal((await startDirect({ ...credentials, password: 'incorrect' })).status, 401);
-    assert.equal(mail.length, 0);
-    const first = await startDirect({ ...credentials, to: 'client@unrelated.invalid' });
-    assert.equal(first.status, 200);
-    assert.equal(first.value.step, 'email-otp');
-    assert.deepEqual(first.value, { step: 'email-otp', expiresInSeconds: 300 });
-    assert.ok(!first.headers.getSetCookie().some(c => c.startsWith('qd_session=')));
-    assert.equal(mail.length, 1);
-    assert.deepEqual(mail[0].to, [credentials.email]);
-    assert.equal(mail[0].from, process.env.EMAIL_FROM);
-    const firstDevice = deviceFrom(first), firstCode = codeFrom(mail[0]);
-    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, { cookie: firstDevice })).status, 401);
-    assert.equal((await startDirect()).status, 429);
-    assert.equal(mail.length, 1);
-    assert.equal((await verifyDirect(firstCode)).status, 401);
-    clock += 61000;
-    const second = await startDirect();
-    assert.equal(second.status, 200);
-    assert.equal((await verifyDirect(firstCode, firstDevice)).status, 401);
-    const device = deviceFrom(second), code = codeFrom(mail.at(-1));
-    const attempts = await Promise.all([verifyDirect(code, device), verifyDirect(code, device)]);
-    assert.deepEqual(attempts.map(r => r.status).sort(), [200, 401]);
-    const success = attempts.find(r => r.status === 200);
-    const signed = { cookie: success.headers.getSetCookie().map(c => c.split(';')[0]).join('; ') };
-    assert.equal((await httpCall('/api/admin/settings', 'GET', undefined, signed)).status, 200);
-    clock += 61000;
-    const third = await startDirect();
-    const thirdCode = codeFrom(mail.at(-1)), thirdDevice = deviceFrom(third);
-    const wrong = thirdCode === '000000' ? '111111' : '000000';
-    for (let i = 0; i < 5; i++) assert.equal((await verifyDirect(wrong, thirdDevice)).status, 401);
-    assert.equal((await verifyDirect(thirdCode, thirdDevice)).status, 401);
-    clock += 61000;
-    const fourth = await startDirect();
-    assert.equal(fourth.status, 200);
-    clock += 301000;
-    assert.equal((await verifyDirect(codeFrom(mail.at(-1)), deviceFrom(fourth))).status, 401);
-    providerOK = false;
-    const failed = await startDirect();
-    assert.equal(failed.status, 502);
-    assert.equal(failed.headers.get('set-cookie'), null);
-    assert.ok(!Object.hasOwn(failed.value, 'ticket'));
-  } finally {
-    global.fetch = savedFetch; Date.now = realNow;
-    for (const k of envKeys) { if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k]; }
-  }
-});
-
 test('team-bound admin OTP cannot be redeemed by a different team session', async t => {
   nextGoogleJourney(t);
   const teamA = await teamSignIn();
@@ -1511,7 +1395,7 @@ test('team-bound admin OTP cannot be redeemed by a different team session', asyn
       return Response.json({ id: 'mock-team-mail' });
     };
     const headers = { ...appHeaders, cookie: teamA };
-    const challenge = await httpCall('/api/auth/login', 'POST', { email: db.load().admin.email, password: rotatedPassword }, headers);
+    const challenge = await httpCall('/api/auth/login', 'POST', { password: rotatedPassword, appCode: fixture.appCode() }, headers);
     assert.equal(challenge.value.step, 'email-otp');
     assert.deepEqual(challenge.value, { step: 'email-otp', expiresInSeconds: 300 });
     const cookies = challenge.headers.getSetCookie();

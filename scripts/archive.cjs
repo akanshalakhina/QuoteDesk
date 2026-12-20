@@ -5,7 +5,6 @@ const fs = require('node:fs/promises');
 const child = require('node:child_process');
 const { randomUUID, createHash } = require('node:crypto');
 const db = require('../backend/src/db');
-const invoice = require('../backend/src/invoice');
 const archives = require('../backend/src/archives');
 const ops = require('../backend/src/operations');
 
@@ -60,6 +59,7 @@ async function execute({ apply = false } = {}) {
   return db.requestScope(async () => {
     try {
       await db.init({ lock: apply });
+      db.selectWorkspace(process.env.QD_ARCHIVE_WORKSPACE || 'main');
       const store = db.load();
       const plan = archives.status(store);
       if (!apply || !plan.due || plan.policy === 'manual') {
@@ -77,7 +77,6 @@ async function execute({ apply = false } = {}) {
       }
       const { pack, readArchive } = await import('../frontend/js/backup.js');
       const started = new Date().toISOString();
-      invoice.applySettings(store.settings.company);
       const source = archives.snapshot();
       const file = await pack(source, phrase);
       const original = Buffer.from(await file.arrayBuffer());

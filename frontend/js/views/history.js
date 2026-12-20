@@ -1,6 +1,6 @@
 import { remember, recall } from '../session.js';
 import { selectRows } from '../selection.js';
-// Sales history: every enquiry, quotation, tax invoice and payment with date and time, plus totals and a CSV export.
+// Sales history: every enquiry, quotation, tax invoice and payment with date and time, plus totals and owner reports.
 import { api, esc, inr, I, fmtDate, fmtTime, $, $$ } from '../ui.js';
 
 const TYPES = [
@@ -36,8 +36,7 @@ export async function history(view, { canManage }) {
     const pending = quotes.filter((q) => q.invoiceNumber).reduce((a, q) => a + Math.max(0, q.pricing.total - (q.paidAmount || 0)), 0);
 
     view.innerHTML = `
-      <div class="head"><div><h1>History</h1><p>Every quotation sent, tax invoice raised and payment received, with date and time.</p></div>
-        ${canManage ? `<a class="btn" href="/api/history.csv" download>${I.download}Export CSV</a>` : ''}</div>
+      <div class="head"><div><h1>History</h1><p>Every quotation sent, tax invoice raised and payment received, with date and time.</p></div></div>
       <section class="stats" aria-label="Totals">
         <div class="stat"><span class="k">Quoted</span><span class="v">${inr(quoted)}</span><span class="d">${inPeriod.filter((r) => r.type === 'quote').length} quotations sent</span></div>
         <div class="stat"><span class="k">Sales (invoiced)</span><span class="v">${inr(sales)}</span><span class="d">${inPeriod.filter((r) => r.type === 'invoice').length} tax invoices</span></div>
@@ -63,7 +62,7 @@ export async function history(view, { canManage }) {
           <td class="n c-total">${r.type === 'payment' ? `<span class="u-c-pos">+${inr(r.amount)}</span>` : inr(r.amount)}</td></tr>`).join('')}</tbody></table></div>`
         : `<div class="empty">${I.clock}<b>Nothing in this period</b><span>Try another filter or a longer period.</span></div>`}</div>`;
 
-    selectRows(view, list, canManage, 'history');
+    selectRows(view, list, canManage, 'history', { universe: rows });
     $('[data-filter-type]', view).onchange = e => { state.type = e.target.value; draw(); };
     $$('[data-t]', view).forEach((b) => b.addEventListener('click', () => { state.type = b.dataset.t; draw(); }));
     $('[data-range]', view).addEventListener('change', (e) => { state.range = e.target.value; draw(); });

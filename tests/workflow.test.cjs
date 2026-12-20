@@ -16,7 +16,7 @@ const random = () => crypto.randomBytes(32).toString('hex');
 const email = 'operator@fixture.invalid';
 const password = random() + 'A1';
 Object.assign(process.env, {
-  NODE_ENV: 'test', DATA_DIR: scratch, ADMIN_EMAIL: email, ADMIN_PASSWORD: password,
+  NODE_ENV: 'test', DATA_DIR: scratch,
   UPI_ID: 'merchant@fixture', OPENROUTER_API_KEY: random(),
   ADMIN_EMAIL_OTP_ENABLED: 'true', RESEND_API_KEY: random(), EMAIL_FROM: 'business@fixture.invalid',
 });
@@ -37,6 +37,8 @@ global.fetch = async (url, opts) => {
   }
   throw new Error('External services are disabled in this suite');
 };
+const fixture = require('./owner-fixture.cjs');
+const provider = fixture.install(email);
 const db = require('../backend/src/db');
 const reader = require('../backend/src/extractor');
 const pay = require('../backend/src/payments');
@@ -55,6 +57,17 @@ async function request(route, method = 'GET', body, guest = false) {
 }
 const latestCode = () => mail.at(-1).text.match(/\b\d{6}\b/)[0];
 const post = (route, body) => request(route, 'POST', body);
+const actualTime = Date.now;
+let actionTime = Date.now();
+async function verifiedEdit(route, values, method = 'PUT') {
+  actionTime += 65000;
+  Date.now = () => actionTime;
+  try {
+    const first = await request(route, method, { current: password, appCode: fixture.appCode(), ...values });
+    assert.equal(first.step, 'email-otp');
+    return await request(route, method, { ...values, code: latestCode() });
+  } finally { Date.now = actualTime; }
+}
 const customer = { name: 'Fixture Studio', email: 'hello@fixture.invalid' };
 const web = { ...customer, mode: 'catalog', items: [{ id: 'web_pages', qty: 1 }] };
 before(async () => {
@@ -62,9 +75,10 @@ before(async () => {
   await once(server, 'listening');
   origin = `http://127.0.0.1:${server.address().port}`;
   process.env.PUBLIC_URL = origin;
-  const pending = await post('/api/auth/direct/login', { email, password });
+  assert.equal((await provider.google(post)).workspace, 'owner');
+  const pending = await fixture.enroll(post, password);
   assert.equal(pending.step, 'email-otp');
-  assert.equal((await post('/api/auth/direct/email-otp', { code: latestCode() })).ok, true);
+  assert.equal((await post('/api/auth/email-otp', { code: latestCode() })).ok, true);
 });
 after(async () => {
   server.closeAllConnections();
@@ -77,9 +91,9 @@ test('onboarding and a service-only request create a priced quote; the customer 
   assert.equal(services.length, 60);
   assert.equal(new Set(services.map(s => s.category)).size, 12);
   const pick = services.find(x => x.id === 'web_pages');
-  const submitted = await request('/api/public/enquiry', 'POST', {
+  const submitted = await post('/api/inquiries', {
     ...customer, goal: 'New project', city: 'Pune', category: pick.category, serviceId: pick.id, units: '2', timeline: 'Flexible',
-  }, true);
+  });
   assert.equal(submitted.status, 'sent');
   const saved = db.load().quotes.find(q => q.number === submitted.number);
   assert.equal(saved.client.onboarding.city, 'Pune');
@@ -204,7 +218,7 @@ test('last-resort AI shares its hard quota with optional helpers and never auto-
 test('QR display choice is an integer from two through ten and rounding never makes the last stage negative', async () => {
   const settings = { current: password, upiId: 'merchant@fixture' };
   for (const minutes of [2, 10]) {
-    const saved = await request('/api/admin/payment', 'PUT', { ...settings, qrMinutes: minutes });
+    const saved = await verifiedEdit('/api/admin/payment', { qrMinutes: minutes, upiId: settings.upiId });
     assert.equal(saved.payment.qrMinutes, minutes);
   }
   for (const minutes of [0.5, 2.5, 11]) {
@@ -236,15 +250,15 @@ test('a complex service preview uses catalogue rules only and returns clarifying
 
 test('structured onboarding keeps explicit quantities, separates preferences and never adds unchosen billable matches', async () => {
   const attempts = modelCalls;
-  const submitted = await request('/api/public/enquiry', 'POST', {
+  const submitted = await post('/api/inquiries', {
     ...customer, name: 'Structured brief', email: 'project@fixture.invalid', clientType: 'Startup',
     hosting: 'Railway', database: 'Supabase', storage: 'Google Drive', deliveryNetwork: 'Public assets via CDN',
     retention: 'Daily backups', platform: 'Web and mobile', scale: '101–1,000 users',
     selections: [{ id: 'web_pages', qty: 3 }, { id: 'identity', qty: 1 }],
     text: 'Custom 12 page website without payment gateway or hosting',
-    adjustment: { kind: 'fixed', value: 150 }, useAssistant: true,
-  }, true);
-  assert.equal(submitted.status, 'review');
+    autoSend: false,
+  });
+  assert.equal(submitted.status, 'needs_review');
   const q = db.load().quotes.find(row => row.number === submitted.number);
   assert.deepEqual(q.extraction.items, [{ id: 'web_pages', qty: 3 }, { id: 'identity', qty: 1 }]);
   assert.equal(q.client.onboarding.storage, 'Google Drive');
@@ -276,10 +290,10 @@ test('a model credit never delays an ordinary customer brief; a separate preview
   await request('/api/ratecard', 'PUT', { aiAssist: true });
   while (!reader.aiBudget().available) await reader.extract('Need a simple 2 page website');
   const attempts = modelCalls;
-  const result = await request('/api/public/enquiry', 'POST', {
-    ...customer, email: 'scope@fixture.invalid', text: 'Complex gardening equipment proposal', useAssistant: true,
-  }, true);
-  assert.equal(result.status, 'review');
+  const result = await post('/api/inquiries', {
+    ...customer, email: 'scope@fixture.invalid', text: 'Complex gardening equipment proposal', useAssistant: false,
+  });
+  assert.equal(result.status, 'needs_review');
   assert.equal(modelCalls, attempts);
   assert.equal(reader.aiBudget().available, 1);
   const invoice = db.load().quotes.find(row => row.status === 'accepted' && row.invoiceNumber);
@@ -304,7 +318,7 @@ test('a model credit never delays an ordinary customer brief; a separate preview
 
 test('30-second direct UPI display still requires a final bank check and does not ask the client for a reference', async () => {
   const config = { current: password, upiId: 'merchant@fixture' };
-  const saved = await request('/api/admin/payment', 'PUT', { ...config, qrSeconds: 30 });
+  const saved = await verifiedEdit('/api/admin/payment', { upiId: config.upiId, qrSeconds: 30 });
   assert.equal(saved.payment.qrSeconds, 30);
   await assert.rejects(request('/api/admin/payment', 'PUT', { ...config, qrSeconds: 90 }), /2 to 10/);
   const q = await post('/api/inquiries', web);
@@ -325,7 +339,7 @@ test('30-second direct UPI display still requires a final bank check and does no
   assert.equal(invoice.payRequests.length, 1);
   await post(`/api/quotes/${q.id}/verify-claim`, { requestId: first.id, approve: true, bankRef: 'STATEMENT-789' });
   assert.equal(invoice.payments.length, 1);
-  await request('/api/admin/payment', 'PUT', { ...config, qrSeconds: 600 });
+  await verifiedEdit('/api/admin/payment', { upiId: config.upiId, qrSeconds: 600 });
 });
 
 test('business archive encrypts and verifies a copy, without sign-in records or public links', async () => {
@@ -346,13 +360,11 @@ test('business archive encrypts and verifies a copy, without sign-in records or 
 test('admin can recover using a saved backup code and a separate email code, then signs in again', async () => {
   const { generateRecovery } = await import('../frontend/js/views/admin.js');
   const { verifier, display } = await generateRecovery();
-  const change = { current: password, verifier };
-  const pending = await post('/api/admin/recovery-code', change);
-  assert.equal(pending.step, 'email-otp');
-  const registered = await post('/api/admin/recovery-code', { ...change, code: latestCode() });
+  const registered = await verifiedEdit('/api/admin/recovery-code', { verifier }, 'POST');
   assert.equal(registered.ok, true);
   assert.equal(Object.hasOwn(registered, 'code'), false);
-  const start = await post('/api/auth/recovery/start', { email, backup: display });
+  await post('/api/auth/logout', {});
+  const start = await post('/api/auth/recovery/start', { backup: display });
   assert.equal(start.step, 'email-otp');
   assert.match(mail.at(-1).subject, /password reset/);
   const next = random() + 'Z6';
@@ -362,9 +374,10 @@ test('admin can recover using a saved backup code and a separate email code, the
   const now = Date.now;
   try {
     Date.now = () => now() + 65000;
-    const signIn = await post('/api/auth/direct/login', { email, password: next });
+    const signIn = await post('/api/auth/login', { password: next });
     assert.equal(signIn.step, 'email-otp');
-    assert.equal((await post('/api/auth/direct/email-otp', { code: latestCode() })).ok, true);
+    assert.equal((await post('/api/auth/email-otp', { code: latestCode() })).step, 'verify');
+    assert.equal((await post('/api/auth/setup', { action: 'verify', appCode: fixture.appCode() })).ok, true);
   } finally {
     Date.now = now;
   }
@@ -627,4 +640,152 @@ test('delayed merchant notification: one status check for active viewers; ambigu
       RAZORPAY_KEY_SECRET: random(), RAZORPAY_WEBHOOK_SECRET: random() },
   });
   assert.equal(run.status, 0, run.stderr);
+});
+
+async function download(route, guest = false) {
+  const headers = { 'X-Requested-With': 'quotedesk' };
+  if (!guest) headers.cookie = [...jar.values()].join('; ');
+  const answer = await transport(origin + route, { headers });
+  return {
+    status: answer.status,
+    type: answer.headers.get('content-type') || '',
+    name: answer.headers.get('content-disposition') || '',
+    bytes: Buffer.from(await answer.arrayBuffer()),
+  };
+}
+const pdfPages = bytes => (bytes.toString('latin1').match(/\/Type \/Page(?!s)/g) || []).length;
+
+test('GST treatment splits one rounded tax amount across preview, invoice, mail and PDF', async () => {
+  const rc = db.getRateCard();
+  const items = [{ id: 'web_pages', qty: 3 }];
+  const intra = price({ items, gstMode: 'intra' }, rc);
+  const inter = price({ items, gstMode: 'inter' }, rc);
+  assert.deepEqual(intra.gstLines.map(line => line.label), ['CGST @ 9%', 'SGST @ 9%']);
+  assert.equal(intra.gstLines.reduce((sum, line) => sum + line.amount, 0), intra.gst);
+  assert.deepEqual(inter.gstLines, [{ label: 'IGST @ 18%', amount: inter.gst }]);
+  assert.equal(inter.total, intra.total);
+  assert.equal(intra.total, intra.subtotal + intra.gst);
+  assert.equal(intra.gst, Math.round(intra.subtotal * 0.18));
+  assert.throws(() => price({ items, gstMode: 'export' }, rc), /intra-state or inter-state/);
+
+  const preview = await post('/api/price', { mode: 'catalog', items, gstMode: 'inter' });
+  assert.equal(preview.gstLines[0].label, 'IGST @ 18%');
+  const draft = await post('/api/inquiries', {
+    ...web, items, gstMode: 'inter', buyerGstin: '29abcde1234f1z5',
+    billingAddress: 'Bengaluru, Karnataka 560001', autoSend: false,
+  });
+  assert.equal(draft.pricing.gstMode, 'inter');
+  const edited = await request(`/api/quotes/${draft.id}`, 'PUT', { gstMode: 'intra', client: { name: draft.client.name } });
+  assert.equal(edited.pricing.gstLines.length, 2);
+  assert.equal(edited.client.buyerGstin, '29ABCDE1234F1Z5');
+  const restored = await request(`/api/quotes/${draft.id}`, 'PUT', { gstMode: 'inter' });
+  assert.equal(restored.pricing.total, edited.pricing.total);
+  await post(`/api/quotes/${draft.id}/approve`, {});
+  await post(`/api/quotes/${draft.id}/accept`, {});
+  assert.match(mail.at(-1).html, /IGST @ 18%/);
+  assert.doesNotMatch(mail.at(-1).html, /CGST|due now/i);
+  const html = await request(`/api/quotes/${draft.id}/invoice`);
+  assert.match(html, /IGST @ 18%/);
+  assert.match(html, /29ABCDE1234F1Z5/);
+  assert.match(html, /Download PDF/);
+
+  const saved = db.load().quotes.find(row => row.id === draft.id);
+  const half = Math.floor(saved.pricing.total / 2);
+  await post(`/api/quotes/${draft.id}/pay`, { amount: half, mode: 'Bank transfer', ref: 'PDF-GST-1', expectedPaid: 0 });
+  const projection = require('../backend/src/invoice').documentData(saved);
+  assert.equal(projection.paid, half);
+  assert.equal(projection.balance, saved.pricing.total - half);
+  assert.ok(projection.costs.some(([label, amount]) => label === 'IGST @ 18%' && amount === saved.pricing.gst));
+  assert.equal(projection.milestones.reduce((sum, row) => sum + row.amount, 0), saved.pricing.total);
+  assert.equal(JSON.stringify(projection).includes(saved.token), false);
+
+  const file = await download(`/api/quotes/${draft.id}/invoice?format=pdf`);
+  assert.equal(file.status, 200);
+  assert.equal(file.type, 'application/pdf');
+  assert.match(file.name, new RegExp(`${saved.invoiceNumber.replace(/[^\w-]+/g, '-')}\\.pdf`));
+  assert.equal(file.bytes.subarray(0, 5).toString(), '%PDF-');
+  assert.equal(pdfPages(file.bytes), 1);
+  const client = await download(`/api/public/doc/${draft.id}?t=${saved.token}&format=pdf`, true);
+  assert.equal(client.status, 200);
+  assert.equal(client.bytes.subarray(0, 5).toString(), '%PDF-');
+  assert.equal((await download(`/api/public/doc/${draft.id}?format=pdf`, true)).status, 404);
+  assert.equal((await download(`/api/quotes/${draft.id}/invoice?format=html`)).status, 400);
+  assert.equal((await download(`/api/quotes/${draft.id}/invoice?format=pdf`, true)).status, 401);
+});
+
+test('a long quotation paginates without splitting rows; dates come from saved terms', async () => {
+  const catalog = db.getRateCard().catalog.slice(0, 40).map(item => ({ id: item.id, qty: 1 }));
+  const long = await post('/api/inquiries', { ...web, items: catalog, autoSend: false });
+  const file = await download(`/api/quotes/${long.id}/invoice?format=pdf`);
+  assert.equal(file.status, 200);
+  assert.ok(pdfPages(file.bytes) >= 2, `expected several pages, got ${pdfPages(file.bytes)}`);
+
+  const rc = db.getRateCard();
+  const terms = structuredClone(rc.terms || pay.DEFAULT_TERMS);
+  try {
+    await request('/api/ratecard', 'PUT', { terms: { kickoffDays: 1, milestones: [
+      { key: 'advance', label: 'Advance', pct: 50, when: 'On acceptance' },
+      { key: 'balance', label: 'Final payment', pct: 50, when: 'Net 14' },
+    ] } });
+    const draft = await post('/api/inquiries', { ...web, autoSend: false });
+    await post(`/api/quotes/${draft.id}/approve`, {});
+    const invoice = await post(`/api/quotes/${draft.id}/accept`, {});
+    const issued = new Date(Date.parse(invoice.acceptedAt) + 330 * 60000).toISOString().slice(0, 10);
+    const due = new Date(Date.parse(issued) + 14 * 86400000).toLocaleDateString('en-IN', {
+      timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric',
+    });
+    assert.equal(invoice.schedule[1].term, `Due ${due}`);
+    assert.match(await request(`/api/quotes/${draft.id}/invoice`), new RegExp(`Due ${due}`));
+  } finally {
+    db.saveRateCard({ ...db.getRateCard(), terms });
+  }
+});
+
+test('an open payment blocks client reminders; manual entries cannot claim Razorpay or paise', async () => {
+  const draft = await post('/api/inquiries', { ...web, autoSend: false });
+  await post(`/api/quotes/${draft.id}/approve`, {});
+  const invoice = await post(`/api/quotes/${draft.id}/accept`, {});
+  assert.match((await post(`/api/quotes/${draft.id}/reminder-draft`, {})).message, /next instalment/);
+  const { qr } = await post(`/api/quotes/${draft.id}/qr`, { expectedPaid: 0 });
+  assert.equal(qr.amount, invoice.schedule[0].due);
+  await assert.rejects(post(`/api/quotes/${draft.id}/reminder-draft`, {}), error => error.status === 409);
+  await assert.rejects(post(`/api/quotes/${draft.id}/reminder`, {
+    subject: 'Reminder', message: 'Please pay the next instalment for this invoice.', expectedPaid: 0,
+  }), error => error.status === 409);
+  await assert.rejects(post(`/api/quotes/${draft.id}/pay`, { amount: 100, mode: 'Razorpay', expectedPaid: 0 }), /manual payment method/);
+  await assert.rejects(post(`/api/quotes/${draft.id}/pay`, { amount: 100.5, mode: 'Cash', expectedPaid: 0 }), /whole rupees/);
+  const projection = require('../backend/src/invoice').documentData(db.load().quotes.find(row => row.id === draft.id));
+  assert.match(projection.note, /payment request is open/);
+  assert.equal(projection.paid, 0);
+});
+
+test('an uncaptured Razorpay payment is never booked as revenue', () => {
+  const child = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const crypto = require('node:crypto');
+    const db = require('./backend/src/db');
+    const pay = require('./backend/src/payments');
+    const qr = { id: 'qr_uncaptured' };
+    const r = { id: 'request', gatewayId: qr.id, gateway: 'razorpay', amount: 400, paidBefore: 0, status: 'open' };
+    const q = { id: 'uncaptured', invoiceNumber: 'INV-U', pricing: { total: 1000 }, status: 'accepted', events: [], payRequests: [r] };
+    const payment = { id: 'pay_pending', created_at: 1, amount: 40000, currency: 'INR', status: 'captured', captured: false, amount_refunded: 0 };
+    global.fetch = async url => {
+      if (new URL(url).pathname.endsWith('/qr_uncaptured/payments')) return Response.json({ items: [payment] });
+      throw new Error('No external transport');
+    };
+    (async () => {
+      db.load().quotes.push(q);
+      const raw = JSON.stringify({ event: 'qr_code.credited', payload: { payment: { entity: payment }, qr_code: { entity: qr } } });
+      const signature = crypto.createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(raw).digest('hex');
+      assert.equal((await pay.razorpayWebhook(raw, { 'x-razorpay-signature': signature })).review, true);
+      assert.equal(q.paidAmount || 0, 0);
+      assert.equal(q.payments, undefined);
+      assert.match(q.events.at(-1).text, /capture status/);
+    })().catch(err => { console.error(err.message); process.exitCode = 1; });
+  `], {
+    cwd: root, encoding: 'utf8', timeout: 12000,
+    env: { ...process.env, DATA_DIR: path.join(scratch, 'uncaptured'), RAZORPAY_KEY_ID: random(),
+      RAZORPAY_KEY_SECRET: random(), RAZORPAY_WEBHOOK_SECRET: random() },
+  });
+  assert.equal(child.status, 0, child.stderr);
 });

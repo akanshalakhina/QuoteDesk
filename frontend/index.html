@@ -31,19 +31,22 @@
       <a href="#archive" data-nav="archive"></a>
       <a href="#quotes" data-nav="quotes"></a>
       <a href="#history" data-nav="history"></a>
+      <a href="#reminders" data-nav="reminders" hidden></a>
       <span class="nav-label nav-group">Management</span>
       <a href="#settings" data-nav="settings"></a>
-      <a href="#admin" data-nav="admin"></a>
+      <a href="#admin" data-nav="admin" hidden></a>
+      <a href="#invite" data-nav="invite" hidden></a>
     </nav>
+    <div class="workspace-dock" data-workspace-dock hidden></div>
     <div class="side-user"><span class="muted" data-who></span><button class="ghostbtn sm" data-signout type="button"></button></div>
   </aside>
   <div class="scrim" id="scrim" hidden></div>
 
   <div class="main">
-    <div class="deskbar"><span>Workspace <span aria-hidden="true">/</span> <strong data-page-name>Overview</strong></span><span class="workspace-badge" data-role-label>QuoteDesk</span></div>
+    <div class="deskbar"><span><span data-business-name>Workspace</span> <span aria-hidden="true">/</span> <strong data-page-name>Overview</strong></span><span class="workspace-badge" data-role-label>QuoteDesk</span></div>
     <header class="mobilebar only-mobile">
       <button class="iconbtn" id="openNav" aria-label="Open menu"></button>
-      <span class="brand-sm"><img class="mark mark-sm" src="/logo.svg" alt="" width="32" height="32">QuoteDesk</span>
+      <span class="brand-sm"><img class="mark mark-sm" src="/logo.svg" alt="" width="32" height="32"><span data-mobile-business>QuoteDesk</span></span>
       <a class="iconbtn" href="#new" aria-label="New quote" id="mNew"></a>
     </header>
     <div class="offline" id="offline" hidden>Cannot reach the server. Start it with <code>npm start</code> and this page reconnects on its own.</div>

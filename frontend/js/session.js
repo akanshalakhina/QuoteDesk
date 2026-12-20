@@ -11,7 +11,7 @@ export function notifySessionChange() {
   events.close();
 }
 
-export function watchSession(me, request, endSession, notify = () => {}) {
+export function watchSession(me, request, endSession, notify = () => {}, refreshChoices = () => {}) {
   if (!me?.session) return () => {};
   const notice = document.querySelector('#session-notice');
   const message = notice.querySelector('span');
@@ -30,10 +30,10 @@ export function watchSession(me, request, endSession, notify = () => {}) {
     notice.hidden = true;
     document.body.classList.remove('checking-session');
   }
-  function end() {
+  function end(reason) {
     if (signal.aborted) return;
     stop();
-    endSession();
+    endSession(reason);
   }
   function schedule() {
     clearTimeout(timer);
@@ -76,9 +76,16 @@ export function watchSession(me, request, endSession, notify = () => {}) {
         keepSession: true, signal: AbortSignal.timeout(10000),
       });
       if (signal.aborted) return;
+      if (!activity && result.email === me.email && result.workspaceId && me.workspaceId &&
+          result.workspaceContext !== me.workspaceContext) return end('workspace');
       if (!activity && (result.email !== me.email || result.workspace !== me.workspace ||
-          result.portalView !== me.portalView || result.viewTag !== me.viewTag || result.scope !== me.scope ||
+          result.workspaceId !== me.workspaceId || result.workspaceRole !== me.workspaceRole ||
+          result.workspaceContext !== me.workspaceContext || result.portalView !== me.portalView || result.viewTag !== me.viewTag || result.scope !== me.scope ||
           result.canDraft !== me.canDraft || result.canSeeInvoices !== me.canSeeInvoices)) return end();
+      if (!activity && JSON.stringify(result.workspaces) !== JSON.stringify(me.workspaces)) {
+        me.workspaces = result.workspaces;
+        refreshChoices(me);
+      }
       if (!activity && result.lastChange && result.lastChange.at !== me.lastChange?.at) {
         me.lastChange = result.lastChange;
         notify(result.lastChange.text + ' · Admin → Security');

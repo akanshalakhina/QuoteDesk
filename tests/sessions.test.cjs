@@ -21,6 +21,8 @@ Object.assign(process.env, {
   DATA_DIR: scratch, ADMIN_EMAIL: 'owner@fixture.invalid', ADMIN_PASSWORD: crypto.randomBytes(32).toString('hex'),
   NODE_ENV: 'test', ADMIN_EMAIL_OTP_ENABLED: 'false',
 });
+const fixture = require('./owner-fixture.cjs');
+const identity = fixture.install(process.env.ADMIN_EMAIL);
 const db = require('../backend/src/db');
 const handler = require('../backend/server');
 const server = http.createServer(handler);
@@ -70,9 +72,10 @@ async function call(route, body) {
   return result.json();
 }
 async function signIn() {
-  const saved = await call('/api/auth/direct/login', {
-    email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD,
-  });
+  await identity.google(call);
+  const password = process.env.ADMIN_PASSWORD;
+  const saved = db.load().admin ? await call('/api/auth/login', { password, appCode: fixture.appCode() }) :
+    await fixture.enroll(call, password);
   assert.equal(saved.ok, true);
   return call('/api/team/me');
 }
@@ -166,14 +169,14 @@ test('only local development uses HTTP cookies; production and hosted deployment
 
 test('reading the dashboard and checking status do not keep an idle administrator signed in', async () => {
   const me = await signIn();
-  assert.deepEqual(me.session, { role: 'admin', expiresInMs: 30 * minute, maximumInMs: 12 * hour });
+  assert.deepEqual(me.session, { role: 'admin', expiresInMs: 30 * minute, maximumInMs: 8 * hour });
   now += 29 * minute;
   await call('/api/stats');
   const left = await call('/api/team/me');
   assert.equal(left.session.expiresInMs, minute);
   now += minute;
   const expired = await call('/api/team/me');
-  assert.equal(expired.session, null);
+  assert.equal(expired.session.role, 'owner');
   assert.equal(expired.admin, false);
 });
 
@@ -182,7 +185,7 @@ test('explicit activity refreshes only the idle window; logout clears the admin 
   now += 24 * minute;
   const update = await call('/api/session/activity', { role: 'admin' });
   assert.equal(update.session.expiresInMs, 30 * minute);
-  assert.equal(update.session.maximumInMs, 12 * hour - 24 * minute);
+  assert.equal(update.session.maximumInMs, 8 * hour - 24 * minute);
   now += 10 * minute;
   assert.equal((await call('/api/team/me')).session.expiresInMs, 20 * minute);
   const settings = await call('/api/admin/settings');

@@ -6,7 +6,7 @@ const db = require('./db');
 const pay = require('./payments');
 const ledger = require('./ledger');
 const { bad } = require('./security');
-const configured = () => Buffer.byteLength(process.env.QD_BANK_FEED_KEY || '') >= 32;
+const configured = () => db.isPrimary() && Buffer.byteLength(process.env.QD_BANK_FEED_KEY || '') >= 32;
 const validRef = s => typeof s === 'string' && /^[a-z\d._-]{4,40}$/i.test(s);
 const date = () => new Date().toISOString();
 

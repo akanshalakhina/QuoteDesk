@@ -14,17 +14,26 @@ const inr = (n) => '₹' + Math.round(n).toLocaleString('en-IN');
 const RZP_ID = (process.env.RAZORPAY_KEY_ID || '').trim();
 const RZP_SECRET = (process.env.RAZORPAY_KEY_SECRET || '').trim();
 const RZP_WEBHOOK = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
-const gateway = () => (RZP_ID && RZP_SECRET ? 'razorpay' : 'upi');
+// The deployment merchant belongs to the original business only. New
+// businesses must set their own receiving address before accepting payments.
+const merchantConfigured = () => !!(db.isPrimary() && RZP_ID && RZP_SECRET);
+const razorpayReady = () => merchantConfigured() && !!RZP_WEBHOOK;
+function gateway() {
+  if (!db.isPrimary()) return 'upi';
+  const mode = db.load().settings?.payment?.qrMode;
+  if (mode === 'upi' || mode === 'razorpay') return mode;
+  return merchantConfigured() ? 'razorpay' : 'upi';
+}
 
 const QR_MINUTES = Array.from({ length: 9 }, (_, i) => i + 2);
-const refundsConfigured = () => process.env.RAZORPAY_AUTO_REFUND_DUPLICATES === 'true' && !!RZP_WEBHOOK && gateway() === 'razorpay';
+const refundsConfigured = () => process.env.RAZORPAY_AUTO_REFUND_DUPLICATES === 'true' && razorpayReady();
 const autoRefund = () => refundsConfigured() && db.load().settings?.payment?.refundPolicy !== 'review';
-function duration(input) {
+function duration(input, mode = gateway()) {
   const seconds = input.qrSeconds == null ? null : Number(input.qrSeconds);
   const minutes = Number(input.qrMinutes ?? 10);
   if (seconds === null && QR_MINUTES.includes(minutes)) return minutes * 60;
   if (seconds !== null && input.qrMinutes == null) {
-    if (seconds === 30 && gateway() === 'upi') return 30;
+    if (seconds === 30 && mode === 'upi') return 30;
     if (QR_MINUTES.includes(seconds / 60)) return seconds;
   }
   throw bad('Choose a QR duration from 2 to 10 minutes, or 30 seconds for direct UPI.');
@@ -38,8 +47,8 @@ function settings() {
   const qrSeconds = p.qrSeconds === 30 && gateway() === 'upi' ? 30 : qrMinutes * 60;
   return {
     version: p.version || 'initial',
-    upiId: p.upiId ?? (process.env.UPI_ID || '').trim().toLowerCase(),
-    payeeName: p.payeeName ?? (process.env.UPI_PAYEE_NAME || '').trim(),
+    upiId: p.upiId ?? (db.isPrimary() ? (process.env.UPI_ID || '').trim().toLowerCase() : ''),
+    payeeName: p.payeeName ?? (db.isPrimary() ? (process.env.UPI_PAYEE_NAME || '').trim() : ''),
     qrMinutes: qrSeconds / 60, qrSeconds, refundsConfigured: refundsConfigured(),
     refundPolicy: autoRefund() ? 'verified' : 'review',
   };
@@ -132,8 +141,8 @@ function utrTaken(ref, except) {
 }
 
 function recordPayment(q, { amount, mode = 'UPI', ref = '', date, by = 'team', requestId = null, gatewayId = null, operation }) {
-  amount = Math.round(Number(amount));
-  if (!Number.isFinite(amount) || amount <= 0) throw bad('Enter the amount received');
+  amount = Number(amount);
+  if (!Number.isSafeInteger(amount) || amount <= 0) throw bad('Enter the amount received in whole rupees.');
   const balance = balanceOf(q);
   if (amount > balance) throw bad(`That is more than the balance due of ${inr(balance)}`);
   if (!MODES.includes(mode)) throw bad('Choose how the money was paid');
@@ -189,7 +198,8 @@ function confirmSnapshot(q, expectedPaid) {
 }
 
 async function provider(path, { body, key, timeout = 4500 } = {}) {
-  if (gateway() !== 'razorpay') throw bad('Online payment checks are unavailable. Contact the team.', 503);
+  // The mode controls new QRs only. Confirm earlier Razorpay captures on their original merchant.
+  if (!merchantConfigured()) throw bad('Online payment checks are unavailable. Contact the team.', 503);
   const headers = { Authorization: 'Basic ' + Buffer.from(`${RZP_ID}:${RZP_SECRET}`).toString('base64') };
   if (key) headers['X-Refund-Idempotency'] = key;
   if (body) headers['Content-Type'] = 'application/json';
@@ -218,7 +228,8 @@ async function associatedPayments(r) {
 const chronology = (a, b) => (a.created_at || 0) - (b.created_at || 0) || String(a.id).localeCompare(String(b.id));
 function matchesCharge(payment, r) {
   return /^pay_[A-Za-z0-9_]+$/.test(payment?.id || '') && payment.status === 'captured' &&
-    payment.amount === r.amount * 100 && payment.currency === 'INR' && !payment.refund_status && !payment.amount_refunded;
+    payment.captured !== false && payment.amount === r.amount * 100 && payment.currency === 'INR' &&
+    !payment.refund_status && !payment.amount_refunded;
 }
 
 // A deliberate administrator recheck handles delayed notifications after a QR was paid.
@@ -380,7 +391,7 @@ async function createRequest(q, by) {
   };
   const note = `${q.invoiceNumber} ${due.label}`;
   if (req.gateway === 'razorpay') {
-    if (!RZP_WEBHOOK) throw bad('Online payments are awaiting webhook setup. Contact the team.', 503);
+    if (!razorpayReady()) throw bad('Online payments are awaiting merchant and webhook setup. Contact the team.', 503);
     // Persist the reservation before crossing the network. If the worker stops, a
     // subsequent click cannot create a second QR while the first may still exist.
     req.status = 'creating';
@@ -556,7 +567,7 @@ async function applyCapture(q, r, p, qrNotes = {}, items = null) {
     if ((notes?.quote_id && notes.quote_id !== q.id) || (notes?.request_id && notes.request_id !== r.id) ||
         (notes?.invoice && notes.invoice !== q.invoiceNumber)) return reconcile(q, p.id, 'request does not match');
   }
-  if (p.status !== 'captured' || p.currency !== 'INR' || !Number.isSafeInteger(p.amount) || p.amount <= 0 ||
+  if (p.status !== 'captured' || p.captured === false || p.currency !== 'INR' || !Number.isSafeInteger(p.amount) || p.amount <= 0 ||
       p.amount !== r.amount * 100 || p.amount_refunded > 0 || p.refund_status) {
     return reconcile(q, p.id, 'capture status, currency or amount does not match');
   }
@@ -637,4 +648,4 @@ async function processEvent(evt) {
   return applyCapture(q, r, { ...match, notes: p.notes || match.notes }, qr?.notes, items);
 }
 
-module.exports = { displaySnapshot, destination, QR_MINUTES, duration, autoRefund, refundsConfigured, checkRequest, checkSettled, resolveUnknown, confirmSnapshot, unresolved, bankCheck, DEFAULT_TERMS, termsOf, currentTerms, validateTerms, settings, schedule, nextDue, balanceOf, refresh, recordPayment, createRequest, view, verifyClaim, razorpayWebhook, gateway, MODES, UPI_ID, normUtr, utrTaken };
+module.exports = { displaySnapshot, destination, QR_MINUTES, duration, autoRefund, refundsConfigured, checkRequest, checkSettled, resolveUnknown, confirmSnapshot, unresolved, bankCheck, DEFAULT_TERMS, termsOf, currentTerms, validateTerms, settings, schedule, nextDue, balanceOf, refresh, recordPayment, createRequest, view, verifyClaim, razorpayWebhook, gateway, razorpayReady, MODES, UPI_ID, normUtr, utrTaken };

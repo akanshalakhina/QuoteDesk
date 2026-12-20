@@ -18,7 +18,7 @@ function displayName(account) {
 
 export function profileMarkup(account) {
   const guest = account.workspace === 'guest';
-  const role = guest ? 'Guest' : account.admin ? 'Administrator' : account.workspace === 'team' ? 'Team member' : 'Client';
+  const role = guest ? 'Guest' : account.admin ? 'Administrator' : account.workspace === 'team' ? 'Staff' : 'Client';
   return `<div class="ov-avatar${guest ? '' : ' ov-online'}" aria-hidden="true">
       <svg viewBox="0 0 48 48" fill="currentColor"><circle cx="17" cy="21" r="2.6"/><circle cx="31" cy="21" r="2.6"/>
         <path d="M17 29q7 6 14 0" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" fill="none"/></svg>
@@ -27,7 +27,7 @@ export function profileMarkup(account) {
     <span>${esc(guest ? 'Public workspace' : account.email)}</span><b>${role}</b>`;
 }
 
-function dashboard({ account, subtitle, action, metrics, insights, records, aside, shortcuts = '', count = 0, asideTitle = 'Needs attention' }) {
+function dashboard({ account, title = 'Overview', subtitle, action, metrics, insights, records, aside, shortcuts = '', count = 0, asideTitle = 'Needs attention' }) {
   const guest = account.workspace === 'guest';
   const now = new Date();
   const [href, label, icon] = action;
@@ -35,9 +35,10 @@ function dashboard({ account, subtitle, action, metrics, insights, records, asid
     <button class="ov-sync" type="button" data-ov-sync data-ov-focus="sync" title="Refresh overview">${I.refresh}Sync</button>`;
   return `<div class="ov-page">
     <header class="ov-top">
-      <div class="ov-intro"><h1>Overview</h1><span>${esc(subtitle)}</span></div>
+      <div class="ov-intro"><h1>${esc(title)}</h1><span>${esc(subtitle)}</span></div>
       <div class="ov-tools">
         <div class="ov-heading">${refresh}</div>
+        ${account.admin ? `<a class="ov-staff-link" href="#invite" aria-label="Staff workspaces">${I.member}<span>Staff</span></a>` : ''}
         <div class="ov-mode" role="group" aria-label="Overview theme">
           ${['light', 'dark'].map(mode => `<button type="button" data-ov-mode="${mode}" data-ov-focus="${mode}"
             aria-label="${mode === 'light' ? 'Light' : 'Dark'} overview">${mode === 'light' ? I.sun : I.moon}</button>`).join('')}
@@ -215,7 +216,7 @@ function reviewTime(q) {
   return `${Math.ceil(Math.abs(left))} min ${left <= 0 ? 'over' : 'left'}`;
 }
 
-function teamRecords(quotes, drafts, canManage) {
+function teamRecords(quotes, drafts, canManage, showInvoices = true) {
   const recent = quotes.slice().sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, 8);
   const dues = quotes.filter(q => q.invoiceNumber && q.balance > 0).sort((a, b) =>
     (b.toVerify?.length || 0) - (a.toVerify?.length || 0) || Date.parse(a.acceptedAt) - Date.parse(b.acceptedAt));
@@ -243,6 +244,7 @@ function teamRecords(quotes, drafts, canManage) {
       events.map(e => message(quoteHref(e.q), activityIcons[e.type] || I.file,
         `${e.q.client.name} · ${e.q.invoiceNumber || e.q.number}`, `${e.text} · ${ago(e.at)}`)).join('') || empty('Activity will appear as quotes move forward.')],
   ];
+  if (!showInvoices) views.splice(views.findIndex(([key]) => key === 'dues'), 1);
   if (canManage) {
     // Unallocated statement entries are not sales. Keep them visible even if
     // their original invoice has no outstanding balance, until the bank returns them.
@@ -267,7 +269,7 @@ function teamRecords(quotes, drafts, canManage) {
 export async function overview(view, { account, canManage }) {
   const { stats, quotes, setup: admin } = await api('/api/quotes?view=overview');
   const drafts = quotes.filter(isDraft).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
-  view.innerHTML = teamCharts(stats, quotes, admin, drafts, account, canManage);
+  view.innerHTML = canManage ? teamCharts(stats, quotes, admin, drafts, account, true) : staffOverview(account, quotes, drafts);
   view.querySelectorAll?.('[data-quick-service]').forEach(btn => btn.onclick = () => quickAdd(btn.dataset.quickService));
   view.querySelectorAll?.('[data-copy-quote]').forEach(btn => btn.onclick = () => {
     const q = quotes.find(q => q.id === btn.dataset.copyQuote);
@@ -276,8 +278,40 @@ export async function overview(view, { account, canManage }) {
   return quotes;
 }
 
+function staffOverview(account, quotes, drafts) {
+  const business = account.workspaces?.find(row => row.id === account.workspaceId)?.name;
+  const active = quotes.filter(q => q.status !== 'discarded');
+  const statuses = [
+    ['Drafts', 'drafts', isDraft], ['Sent', 'sent', q => q.status === 'sent'],
+    ...(account.canSeeInvoices ? [['Accepted', 'accepted', q => q.status === 'accepted'], ['Paid', 'paid', q => q.status === 'paid']] : []),
+  ];
+  const parts = statuses.map(([label, filter, matches]) => ({
+    label, count: active.filter(matches).length, href: '#quotes-' + filter,
+  }));
+  const clients = new Set(active.map(q => q.client.email || q.client.company || q.client.name));
+  const desk = summaryCard({ title: 'Awaiting review', href: '#review', icon: I.inbox, value: drafts.length,
+    label: 'With your admin', facts: [['Draft creation', account.canDraft ? 'Allowed' : 'Read only'],
+      ['Invoices', account.canSeeInvoices ? 'Visible' : 'Hidden']] });
+  const stages = breakdown('Quote pipeline', 'Quotes', parts, link('#quotes', 'My quotes'));
+  const attention = drafts.slice(0, 5).map(q => message(quoteHref(q), I.file, q.client.name, `${q.number} · ${ago(q.createdAt)}`));
+  const work = summaryCard({ title: 'Workspace access', href: '#history', icon: I.shield,
+    value: 'My records', label: account.canDraft ? 'Drafts go to your admin' : 'View only',
+    facts: [['Approval', 'Admin only'], ['Payments', 'Admin only']] });
+  return dashboard({
+    account, title: 'My workspace', subtitle: `${business || 'Staff'} · ${account.email}`,
+    action: account.canDraft ? ['#new', 'New draft', I.plus] : ['#quotes', 'View quotes', I.file],
+    metrics: [[I.file, active.length, 'Active quotes'], [I.inbox, drafts.length, 'Awaiting review'],
+      [I.send, parts[1].count, 'Sent'], [I.receipt, clients.size, 'Clients']],
+    insights: desk + stages + work, records: teamRecords(quotes, drafts, false, account.canSeeInvoices),
+    count: drafts.length, asideTitle: 'With your admin',
+    aside: messages(attention, 'No drafts waiting for review.', '#review', 'View submissions'),
+  });
+}
+
 function teamCharts(stats, quotes, admin, drafts, account, canManage) {
   const alerts = teamAlerts(quotes, drafts, canManage);
+  if (stats.payments.pendingInvoices) alerts.push(message('#reminders', I.bell,
+    `${plural(stats.payments.pendingInvoices, 'outstanding invoice')}`, `${inr(stats.value.pending)} remaining · View reminders`));
   if (canManage) for (const notice of admin?.notices || []) {
     alerts.push(message('#admin-security', I.shield, notice.text,
       `${ago(notice.at)} · ${notice.device ? 'Session ' + notice.device : 'Account activity'}`, 'amber'));
@@ -318,7 +352,7 @@ function teamCharts(stats, quotes, admin, drafts, account, canManage) {
         <span>${esc(name)}<small>${plural(count, 'invoice')}</small></span>${I.plus}</button>`).join('')}${flatRate}</div></section>` : '',
     records: teamRecords(quotes, drafts, canManage), count: alerts.length,
     aside: messages(alerts, 'No payment checks or overdue reviews.', '#review', 'Open review desk') +
-      (canManage && admin ? setupCard(stats, admin) : ''),
+      (canManage && admin?.owner ? setupCard(stats, admin) : ''),
   });
 }
 
@@ -336,9 +370,9 @@ export function personalOverview(view, account, records) {
     ...open.map(q => message('#quotes', I.receipt, `${inr(q.total - q.paid)} outstanding`, q.invoice, 'amber')),
     ...sent.map(q => message('#quotes', I.file, q.estimate ? 'Review your scope' : 'Review your quote', q.number)),
   ];
-  const enquiries = summaryCard({ title: 'My enquiries', href: '#quotes', icon: I.inbox,
+  const enquiries = summaryCard({ title: 'My quotes', href: '#quotes', icon: I.inbox,
     value: sent.length, label: 'Quotes to review', facts: [['In preparation', preparing], ['Open invoices', open.length]] });
-  const status = breakdown('Enquiry status', 'Active', [
+  const status = breakdown('Quote status', 'Active', [
     { label: 'Preparing', count: preparing }, { label: 'Sent', count: sent.length },
     { label: 'Accepted', count: active.filter(q => q.status === 'accepted').length },
     { label: 'Paid', count: active.filter(q => q.status === 'paid').length },
@@ -351,12 +385,12 @@ export function personalOverview(view, account, records) {
   const rows = ordered.slice(0, 8).map(q => ({ href: '#quotes', cells: [esc(q.number), esc(q.invoice || '—'),
     fmtDate(q.at), isDraft(q) ? badge('ready', 'Preparing') : q.confirmed ? badge('accepted', 'Scope confirmed') : badge(q.status), q.total == null ? '—' : inr(q.total)] }));
   view.innerHTML = dashboard({
-    account, subtitle: `My quotes & invoices · ${fmtDate(new Date())}`, action: ['#quotes', 'Request quote', I.plus],
-    metrics: [[I.file, active.length, 'Active enquiries'], [I.receipt, inr(total), 'Invoiced'],
+    account, subtitle: `My quotes & invoices · ${fmtDate(new Date())}`, action: ['#quotes', 'View quotes', I.file],
+    metrics: [[I.file, active.length, 'Active quotes'], [I.receipt, inr(total), 'Invoiced'],
       [I.trend, inr(paid), 'Paid'], [I.clock, inr(total - paid), 'Outstanding']],
     insights: enquiries + status + payments,
-    records: `<div class="ov-section-head"><h2>Recent enquiries</h2>${link('#history', 'My history', I.arrow)}</div>
-      <div class="ov-card">${table(['Quote #', 'Invoice #', 'Created', 'Status', 'Total'], rows, 'Request a quote to start tracking your enquiries.')}</div>`,
+    records: `<div class="ov-section-head"><h2>Recent quotes</h2>${link('#history', 'My history', I.arrow)}</div>
+      <div class="ov-card">${table(['Quote #', 'Invoice #', 'Created', 'Status', 'Total'], rows, 'No quotes are linked to this account. You can still open the document links in your email.')}</div>`,
     count: alerts.length, aside: messages(alerts, 'No quotes or payments need your attention.', '#quotes', 'Open my quotes'),
   });
 }
@@ -384,13 +418,12 @@ export function guestOverview(view, data) {
   const sample = data.services.slice(0, 8).map(s => ({ cells: [esc(s.name), esc(s.category || 'General'), esc(s.unit), inr(s.basePrice)] }));
   view.innerHTML = dashboard({
     account: { workspace: 'guest' }, subtitle: `QuoteDesk · ${fmtDate(new Date())}`,
-    action: ['/enquiry.html', 'Get a quote', I.plus],
+    action: ['/?access=account', 'Sign in', I.arrow],
     metrics: data.hourly.map((r, i) => [icons[i] || I.clock, inr(r.amount), `${r.label} / hr`]),
     insights: catalog + mix + rates,
     records: `<div class="ov-section-head"><h2>Service catalog</h2>${link('#settings-catalog', 'All services', I.arrow)}</div>
       <div class="ov-card">${table(['Service', 'Category', 'Unit', 'Base price'], sample, 'No services are published yet.')}</div>`,
     asideTitle: 'Get started', aside: messages([
-      message('/enquiry.html', I.message, 'Describe your project', 'Share your scope to request a tailored quotation.', 'green'),
       message('#settings-catalog', I.list, 'Compare services', 'Browse categories, units and base prices.'),
     ], '', '#settings-templates', 'Explore templates'),
   });

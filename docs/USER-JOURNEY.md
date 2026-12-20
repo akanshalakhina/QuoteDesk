@@ -1,15 +1,21 @@
 # User journeys · mobile and desktop
 
+## Switch businesses or invite someone
+
+Use **Switch workspace** above **Sign out** in the sidebar or mobile menu. The current name and role identify the business you are working in. Use **+** to create another business, not to copy the current one. Save unsaved edits before switching.
+
+**Invite member** is directly below **Admin**. Add the Google email, choose Staff or Admin, verify **Save team access**, then share the site address. A person who owns one business can have Staff-only access here. Only the owner of this business can grant Admin. See [roles and permissions](sign-in.md#working-across-businesses).
+
 ## Owner: set up once
 
-1. Sign in to **Admin** with the configured factors. Save a recovery code separately. Where provisioned, activate an authenticator under **Security**; make sure the device clock is correct. Approve individual Google staff addresses under **Admin → Workspace** instead of sharing the admin login.
+1. Sign in with the designated Google account. Verify a six-digit code from the authenticator QR, then set your admin password. Existing owners verify their existing credentials before linking. Save a recovery code separately in **Admin → Security**. Approve staff through **Invite member** instead of sharing the owner login.
 2. Under **Business details** enter the customer-facing company details. In the separate private section choose sector, priority, scope focus and margin target. Previous billings and costs are entered together; write-offs are optional. Estimated cost drives a planning target. The current period uses 30 days of invoiced value before GST, not the bank balance or realised profit.
 3. In **What do you sell?**, choose a starting point such as Static website. Confirm a name, unit, price before GST, expected hours, keywords and a customer-visible scope including exclusions. **Save service** creates a fixed, review-only catalogue entry. Use **+ Quote** to start from that rate. Under **Rate card** review service categories, fixed unit prices where appropriate, hours, scope, discounts, limits and review flags. Import desired variants explicitly from the starter library. Save dated implementation-price references with the same unit, excluding tax. A published example is not an approved selling price.
 4. Under **Payments** choose the merchant destination and QR duration. In **Security** choose retention and backup policy. Keep manual confirmation and manual backup enabled until service connections are proven. For recurring exports choose a daily, weekly or 30-day interval. An operator must separately schedule the job. Check the verified date, retrieve a copy and rehearse restoring the full database.
 
 ## Owner: repeat a sale at a meeting
 
-The owner and staff see summary cards, the quote pipeline and milestone collections directly on **Overview**. The workspace navigation stays in place. The records menu includes review, invoices and recent activity. Older links to the chart view show this same page.
+The owner sees the pipeline and collections on **Overview**. Staff land in **My workspace** with a separate list of permitted drafts and quotes. Their visible totals and history follow their own permissions. Older chart links open the matching workspace.
 
 - **New quote → My services** works even before the first sale. An owner may explicitly select a **Recent client** from prior non-discarded records, or enter a new contact. Check the buyer GSTIN and billing address under **More client details**. Do not assume a previous scope, discount or payment applies.
 - In **Overview → Top services · 30 days**, tap a service once. **New quote** opens with one unit. Add more services from Frequent services, Recently sold, search or a category. A new business without invoices shows no fabricated sales. A phone can jump between the selected services and the live quote.
@@ -17,7 +23,7 @@ The owner and staff see summary cards, the quote pipeline and milestone collecti
 - For a full repeat, use **Overview → Recent quotes → Copy** or the detail action. Enter the **new** recipient; review custom lines and any discount before opting in. A separate draft gets current catalogue rates. Previous email, customer account, free-text context, document links and receipts are not reused.
 - In **New quote → Service catalog → Add item**, the administrator can quote a new service without any existing selections. Set a whole-rupee unit price, quantity and unit. Choose **Also save to rate card** and provide category and hours to save a review-only fixed price immediately. Otherwise the item stays on this quote.
 - **Edit price** changes a selected catalogue line only for this quote. **Use rate card price** restores its normal pricing. Manually priced work stays in review; complexity does not multiply fixed prices. Drafts, tax invoices and copies retain custom quantities. Copies need separate confirmation for custom lines and use fresh catalogue prices for ordinary items.
-- Set complexity, delivery, discount and the required review policy. A custom discount replaces the loyalty discount. Check the subtotal and GST before creating. The separate client enquiry link is now inside **New quote**; the public form and existing intake routes remain available.
+- Set complexity, delivery, discount and review policy. A custom discount replaces the loyalty discount. Check the subtotal and GST before creating. **New quote** is a workspace action; the public and personal client enquiry forms have been removed.
 
 ## Owner: price incomplete scope
 
@@ -48,7 +54,9 @@ Use the original trusted email link to reopen if the cleaned address no longer g
 
 - **Devices:** each login has its own time limits and sign-out. The current page remains in the URL. On a fresh login with browser cryptography and tab storage available, the app can restore a New quote draft and supported filters after refresh in the same tab. It rechecks current rates and resets send mode to review. It does not save verification forms, restore delete selections or synchronise unfinished drafts across devices. Confirmed documents are stored by the server.
 - **Staff:** in **Admin → Workspace**, add an email, pick own or shared work, allow or deny creating review drafts, independently check invoice visibility and confirm Save team access. New staff start with own work and no financial visibility. Depending on the owner grant, read own submissions or shared work and optionally submit a draft for review. No dispatch, administrative discounts, settlement, administrative exports or owner settings. Scope-based visibility does not assign old unowned work to a new member.
-- **Owner:** open **Needs attention** to finalise estimates, handle pending checks and overdue reviews. Inspect **Admin → Activity** for recent recorded actions. Use **Admin → Transactions** for a searchable list of invoice, receipt, review and refund events. History is a separate sales view, not the 30-day activity log. See **Admin → Security** for session labels, sign-ins and changes to receiving details or login settings.
+- **Owner:** open **Needs attention** to finalise estimates, handle pending checks and overdue reviews. Inspect **Admin → Activity** for recent recorded actions. **Admin → Transactions** lists invoice, receipt, review and refund events. History is a separate sales view, not the 30-day activity log.
+- **Reminders**, after **History**, lists open invoices by collection or follow-up date. For example, a ₹100 invoice with ₹50 received shows ₹50 pending (50%) and the amount of the next instalment. Select a row to check the invoice or **Preview email** to see the automatic summary. Once mail is connected, each verified workspace owner and admin gets a private email at 09:00 IST on days with unpaid invoices. No manual reminder, recipient list or client email is required.
+- **Export:** open the dropdown, select the records and choose PDF, Excel, CSV or JSON. Checked or filtered records are the default. Choose the full list explicitly to expand the scope. Review the figures before sharing any file.
 - **Batch deletion:** select up to 100 eligible unsent drafts, review the count and confirm once. No password is required to move them to Discarded, or restore them for review. Permanent deletion still requires confirmation and administrator verification. The optional ten-minute verification period is local to that admin session. A changed, ineligible, previously delivered or financial item stops the entire deletion.
 - **End of day:** check pending mail, exceptions, backup age and operating costs. Signing out does not delete business events, invoices or ongoing payment records.
 

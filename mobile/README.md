@@ -1,6 +1,8 @@
 # QuoteDesk · Private owner pilot
 
-**For the business owner, not customers.** These are native clients, not web views. The apps use the same QuoteDesk administrator login and saved workspace on this PC. A draft or invoice you create here is real in that workspace. Do not share the owner installer, project archive, pairing details, or sign-in with buyers or staff.
+**Compatibility:** these native clients use the retired standalone administrator login. They cannot sign in to the current Google-bound QuoteDesk server. Use the responsive web workspace until the pilots support Google owner sign-in and authenticator enrollment. Do not enable a password-only fallback. The instructions below document only the earlier pilot.
+
+**For the business owner, not customers.** These are native clients, not web views. A draft or invoice created against a compatible server is real in that workspace. Do not share the installer, pairing details or credentials with buyers or staff.
 
 ## Try it on an Android phone
 

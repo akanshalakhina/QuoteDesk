@@ -1,8 +1,8 @@
 # QuoteDesk · Quotes, invoices and payment reconciliation
 
-A web workspace for a service business in India, with [native owner pilots](mobile/README.md) for Android and iPhone. The **business owner** sets rates, approves non-standard work and controls payment collection. Staff use their own approved accounts. Customers can enquire or respond to their own documents without entering the workspace.
+A web app for running one or more service businesses in India. Each workspace has its own company, team, pricing, records, payment settings and reports. The same Google account can own one business and work as Staff or Admin in another. Customers can follow existing documents and use emailed acceptance and payment links. There is no public or personal client enquiry form.
 
-**Local review · 17 December 2026.** Start with the [meeting report](docs/MEETING-REPORT.md) for changes, proof and open decisions. The owner Overview now shows charts, filters and review notices directly in the billing workspace. No deployment or live bank connection is implied. The [agent handoff](docs/AGENT-HANDOFF.md) includes the baseline and the 20 defensive modules. This checkout contains uncommitted work.
+**Web access.** The branded entry page has one sign-in action. Owners and explicitly appointed admins verify their own credentials after Google sign-in. **Staff workspaces** is directly below **Admin**: saving a staff email creates a private workspace under the business. Staff cannot create businesses or invite others. Ownership and staff permissions never carry into another business. Review the [sign-in and deployment notes](docs/sign-in.md) before upgrading. Local checks do not imply a deployment, live mail delivery or a live bank connection.
 
 ## Run locally
 
@@ -13,6 +13,7 @@ Use Node.js 20.19 or later and the project dependencies. Start in an isolated de
 | `npm ci` | Install the locked dependencies in a clean checkout. Not needed for an already installed working tree. |
 | `npm test` | Offline regression tests; no live authentication, mail or payments. |
 | `npm run test:meeting` | Focused acceptance fixtures for the meeting changes. |
+| `npm run test:workspaces` | Offline workspace, membership, session, billing and reminder checks with two owners. |
 | `npm run test:platform` | Disposable PostgreSQL and isolated Chrome checks. Requires the separate test tools described in the handoff. |
 | `npm run docs:check` | Verify that the documentation set exists and the generated graph matches the source. |
 | `npm run docs:build` | Refresh the local HTML dependency map after reviewing affected documents. |
@@ -20,11 +21,11 @@ Use Node.js 20.19 or later and the project dependencies. Start in an isolated de
 
 ## Native owner access · private pilot
 
-The [Android and iPhone guide](mobile/README.md) explains the paired apps and how to start, check and stop the owner-only connection. The PC remains the only writer. The local desktop site is unchanged. A private URL does not expose customer pages or receive inbound payment notifications. The mobile pilot is not an app-store release. The [independent assurance brief](docs/INDEPENDENT-ASSURANCE.md) is a request for third-party review, not a certification.
+The [Android and iPhone pilots](mobile/README.md) use the earlier standalone administrator login. They cannot sign in to this Google-bound web release. Use the responsive website until the native clients support the new flow. The [independent assurance brief](docs/INDEPENDENT-ASSURANCE.md) is a request for review, not a certification.
 
 ## Owner workflow
 
-1. Complete **Admin → Security**, keep a recovery code, and use **Admin → Workspace** to choose staff visibility, draft rights and access to invoiced work. Configure the company separately from private business planning.
+1. Use the designated Google account, verify two-factor authentication, then set the admin password. In **Admin → Security**, save a recovery code. In **Staff workspaces**, add staff and choose who can draft or view their own invoices. Only the owner can grant Admin. Configure the company separately from private business planning.
 2. In **Admin → Business details → What do you sell?** add your own service, unit, scope, keywords and price. Use **+ Quote** here or **My services** from New quote. Confirm hourly rates, catalogue units, fixed prices, inclusions, GST, delivery and review limits. The starter library is optional; it must not replace existing business prices.
 3. Check **Overview** for the quotation pipeline, collections and outstanding invoices. **Recent quotes → Copy** starts a fresh draft. In **New quote**, choose services or use **Add item** to enter a name, unit price and quantity. An admin can adjust the price for this quote only; saving a new catalogue service requires a separate checkbox. Manual prices require review. AI is optional and does not calculate prices or issue invoices.
 4. Standard quotes become invoices on acceptance. Working estimates require confirmed scope and explicit finalisation. No payment before invoicing.
@@ -37,8 +38,13 @@ The [Android and iPhone guide](mobile/README.md) explains the paired apps and ho
 | **Quotes → Set a static website rate** | Set your base price, inclusions and unit once. The saved shortcut appears in Quotes and Overview before the first sale. Top sellers count distinct invoices in 30 days; a saved rate is not a sale. |
 | **Quotes → Recent activity** | Open the last five active records or copy one into a fresh draft. Invoice numbers open the issued documents. |
 | **Quotes → Eligible drafts only → Delete selected** | Confirm once to move up to 100 unsent drafts to Discarded. Restore there without a password. Permanent removal remains protected. |
-| **Admin → Workspace** | Add individual staff accounts, choose own or shared records, optional draft creation, and whether to show invoices and payments. Google sign-in is required for staff. |
-| **Admin → Security** | Review active sign-ins and recent account changes. Password, admin email, staff access and UPI destination changes require a second factor, even in password-only local development. |
+| **Reminders** (after **History**) | Review outstanding amounts, collection dates and payments to verify. **Preview email** shows the private summary sent to each verified workspace owner and admin at 09:00 IST on days with open invoices. Recipients and balances update automatically. [Mail setup](docs/sign-in.md#reminders-and-reports) |
+| **Reminders → How to enable email** or **Admin → Connections** | Follow the server setup instructions for Resend, the scheduler, Google and payment processing. No secret goes into a browser field. The local demo uses sample accounts and cannot send real mail or process payments. |
+| **Export** | Download PDF, Excel, CSV or JSON from History, Quotes, Review desk, Archive or Reminders. Choose selected rows where available, filtered results or all records in that list. |
+| **Quote or invoice → Documents → Download PDF** | Save the individual document, including its itemized charges and GST. An invoice also shows confirmed receipts, the remaining balance and instalments. A customer can download the same document through their existing private link. |
+| **Switch workspace** | Choose between granted businesses or staff workspaces. Verified admins can also start a separate business. Save work before switching. |
+| **Staff workspaces** | Add a Google email and verify **Save team access**. Use **View workspace** to review a staff member’s submissions without signing in as them. Share the normal site address or send an explicit **Email invitation** using a configured sender. |
+| **Admin → Security** | Review sign-ins and recent changes, check delivery and maintain recovery details. Protect the owner Google account; it is not editable here. Password, staff access and UPI changes require additional verification. |
 | **Admin → Transactions** | Search invoices, receipts, extra credits and recorded returns across all available journal pages. Only posted payments count as receipts. |
 
 A refresh does not issue a new QR. The QR retains its original destination throughout its lifetime. An unresolved debit needs a final status, even after expiry. New logins can restore a draft in the same tab where supported; unsaved edits are not shared between devices. See [payment behaviour, provider options and limitations](docs/INTEGRATIONS.md).

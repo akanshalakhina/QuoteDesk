@@ -1,6 +1,22 @@
 // The quotation sheet: the one rich element on the screen.
 import { esc, inr, fmtDate, I, isDraft, fmtMin } from './ui.js';
 
+export function gstField(mode = 'intra') {
+  return `<label class="f"><span class="lbl">GST treatment</span>
+    <select class="in" name="gstMode">
+      <option value="intra" ${mode === 'intra' ? 'selected' : ''}>Intra-state · CGST + SGST</option>
+      <option value="inter" ${mode === 'inter' ? 'selected' : ''}>Inter-state · IGST</option>
+    </select><span class="help">Check the place of supply before sending.</span></label>`;
+}
+
+export function taxRows(p) {
+  return p.gstLines?.length ? p.gstLines : [{ label: `GST ${p.gstPercent}%`, amount: p.gst }];
+}
+
+// Splitting an odd rupee of GST produces two exact half-rupee amounts.
+export const lineAmount = value => Number.isInteger(value) ? inr(value) :
+  '₹' + value.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 export function discountFields(adjustment = null) {
   const options = [['none', 'Select discount (% or ₹)'], ['p5', '5%'], ['p10', '10%'], ['p15', '15%'], ['p20', '20%'],
     ['percent', 'Custom percentage (%)'], ['fixed', 'Fixed amount (₹)']];
@@ -48,16 +64,18 @@ export function lineRows(p, { editable = false } = {}) {
     ${editable ? `<td><button type="button" class="rm" data-rm="${esc(l.id)}" aria-label="Remove ${esc(l.description)}">${I.x}</button></td>` : ''}</tr>`).join('');
   const pad = editable ? '<td></td>' : '';
   const ov = p.lines.filter((l) => l.overhead).map((l) => `<tr class="ov"><td>${esc(l.description)}</td><td></td><td class="n">${l.hours}</td><td class="n">${inr(l.amount)}</td>${pad}</tr>`).join('');
-  const sum = [['Contingency buffer', p.contingency], p.rush && ['Rush delivery', p.rush], p.discount && [esc(p.discountLabel || 'Loyalty discount'), -p.discount], ['Subtotal', p.subtotal], [`GST ${p.gstPercent}%`, p.gst]]
-    .filter(Boolean).map(([k, v]) => `<tr class="sum"><td colspan="3">${k}</td><td class="n">${v < 0 ? '−' + inr(-v) : inr(v)}</td>${pad}</tr>`).join('');
+  const sum = [['Contingency buffer', p.contingency], p.rush && ['Rush delivery', p.rush],
+    p.discount && [p.discountLabel || 'Loyalty discount', -p.discount], ['Subtotal', p.subtotal],
+    ...taxRows(p).map(tax => [tax.label, tax.amount])]
+    .filter(Boolean).map(([k, v]) => `<tr class="sum"><td colspan="3">${esc(k)}</td><td class="n">${v < 0 ? '−' : ''}${lineAmount(Math.abs(v))}</td>${pad}</tr>`).join('');
   const empty = `<tr><td colspan="${editable ? 5 : 4}" class="u-h-64px muted">No items yet. ${editable ? 'Add one from the catalog above.' : ''}</td></tr>`;
   return `<div class="scroll"><table class="items">
     <thead><tr><th>Item</th><th class="n">Qty</th><th class="n">Hours</th><th class="n">Amount</th>${editable ? '<th><span hidden>Remove</span></th>' : ''}</tr></thead>
     <tbody>${items || empty}${ov}${sum}</tbody></table></div>`;
 }
 
-export function totalBlock(p) {
-  return `<div class="total"><span class="lbl">Total payable</span><span class="fig">${inr(p.total)}</span></div>`;
+export function totalBlock(p, label = 'Total payable') {
+  return `<div class="total"><span class="lbl">${esc(label)}</span><span class="fig">${inr(p.total)}</span></div>`;
 }
 
 export function sheet(q, rateCard, { animate = false, readOnly = false } = {}) {
@@ -87,6 +105,6 @@ export function sheet(q, rateCard, { animate = false, readOnly = false } = {}) {
       <button type="button" class="u-as-end btn" data-custom>${I.plus}Custom item</button>
     </div>` : ''}
     ${lineRows(p, { editable })}
-    ${totalBlock(p)}
+    ${totalBlock(p, q.invoiceNumber ? 'Invoice total' : q.provisional ? 'Estimated total' : 'Quotation total')}
   </article>`;
 }

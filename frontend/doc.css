@@ -3,4 +3,6 @@ body{font:14px/1.5 "IBM Plex Sans",system-ui,sans-serif;color:#171717;max-width:
 h1{font-size:28px;font-weight:500;margin:0}table{width:100%;border-collapse:collapse;margin-top:16px}td,th{padding:8px;border-bottom:1px solid #e5e5e5;text-align:left}
 th{font-weight:500;color:#525252;font-size:13px}.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}.top{display:flex;justify-content:space-between;gap:24px;flex-wrap:wrap}.muted{color:#525252}
 .tot td{font-weight:600;font-size:16px;border-top:2px solid #171717}button{font:inherit;padding:8px 16px;border-radius:8px;border:1px solid #d4d4d4;background:#fff;cursor:pointer}@media print{button{display:none}}
-.paylink{display:inline-block;padding:8px 16px;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;margin-right:8px}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin:24px 0}.actions a{display:inline-block;padding:8px 16px;border-radius:8px;text-decoration:none;color:#1d4ed8;border:1px solid #bfd3fb}.actions .paylink{background:#1d4ed8;color:#fff;border-color:#1d4ed8}
+.scroll{overflow-x:auto}.note{padding:10px 14px;border-radius:8px;background:#fff7e6;color:#7a4b00}
+@media print{.actions{display:none}}

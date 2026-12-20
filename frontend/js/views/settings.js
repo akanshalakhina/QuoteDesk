@@ -86,7 +86,7 @@ export async function settings(view, { sub, setRateCard, canManage }) {
         ${choice('autoSend.maxCategories', 'Maximum categories', Array.from({ length: 100 }, (_, i) => [i + 1, String(i + 1)]), rc.autoSend.maxCategories)}
         ${field('autoSend.maxBriefWords', 'Maximum brief length', rc.autoSend.maxBriefWords, 'words')}
       </div></div>
-      <div class="setsec"><div><h3>AI as a last resort</h3><p>Public and portal enquiries use local rules only. Administrators may request an optional draft. All AI helpers share one budget.</p></div><div class="formgrid">
+      <div class="setsec"><div><h3>AI as a last resort</h3><p>The team can quote from saved services. Only the owner can request an AI draft. All AI helpers share one budget.</p></div><div class="formgrid">
         ${choice('aiAssist', 'Assistance', [[0, 'Off · rules only'], [1, 'Last resort · under 5%']], rc.aiAssist ? 1 : 0)}
         ${measured ? `<div class="budget-note"><b>${measured.attempts} AI requests · ${measured.briefs} briefs</b><span class="help">1 request per ${measured.briefsPerCall} briefs. ${measured.available ? 'One available.' : 'None available yet.'}</span></div>` : ''}
       </div></div>
@@ -96,7 +96,7 @@ export async function settings(view, { sub, setRateCard, canManage }) {
     const form = $('[data-rates]', view);
     if (!canManage) {
       $$('[data-k]', form).forEach(input => { input.disabled = true; });
-      $('.savebar', form).replaceChildren(document.createTextNode('View only · Unlock Admin to change pricing.'));
+      $('.savebar', form).replaceChildren(document.createTextNode('View only · The owner manages pricing.'));
       form.onsubmit = e => e.preventDefault();
       return;
     }

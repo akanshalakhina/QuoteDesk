@@ -1,4 +1,4 @@
-// Optional app-based verification. Store only authenticated ciphertext and the
+// Owner app-based verification. Store only authenticated ciphertext and the
 // last accepted time step. The caller serializes enrollment / use with other writes.
 const crypto = require('node:crypto');
 const QRCode = require('qrcode');

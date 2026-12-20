@@ -58,7 +58,6 @@ const nodes = inputs.map(id => {
 add('backend/src/db.js', 'backend/data/ratecard.json', 'starter data');
 add('backend/src/db.js', 'backend/supabase.sql', 'optional RPC');
 add('backend/server.js', 'frontend/index.html', 'serves');
-add('backend/server.js', 'frontend/enquiry.html', 'serves');
 add('tests/platform.cjs', 'backend/supabase.sql', 'fixture');
 add('vercel.json', 'api/index.js', 'rewrite');
 for (const name of JSON.stringify(JSON.parse(text('package.json')).scripts).match(/(?:tests|scripts|backend)\/[.\w/-]+\.[cm]?js/g) || []) {

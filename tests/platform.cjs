@@ -156,6 +156,41 @@ async function main() {
         assert.equal(db.load().activity[0].outcome, 'Not completed');
       });
       console.log('Rejected edit recorded separately from the original two records.');
+      // Upgrade an existing single-business snapshot in place. Both projections
+      // share a write lease, but catalogues, codes and archive retention do not.
+      const account = { email: process.env.ADMIN_EMAIL, sub: 'fixture-db-user' };
+      process.env.GOOGLE_OWNER_EMAIL = account.email;
+      const business = await db.requestScope(async () => {
+        await db.init({ lock: true });
+        try {
+          const entry = db.addWorkspace(account, 'Separate Store');
+          db.selectWorkspace(entry.id, account);
+          assert.equal(db.load().quotes.length, 0);
+          assert.deepEqual(await db.listArchives(), []);
+          await assert.rejects(db.readArchive(latest.id), /not available/);
+          db.saveRateCard({ ...db.getRateCard(), gstPercent: 13 });
+          const archiveId = await db.saveArchive(bytes);
+          assert.equal(await db.reserveOtp(...fields, 'test'), true);
+          await db.settle();
+          return { id: entry.id, archiveId };
+        } finally {
+          await db.release();
+        }
+      });
+      await db.requestScope(async () => {
+        await db.init();
+        assert.equal(db.load().quotes.length, 2);
+        assert.notEqual(db.getRateCard().gstPercent, 13);
+        assert.equal((await db.listArchives())[0].id, latest.id);
+        assert.equal(await db.consumeOtp(...fields, 'test'), false);
+        db.selectWorkspace(business.id, account);
+        assert.equal(db.load().settings.company.name, 'Separate Store');
+        assert.equal(db.load().quotes.length, 0);
+        assert.equal(db.getRateCard().gstPercent, 13);
+        assert.deepEqual((await db.listArchives()).map(item => item.id), [business.archiveId]);
+        assert.equal(await db.consumeOtp(...fields, 'test'), true);
+      });
+      console.log('Verified workspace migration and isolated archives, codes and rate cards.');
       assert.deepEqual(errors, []);
       console.log('PostgreSQL integration verified:', requests, 'offline database calls, retained archives:', saved.length);
       return;
@@ -193,6 +228,15 @@ async function main() {
       }
       return fixtureDb(url, options);
     };
+    const fixture = require('./owner-fixture.cjs');
+    const identity = fixture.install(process.env.ADMIN_EMAIL);
+    const realTime = Date.now;
+    let offset = 0;
+    Date.now = () => realTime() + offset;
+    const nextCode = () => {
+      offset += 65000;
+      return fixture.appCode();
+    };
     const server = http.createServer(require('../backend/server'));
     const browserErrors = [];
     const appIssues = [];
@@ -204,11 +248,28 @@ async function main() {
       await once(server,'listening');
       const origin = 'http://127.0.0.1:' + server.address().port;
       process.env.PUBLIC_URL = origin;
-      async function openContext(mobile) {
+      async function openContext(mobile, email = process.env.ADMIN_EMAIL) {
         const context = await browser.newContext({ viewport: mobile ? {width:390, height:844} : {width:1366,height:840},
           isMobile:mobile, hasTouch:mobile, acceptDownloads:true });
+        await context.exposeFunction('fixtureGoogle', nonce => identity.credential(nonce, email));
         await context.route('**/*', route => {
           const url = new URL(route.request().url());
+          if (url.href === 'https://accounts.google.com/gsi/client') {
+            return route.fulfill({ contentType: 'application/javascript', body: `
+              window.google = { accounts: { id: {
+                initialize(config) { this.config = config; },
+                renderButton(target, options) {
+                  const button = document.createElement('button');
+                  button.type = 'button';
+                  button.textContent = 'Sign in with Google';
+                  button.style.width = options.width + 'px';
+                  button.style.height = '40px';
+                  button.onclick = async () => this.config.callback({ credential: await fixtureGoogle(this.config.nonce) });
+                  target.append(button);
+                }
+              } } };
+            ` });
+          }
           if (url.origin === origin || ['data:', 'blob:'].includes(url.protocol)) return route.continue();
           return route.abort();
         });
@@ -231,6 +292,14 @@ async function main() {
         for (const width of sizes) {
           await page.setViewportSize({ width, height: 844 });
           const used = await page.evaluate(() => document.documentElement.scrollWidth);
+          if (used > width) {
+            const overflow = await page.evaluate(limit => Array.from(document.querySelectorAll('body *'))
+              .filter(node => node.getBoundingClientRect().right > limit + 1 ||
+                (node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).overflowX === 'visible'))
+              .map(node => [node.tagName, String(node.className).slice(0, 30), Math.round(node.getBoundingClientRect().right)])
+              .slice(0, 18), width);
+            console.error('Layout overflow:', label, width, used, overflow);
+          }
           assert.ok(used <= width, `${label} used ${used}px at ${width}px`);
         }
         await page.setViewportSize(previous);
@@ -238,6 +307,21 @@ async function main() {
       }
       const visit = async path => page.goto(origin + path,{waitUntil:'domcontentloaded'});
       const clientName = 'Oak & Pine, Studio';
+      async function downloadReport(format, expectedScope, changeTo) {
+        const menu = page.locator('#dlg.export-flyout[open]');
+        const scope = menu.locator('[data-export-scope]');
+        assert.equal(await scope.inputValue(), expectedScope);
+        if (changeTo) await scope.selectOption(changeTo);
+        const choice = menu.locator(`[data-format="${format}"]`);
+        await choice.click();
+        assert.ok(await choice.locator('input').isChecked());
+        const downloading = page.waitForEvent('download');
+        await menu.locator('[data-download]').click();
+        const file = await downloading;
+        assert.ok(file.suggestedFilename().endsWith('.' + format));
+        await menu.waitFor({state:'detached'});
+        return fs.readFileSync(await file.path());
+      }
       async function checkPrintable(linkName, heading) {
         const link = page.getByRole('link', { name: linkName, exact: true });
         const target = new URL(await link.getAttribute('href'), origin);
@@ -252,6 +336,13 @@ async function main() {
           assert.ok((await preview.locator('body').innerText()).includes(clientName));
           // The document's nonce permits its print handler. Do not open a print dialog.
           assert.equal(await preview.locator('#print').evaluate(node => typeof node.onclick), 'function');
+          const pdf = preview.getByRole('link', { name: 'Download PDF', exact: true });
+          const downloading = preview.waitForEvent('download');
+          await pdf.click();
+          const file = await downloading;
+          assert.ok(file.suggestedFilename().endsWith('.pdf'));
+          const bytes = fs.readFileSync(await file.path());
+          assert.equal(bytes.subarray(0, 5).toString(), '%PDF-');
         } finally {
           await preview.close();
         }
@@ -263,59 +354,101 @@ async function main() {
         assert.equal(await page.locator('.ov-metric').count(), 4);
         assert.match(await page.locator('.ov-metrics').innerText(), /Developer/);
         assert.equal(await page.locator('[data-ov-list]').count(), 0);
-        assert.equal(await page.locator('.ov-cta').getAttribute('href'), '/enquiry.html');
+        assert.equal(await page.locator('.ov-cta').getAttribute('href'), '/?access=account');
+        assert.equal(await page.locator('[data-nav=reminders]').isVisible(), false);
+        assert.equal(await page.locator('[data-enquiry]').count(), 0);
         await fits();
-        await visit('/enquiry.html');
-        await page.locator('[data-service]').waitFor();
-        await fits();
-        await page.fill('[name=name]', mobile ? 'Local Fixture' : clientName);
-        await page.fill('[name=email]',mobile ? 'small@fixture.invalid' : 'large@fixture.invalid');
-        await page.selectOption('[data-group]','Web & mobile');
-        await page.selectOption('[data-service]','web_pages');
-        await page.selectOption('[data-quantity]','3');
-        if (mobile) {
-          await page.click('[data-add-service]');
-          await page.locator('[data-group]').last().selectOption('Design & branding');
-          await page.locator('[data-service]').last().selectOption('identity');
-          await page.locator('.client-more summary').last().click();
-          await page.selectOption('[name=storage]','Google Drive');
-          await page.selectOption('[name=database]','Supabase');
-          await page.fill('[name=text]','A custom website for three pages using Supabase');
-          await page.click('[data-suggest]');
-          await page.locator('[data-suggested-items] button').filter({hasText:'Supabase'}).click();
-          assert.equal(await page.locator('[data-scope-row]').count(),3);
-          await fits();
-        }
-        await page.click('#go');
-        await page.locator('#done').waitFor();
-        const message = await page.locator('#doneText').innerText();
-        assert.match(message,mobile ? /review/ : /emailed/);
-        stage(mobile ? '390px mobile multi-service + matching + scope review' : '1366px desktop service-only quotation');
         await page.close();
       };
       await publicFlow(true);
       await publicFlow(false);
+      const verifyEntry = async label => {
+        const layout = page.locator('#login .login-layout');
+        const story = layout.locator('.entry-story');
+        const entry = layout.locator('.login-entry');
+        const action = entry.getByRole('button', { name: label, exact: true });
+        await action.waitFor();
+        await page.evaluate(() => document.fonts.ready);
+        assert.equal(await layout.locator('button, input, select, a').count(), 1);
+        assert.equal(await story.locator('.brand').innerText(), 'QuoteDesk');
+        assert.equal(await story.locator('h2').innerText(), 'From enquiry\nto final payment.');
+        assert.equal(await entry.locator('h1').innerText(), 'Sign in to QuoteDesk');
+        assert.equal(await page.locator('#login .workspace-dock, #login form').count(), 0);
+        assert.doesNotMatch(await layout.innerText(), /@fixture|@demo|Switch workspace|Admin password/i);
+        assert.equal(await page.isVisible('#shell'), false);
+        const card = await layout.boundingBox();
+        const brand = await story.boundingBox();
+        const panel = await entry.boundingBox();
+        const button = await action.boundingBox();
+        const { width, height } = page.viewportSize();
+        assert.ok(Math.abs(card.x + card.width / 2 - width / 2) <= 2);
+        assert.ok(Math.abs(card.y + card.height / 2 - height / 2) <= 2);
+        if (width > 680) {
+          assert.ok(Math.abs(brand.x + brand.width - panel.x) <= 1);
+          assert.ok(await story.locator('.entry-steps').isVisible());
+        } else {
+          assert.ok(Math.abs(brand.y + brand.height - panel.y) <= 1);
+        }
+        assert.ok(Math.abs(button.x + button.width / 2 - (panel.x + panel.width / 2)) <= 1);
+        assert.ok(button.width >= panel.width * .7 && button.width < panel.width);
+      };
       page = await openContext(true);
       await visit('/?view=dashboard#admin');
-      await page.locator('[data-forgot]').click();
-      await page.locator('[data-recovery]').waitFor();
-      await page.click('[data-back]');
-      await page.fill('[data-f1] [name=email]',process.env.ADMIN_EMAIL);
-      await page.fill('[data-f1] [name=password]',process.env.ADMIN_PASSWORD);
-      await page.click('[data-f1] [type=submit]');
-      await page.locator('[data-email-otp]').waitFor();
-      await page.fill('[data-email-otp] [name=code]',latestCode());
-      await page.click('[data-email-otp] [type=submit]');
+      await verifyEntry('Sign in with Google');
+      await checkWidths('Branded sign-in with one Google button');
+      await page.click('[data-google] button');
+      await page.locator('[data-owner]').waitFor();
+      assert.equal(await page.locator('[name=email], [name=password], [name=next]').count(), 0);
+      offset += 11 * 60000;
+      await page.reload();
+      await page.getByRole('button', { name: 'Start again with Google' }).click();
+      await page.click('[data-google] button');
+      await page.locator('[data-owner]').waitFor();
+      assert.equal(new URL(page.url()).hash, '#admin');
+      stage('expired owner setup returns to Google and retains the requested page');
+      await page.click('[data-owner] button');
+      await page.locator('.owner-qr').waitFor();
+      await checkWidths('Owner authenticator');
+      await page.fill('[data-owner] [name=appCode]', fixture.appCode());
+      await page.click('[data-owner] button');
+      await page.locator('[data-owner] [name=next]').waitFor();
+      await page.reload();
+      await page.fill('[data-owner] [name=next]', process.env.ADMIN_PASSWORD);
+      await page.fill('[data-owner] [name=repeat]', process.env.ADMIN_PASSWORD);
+      await page.click('[data-owner] button');
+      await page.locator('[data-owner] [name=code]').waitFor();
+      await page.fill('[data-owner] [name=code]', latestCode());
+      await page.click('[data-owner] button');
       await page.locator('[name=qrSeconds]').waitFor();
       await fits();
-      stage('administrator recovery entry and sign-in with synthetic email verification');
+      stage('Google owner, authenticator, password setup and extra email verification');
+      assert.equal(await page.inputValue('[name=qrMode]'), 'upi');
+      assert.match(await page.innerText('[data-qr-mode]'), /Manual UPI QR/);
+      await checkWidths('Manual UPI status');
       await page.selectOption('[name=qrSeconds]','30');
       await page.click('[data-form] [type=submit]');
       await page.fill('#dlg [name=current]',process.env.ADMIN_PASSWORD);
+      await page.fill('#dlg [name=appCode]', nextCode());
+      await page.click('#dlg [data-ok]');
+      await page.locator('#dlg [name=code]').waitFor();
+      await page.fill('#dlg [name=code]', latestCode());
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg[open]').waitFor({ state:'detached' });
       assert.equal(await page.inputValue('[name=qrSeconds]'),'30');
       stage('QR duration saved');
+      // These two examples are now submitted from the owner workspace, not a public form.
+      const records = [
+        { name: 'Local Fixture', email: 'small@fixture.invalid', autoSend: false,
+          items: [{ id: 'web_pages', qty: 3 }, { id: 'identity', qty: 1 }, { id: 'supabase', qty: 1 }] },
+        { name: clientName, email: 'large@fixture.invalid', items: [{ id: 'web_pages', qty: 3 }] },
+      ];
+      for (const record of records) {
+        const status = await page.evaluate(async body => {
+          const { api } = await import('/js/ui.js');
+          return (await api('/api/inquiries', { method: 'POST', body: { ...body, mode: 'catalog' } })).status;
+        }, record);
+        assert.ok(record.autoSend === false ? ['ready', 'needs_review'].includes(status) : status === 'sent');
+      }
       await visit('/?view=dashboard#quotes');
       await page.locator('[data-select-group]').waitFor();
       await page.locator('[data-select-all]').check();
@@ -325,7 +458,15 @@ async function main() {
       await page.selectOption('[data-select-group]','invert');
       assert.equal(await page.locator('[data-select-row]:checked').count(),1);
       await fits();
-      stage('filtered multi-select and invert');
+      await page.click('[data-export]');
+      const chosen = JSON.parse(await downloadReport('json', 'selected'));
+      assert.equal(chosen.length, 1);
+      assert.equal(typeof chosen[0].quotedINR, 'number');
+      await page.click('[data-export]');
+      await page.keyboard.press('Escape');
+      await page.locator('#dlg[open]').waitFor({ state: 'detached' });
+      assert.equal(await page.locator('[data-export]').getAttribute('aria-expanded'), 'false');
+      stage('filtered multi-select, invert and selected quotes export');
       await visit('/?view=dashboard#new');
       await page.locator('[data-recent-source]').waitFor();
       assert.equal(await page.inputValue('[data-recent-source]'), 'quoted');
@@ -369,7 +510,7 @@ async function main() {
       await checkPrintable('View full quotation', 'Quotation');
       await page.getByRole('button',{name:'Accept quotation'}).click();
       await checkPrintable('View or download invoice', 'Tax invoice');
-      stage('printable quote and invoice preserve client text and enable the print control');
+      stage('client quotation and invoice open, print and download directly as PDFs');
       await page.getByRole('link',{name:/Pay .* by UPI/}).click();
       await page.locator('#make').waitFor();
       assert.equal(new URL(page.url()).search, '');
@@ -392,6 +533,40 @@ async function main() {
       stage('quote accepted and QR hidden on report; no client reference or second QR');
       const payerView = page;
       page = adminPage;
+      await visit('/?view=dashboard#reminders');
+      await page.locator('.rem-row').waitFor();
+      assert.equal(await page.locator('[data-nav=history] + [data-nav=reminders]').count(), 1);
+      assert.equal(await page.locator('.rem-row').count(), 1);
+      assert.match(await page.locator('.rem-row').innerText(), /Verify payment first/);
+      await checkWidths('Owner reminders');
+      assert.match(await page.innerText('.rem-delivery'), /Automatic email reminders/);
+      await page.click('[data-email-setup]');
+      const connections = page.locator('[data-connections]');
+      await connections.waitFor();
+      assert.equal(await connections.locator('input, textarea').count(), 0);
+      for (const setting of ['RESEND_API_KEY', 'EMAIL_FROM', 'CRON_SECRET', 'GOOGLE_CLIENT_ID', 'RAZORPAY_KEY_ID']) {
+        assert.ok((await connections.innerText()).includes(setting));
+      }
+      await checkWidths('Admin connection instructions');
+      await connections.getByRole('link', { name: 'Review reminders' }).click();
+      await page.click('[data-rem-preview]');
+      assert.match(await page.innerText('.rem-preview-body'), /Verify payment first/);
+      assert.doesNotMatch(await page.innerText('.rem-preview-body'), /Collect by|Follow up by|Due today/);
+      await checkWidths('Automatic reminder preview');
+      await page.click('#dlg [data-ok]');
+      await page.click('[data-export]');
+      const reminders = JSON.parse(await downloadReport('json', 'all'));
+      assert.equal(reminders.length, 1);
+      assert.equal(reminders[0].nextINR, null);
+      assert.equal(reminders[0].status, 'Verify payment first');
+      await page.fill('[data-rem-search]', 'No such company');
+      assert.equal(await page.locator('.rem-row').count(), 0);
+      assert.ok(await page.locator('[data-export]').isDisabled());
+      await page.fill('[data-rem-search]', 'Oak');
+      await page.reload();
+      await page.locator('.rem-row').click();
+      await page.waitForURL(/#quote-\w+$/);
+      stage('reminders after History, search, reload and linked invoice');
       await visit('/?view=dashboard#overview');
       await page.locator('[data-ov-list]').waitFor();
       assert.equal(await page.locator('#view h1').textContent(), 'Overview');
@@ -503,15 +678,32 @@ async function main() {
       await visit('/?view=dashboard#history');
       await page.selectOption('[data-filter-type]', 'payment');
       await page.locator('[data-select-all]').check();
-      const csvDownload = page.waitForEvent('download');
       await page.click('[data-export-selected]');
-      const csv = await csvDownload;
-      const lines = fs.readFileSync(await csv.path(), 'utf8').trim().split(/\r?\n/);
+      assert.equal(await page.locator('.export-kind').count(), 4);
+      assert.equal(await page.locator('[data-export-scope] option').count(), 3);
+      await checkWidths('Export dropdown');
+      const csv = await downloadReport('csv', 'selected');
+      const lines = csv.toString().trim().split(/\r?\n/);
       assert.equal(lines.length, 2);
       assert.ok(lines[1].includes(',"payment",'));
       assert.ok(lines[1].includes(`,"${clientName}",`));
       assert.ok(lines[1].includes(',"STATEMENT-4733",'));
-      stage('filtered CSV contains one receipt and keeps the client name in one field');
+      await page.click('[data-clear-selection]');
+      await page.click('[data-export]');
+      const pdf = (await downloadReport('pdf', 'filtered')).toString('latin1');
+      assert.match(pdf, /^%PDF-/);
+      assert.match(pdf, /%%EOF\s*$/);
+      await page.click('[data-export]');
+      const xlsx = await downloadReport('xlsx', 'filtered');
+      assert.equal(xlsx.subarray(0,2).toString(), 'PK');
+      assert.ok(xlsx.includes('xl/worksheets/sheet1.xml'));
+      await page.click('[data-export]');
+      const history = JSON.parse(await downloadReport('json', 'filtered', 'all'));
+      assert.ok(history.length > 1);
+      assert.equal(history.filter(r => r.type === 'payment').length, 1);
+      assert.equal(history.find(r => r.type === 'payment').reference, 'STATEMENT-4733');
+      assert.equal(history.some(r => 'quoteId' in r || 'email' in r || 'exportKey' in r), false);
+      stage('owner reports: one selected CSV receipt, filtered PDF and Excel, explicit all-history JSON');
       await visit('/?view=dashboard#admin-security');
       await page.locator('tr').filter({ hasText:'credit returned' }).filter({ hasText:'₹20.50' }).waitFor();
       await page.locator('[data-test-mail]').click();
@@ -567,7 +759,7 @@ async function main() {
       await page.locator('[data-quick-service="web_pages"]').click();
       await page.waitForURL(/#new$/);
       assert.equal(await page.inputValue('[data-qty]'),'1');
-      assert.equal(await page.locator('.nq-enquiry').getAttribute('href'),'/enquiry.html');
+      assert.equal(await page.locator('.nq-enquiry').count(), 0);
       await page.fill('#nq [name=name]', 'New Estimate');
       await page.fill('#nq [name=email]', 'estimate@fixture.invalid');
       await page.selectOption('#nq [name=documentMode]', 'provisional');
@@ -638,6 +830,7 @@ async function main() {
       await page.fill('[data-prop=provider]', 'Local sample');
       await page.fill('[data-prop=observed]',new Date().toISOString().slice(0,10));
       await page.click('[data-profile] [type=submit]');
+      await page.fill('#dlg [name=appCode]', nextCode());
       await page.fill('#dlg [name=current]',process.env.ADMIN_PASSWORD);
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg [name=code]').waitFor();
@@ -645,16 +838,40 @@ async function main() {
       await page.click('#dlg [data-ok]');
       await page.locator('.owner-comparison').filter({hasText:'₹4,000'}).waitFor();
       assert.equal(await page.locator('.owner-logic').count(), 0);
-      const lastChangeCodeAt = Date.now();
       await fits();
       await visit('/?view=dashboard#admin-workspace');
       await page.fill('[data-staff-add] [name=staff]', 'operator@fixture.invalid');
       await page.click('[data-staff-add] button');
       assert.equal(await page.isChecked('[data-invoices]'), false);
       await page.check('[data-invoices]');
-      await page.selectOption('[data-staff-email]','own:1');
+      assert.equal(await page.inputValue('[data-staff-email]'), 'own:1');
+      assert.equal(await page.locator('[data-staff-email] option').count(), 2);
       await checkWidths('Workspace access rules');
       await fits();
+      await page.click('[data-members-save]');
+      await page.fill('#dlg [name=current]', process.env.ADMIN_PASSWORD);
+      await page.fill('#dlg [name=appCode]', nextCode());
+      await page.click('#dlg [data-ok]');
+      await page.locator('#dlg [name=code]').waitFor();
+      await page.fill('#dlg [name=code]', latestCode());
+      await page.click('#dlg [data-ok]');
+      await page.locator('#dlg[open]').waitFor({ state: 'detached' });
+      const ownerTab = page;
+      page = await openContext(false, 'operator@fixture.invalid');
+      await visit('/');
+      await page.click('[data-google] button');
+      await page.locator('.ov-metrics').waitFor();
+      assert.equal(await page.locator('#view h1').textContent(), 'My workspace');
+      assert.equal(await page.locator('.ov-records tr[data-href]').count(), 0);
+      assert.equal(await page.locator('[data-nav=admin]').isVisible(), false);
+      assert.equal(await page.locator('[data-nav=reminders]').isVisible(), false);
+      await checkWidths('Staff workspace');
+      await visit('/?view=dashboard#history');
+      await page.locator('[data-filter-type]').waitFor({ state: 'attached' });
+      assert.equal(await page.locator('[data-export],[data-export-selected]').count(), 0);
+      await page.close();
+      page = ownerTab;
+      stage('staff has its own empty workspace and no owner tabs');
       await visit('/?view=dashboard#admin-activity');
       await page.fill('[data-activity-form] input','admin owner');
       await page.click('[data-activity-form] button');
@@ -817,17 +1034,24 @@ async function main() {
       await events.filter({hasText:'payment recorded'}).first().waitFor();
       await events.filter({hasText:'credit returned'}).first().waitFor();
       await checkWidths('Transactions');
-      // Let the one-minute verification cooldown elapse before starting the short QR.
-      await page.waitForTimeout(Math.max(0, 62000 - (Date.now() - lastChangeCodeAt)));
+      // Advance only the synthetic verification clock, before starting the short QR.
+      offset += 65000;
       const firstDevice = page;
       page = await openContext(false);
       await visit('/?view=dashboard#admin');
-      await page.fill('[data-f1] [name=email]',process.env.ADMIN_EMAIL);
-      await page.fill('[data-f1] [name=password]',process.env.ADMIN_PASSWORD);
-      await page.click('[data-f1] [type=submit]');
-      await page.locator('[data-email-otp]').waitFor();
-      await page.fill('[data-email-otp] [name=code]',latestCode());
-      await page.click('[data-email-otp] [type=submit]');
+      await verifyEntry('Sign in with Google');
+      await page.click('[data-google] button');
+      await page.locator('[data-owner] [name=password]').waitFor();
+      assert.doesNotMatch(await page.innerText('#login'), /@fixture|Switch workspace|Your workspace|From quote/i);
+      await page.reload();
+      await verifyEntry('Log in');
+      await page.click('[data-resume]');
+      await page.fill('[data-owner] [name=password]', process.env.ADMIN_PASSWORD);
+      await page.fill('[data-owner] [name=appCode]', fixture.appCode());
+      await page.click('[data-owner] button');
+      await page.locator('[data-owner] [name=code]').waitFor();
+      await page.fill('[data-owner] [name=code]', latestCode());
+      await page.click('[data-owner] button');
       await page.locator('[name=qrSeconds]').waitFor();
       const otherDevice = page;
       await visit('/?view=dashboard#admin-security');
@@ -835,6 +1059,7 @@ async function main() {
       assert.equal(await page.locator('.account-event').filter({hasText:'Signed in'}).count(), 2);
       await visit('/?view=dashboard#admin');
       await page.fill('[name=upiId]', 'replacement@fixture');
+      offset += 65000;
       page = firstDevice;
       await page.goto(paymentUrl);
       await page.click('[data-act=qr]');
@@ -843,6 +1068,7 @@ async function main() {
       const originalRef = await page.textContent('#dlg .mono');
       page = otherDevice;
       await page.click('[data-form] [type=submit]');
+      await page.fill('#dlg [name=appCode]', fixture.appCode());
       await page.fill('#dlg [name=current]',process.env.ADMIN_PASSWORD);
       await page.click('#dlg [data-ok]');
       await page.locator('#dlg [name=code]').waitFor();
@@ -873,6 +1099,183 @@ async function main() {
       await page.locator('.account-panel').filter({hasText:'UPI receiving account changed'}).waitFor();
       assert.equal(await page.locator('.account-event').filter({hasText:'Signed in'}).count(), 1);
       stage('two logins, verified UPI change and alert, one sign-out, original QR restored, next QR switched');
+      // The same two people now own different businesses. Test the real
+      // sidebar, locked setup gate, member editor and mobile drawer together.
+      async function chooseWorkspace(id, role) {
+        if (await page.isVisible('#openNav')) await page.click('#openNav');
+        await page.selectOption('#side [data-switch-space]', id);
+        await page.locator('#side .workspace-current small').filter({ hasText: role }).waitFor();
+        await page.locator('.ov-metrics').waitFor();
+        assert.equal(await page.inputValue('#side [data-switch-space]'), id);
+        for (const nav of ['admin', 'invite', 'reminders']) {
+          assert.equal(await page.locator(`[data-nav=${nav}]`).evaluate(el => el.hidden), role === 'Staff');
+        }
+      }
+      async function saveMembers(password) {
+        await page.click('[data-members-save]');
+        await page.fill('#dlg [name=current]', password);
+        await page.fill('#dlg [name=appCode]', nextCode());
+        await page.click('#dlg [data-ok]');
+        await page.locator('#dlg [name=code]').waitFor();
+        await page.fill('#dlg [name=code]', latestCode());
+        await page.click('#dlg [data-ok]');
+        await page.locator('#dlg[open]').waitFor({ state: 'detached' });
+        await page.locator('.member-id small').filter({ hasText: 'Activity ID' }).waitFor();
+      }
+      // The preceding account changes have used the owner’s 15-minute
+      // verification budget. Begin the next simulated work session later.
+      offset += 16 * 60000;
+      const operator = await openContext(false, 'operator@fixture.invalid');
+      page = operator;
+      await visit('/');
+      await page.click('[data-google] button');
+      await page.locator('.ov-metrics').waitFor();
+      assert.equal(await page.textContent('#side .workspace-current small'), 'Staff');
+      assert.equal(await page.isVisible('[data-nav=invite]'), false);
+      assert.equal(await page.locator('[data-create-space], [data-switch-space]').count(), 0);
+      assert.equal(await page.locator('[data-workspace-dock] + .side-user [data-signout]').count(), 1);
+      page = firstDevice;
+      await visit('/#invite');
+      await page.locator('[data-review-space]').waitFor();
+      assert.match(await page.innerText('.member-state'), /Signed in/);
+      const mainStaff = (await page.getAttribute('[data-review-space]', 'href')).slice('#invite-'.length);
+      assert.match(mainStaff, /^staff_[a-f0-9]{24}$/);
+      await page.click('[data-review-space]');
+      await page.locator('.staff-review').waitFor();
+      assert.match(await page.innerText('.staff-review'), /No records yet/);
+      await page.click('.staff-review-head a');
+      await page.click('[data-invite-staff]');
+      await page.fill('#dlg [name=current]', process.env.ADMIN_PASSWORD);
+      await page.fill('#dlg [name=appCode]', nextCode());
+      await page.click('#dlg [data-ok]');
+      await page.locator('#dlg [name=code]').waitFor();
+      await page.fill('#dlg [name=code]', latestCode());
+      await page.click('#dlg [data-ok]');
+      await page.locator('#dlg[open]').waitFor({ state: 'detached' });
+      assert.deepEqual(sent.at(-1).to, ['operator@fixture.invalid']);
+      assert.match(sent.at(-1).text, /sign in with the Google account/);
+      stage('private staff workspace, admin review, separate invitation email and no Staff self-enrollment');
+      await page.selectOption('[data-member-role]', 'admin');
+      await saveMembers(process.env.ADMIN_PASSWORD);
+      page = operator;
+      await page.reload();
+      await page.locator('[data-owner]').waitFor();
+      assert.equal(await page.locator('[data-create-space]').count(), 0);
+      await page.click('[data-owner] button');
+      await page.locator('.owner-qr').waitFor();
+      await page.fill('[data-owner] [name=appCode]', nextCode());
+      await page.click('[data-owner] button');
+      const studioPassword = code() + 'A1';
+      await page.fill('[data-owner] [name=next]', studioPassword);
+      await page.fill('[data-owner] [name=repeat]', studioPassword);
+      await page.click('[data-owner] button');
+      await page.locator('[data-owner] [name=code]').waitFor();
+      await page.fill('[data-owner] [name=code]', latestCode());
+      await page.click('[data-owner] button');
+      await page.locator('.ov-metrics').waitFor();
+      assert.equal(await page.textContent('#side .workspace-current small'), 'Admin');
+      await page.click('[data-create-space]');
+      await page.fill('#dlg [name=name]', 'North & South Studio');
+      await page.click('#dlg [data-ok]');
+      await page.locator('#side .workspace-current small').filter({hasText:'Owner'}).waitFor();
+      const studioId = await page.inputValue('#side [data-switch-space]');
+      assert.match(studioId, /^[a-f0-9]{24}$/);
+      page = firstDevice;
+      await page.selectOption('[data-member-role]', 'staff');
+      await page.selectOption('[data-staff-email]', 'own:1');
+      await saveMembers(process.env.ADMIN_PASSWORD);
+      assert.equal(await page.getAttribute('[data-review-space]', 'href'), '#invite-' + mainStaff);
+      page = operator;
+      await page.reload();
+      await page.locator('.ov-metrics').waitFor();
+      assert.equal(await page.textContent('#side .workspace-current strong'), 'North & South Studio');
+      assert.equal(await page.locator('.ov-records tr[data-href]').count(), 0);
+      assert.equal(await page.isVisible('[data-nav=admin] + [data-nav=invite]'), true);
+      await page.click('[data-nav=invite]');
+      await page.locator('[data-staff-add]').waitFor();
+      assert.equal(new URL(page.url()).hash, '#invite');
+      assert.equal(await page.inputValue('[name=newRole]'), 'staff');
+      await page.fill('[data-staff-add] [name=staff]', process.env.ADMIN_EMAIL);
+      await page.click('[data-staff-add] button');
+      await page.selectOption('[data-staff-email]', 'own:0');
+      assert.equal(await page.isChecked('[data-invoices]'), false);
+      await checkWidths('Invite member shortcut');
+      await saveMembers(studioPassword);
+      const studioStaff = (await page.getAttribute('[data-review-space]', 'href')).slice('#invite-'.length);
+      assert.notEqual(studioStaff, mainStaff);
+      stage('only a verified admin created another business; the original owner is read-only staff there');
+      // Cancelling keeps the draft. Switching from another screen deliberately
+      // clears it, including tabs sharing the session, without signing out.
+      await page.click('[data-nav=new]');
+      await page.fill('#nq [name=name]', 'Unsubmitted studio client');
+      await page.selectOption('#side [data-switch-space]', mainStaff);
+      await page.click('#dlg [data-cancel]');
+      assert.equal(await page.inputValue('#nq [name=name]'), 'Unsubmitted studio client');
+      assert.equal(await page.inputValue('#side [data-switch-space]'), studioId);
+      const sibling = await page.context().newPage();
+      sibling.setDefaultTimeout(10000);
+      sibling.on('pageerror', error => browserErrors.push(error.message.slice(0,120)));
+      await sibling.goto(origin + '/#new');
+      await sibling.fill('#nq [name=name]', 'Another local draft');
+      await page.click('[data-nav=overview]');
+      await page.locator('.ov-metrics').waitFor();
+      await page.selectOption('#side [data-switch-space]', mainStaff);
+      await page.click('#dlg [data-ok]');
+      await page.locator('.ov-metrics').waitFor();
+      await sibling.getByRole('heading', { name: 'Workspace changed' }).waitFor();
+      assert.equal(await sibling.locator('#nq').count(), 0);
+      await sibling.click('[data-return]');
+      await sibling.locator('.ov-metrics').waitFor();
+      assert.equal(await sibling.inputValue('#side [data-switch-space]'), mainStaff);
+      await sibling.close();
+      await page.locator('#side .workspace-current small').filter({hasText:'Staff'}).waitFor();
+      await page.click('[data-nav=new]');
+      assert.equal(await page.inputValue('#nq [name=name]'), '');
+      stage('cancel preserved a draft; switching cleared both tabs and opened a clean form');
+      await chooseWorkspace(studioId, 'Owner');
+      const studioDevice = page;
+      page = firstDevice;
+      // Load a fresh directory after a different account granted access.
+      // A hash-only move on the same URL keeps the old document alive.
+      await visit('/#overview');
+      await page.locator('.ov-metrics').waitFor();
+      await page.reload();
+      await page.locator('.ov-metrics').waitFor();
+      await chooseWorkspace(studioStaff, 'Staff');
+      assert.equal(await page.textContent('[data-mobile-business]'), 'North & South Studio');
+      assert.equal(await page.textContent('#view h1'), 'My workspace');
+      assert.equal(await page.isVisible('#mNew'), false);
+      await page.reload();
+      await page.locator('.ov-metrics').waitFor();
+      assert.equal(await page.textContent('#side .workspace-current small'), 'Staff');
+      await chooseWorkspace('main', 'Owner');
+      stage('mobile and desktop switches restore only the active role and remember it after reload');
+      page = studioDevice;
+      await page.click('[data-nav=invite]');
+      await page.selectOption('[data-member-role]', 'admin');
+      assert.equal(await page.locator('[data-staff-email]').count(), 0);
+      await saveMembers(studioPassword);
+      page = firstDevice;
+      await page.reload();
+      await page.locator('.ov-metrics').waitFor();
+      await chooseWorkspace(studioId, 'Admin');
+      await page.click('#openNav');
+      await page.click('[data-nav=invite]');
+      await page.locator('[data-staff-add]').waitFor();
+      assert.equal(await page.locator('[name=newRole], [data-member-role], [data-remove-staff]').count(), 0);
+      assert.equal(await page.textContent('.member-badge'), 'Admin');
+      await chooseWorkspace('main', 'Owner');
+      stage('explicit Admin invitation unlocks operations, but does not delegate owner role controls');
+      await visit('/#reminders-' + studioId);
+      await page.locator('[data-open-reminders]').waitFor();
+      assert.equal(await page.locator('.rem-row').count(), 0);
+      assert.equal(await page.inputValue('#side [data-switch-space]'), 'main');
+      await page.click('[data-open-reminders]');
+      await page.locator('.rem-delivery').waitFor();
+      assert.match(await page.innerText('.rem-delivery'), /operator@fixture\.invalid/);
+      assert.match(await page.innerText('.rem-delivery'), /owner@fixture\.invalid/);
+      assert.equal(await page.inputValue('#side [data-switch-space]'), studioId);
+      stage('reminder link confirms the workspace before showing its verified owner and admin inboxes');
       assert.deepEqual(errors, []);
       assert.deepEqual(browserErrors, []);
       assert.deepEqual(appIssues, []);
@@ -881,6 +1284,7 @@ async function main() {
       console.error('Browser exception count:', browserErrors.length, 'API failures:', appIssues, 'DB failures:', errors.length);
       throw error;
     } finally {
+      Date.now = realTime;
       await browser.close();
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));

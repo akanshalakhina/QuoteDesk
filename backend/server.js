@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const db = require('./src/db');
+const spaces = require('./src/workspaces');
 const { aiBudget, rulesExtract, extract, learn, forget, aiAvailable, MODEL, askJson, briefNotes } = require('./src/extractor');
 const { adminText } = require('./src/safetext');
 const { price, parseDiscount } = require('./src/pricing');
@@ -18,12 +19,17 @@ const ops = require('./src/operations');
 const ledger = require('./src/ledger');
 const outbox = require('./src/outbox');
 const pay = require('./src/payments');
+const reminders = require('./src/reminders');
+const adminMail = require('./src/admin-mfa');
+const demoDelivery = () => process.env.NODE_ENV === 'test' && process.env.QD_DEMO_MAIL === 'preview';
+const reports = require('./src/exports');
 const bankFeed = require('./src/bank-feed');
 const working = require('./src/provisional');
 const quoteTools = require('./src/quote-tools');
 const business = require('./src/business');
 const archives = require('./src/archives');
 const documents = require('./src/document-access');
+const { documentPdf } = require('./src/pdf');
 const { checkEmail, suppress } = require('./src/emailcheck');
 
 const PORT = process.env.PORT || 4000;
@@ -34,10 +40,6 @@ const staticHeaders = require('../vercel.json').headers.find(group =>
 // Provider QR images allowed by urls.qrImage(); keep both lists in step.
 const QR_IMAGE_HOSTS = 'https://rzp.io https://*.rzp.io https://*.razorpay.com https://*.razorpaycdn.com';
 const FRONTEND_HEADERS = Object.fromEntries(staticHeaders.map(({ key, value }) => [key, value]));
-// The public enquiry page never loads Google sign-in, so it keeps the strict policy without
-// 'unsafe-inline' styles (same per-page rule as vercel.json).
-const ENQUIRY_HEADERS = { ...FRONTEND_HEADERS, ...Object.fromEntries(require('../vercel.json').headers
-  .find(group => group.source === '/enquiry.html').headers.map(({ key, value }) => [key, value])) };
 const SLA_MIN = 60;
 const ALERT_MIN = 40;    // ping the owner
 const ESCALATE_MIN = 55; // escalate to team lead
@@ -94,22 +96,39 @@ const bad = sec.bad;
 // The least an address must look like before it is stored, even when the full check fails:
 // one @, a dot in the domain, and no spaces, quotes or angle brackets.
 const PLAIN_EMAIL = /^[^\s@<>"'`(),;:\\[\]]{1,64}@[^\s@<>"'`(),;:\\[\]]{1,253}\.[^\s@<>"'`(),;:\\[\]]{2,}$/;
-async function readBody(req) {
+async function readBody(req, validate = sec.sanitize) {
   const raw = await readBytes(req, 1000000);
   const type = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
   if (raw && type !== 'application/json') throw bad('Expected JSON');
   let body;
   try { body = JSON.parse(raw || '{}'); } catch { throw bad('Invalid JSON body'); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('Expected a JSON object');
-  return sec.sanitize(body);
+  return validate(body);
 }
 const readRaw = req => readBytes(req, 2000000);
 // Our own sender address, so a bounce or auto-reply to our emails is never quoted
 const OWN_FROM = (String(process.env.EMAIL_FROM || '').match(/<([^>]+)>/)?.[1] || process.env.EMAIL_FROM || 'onboarding@resend.dev').toLowerCase();
 const findQuote = (id) => db.load().quotes.find((q) => q.id === id);
 const now = () => new Date().toISOString();
+async function sendDocumentPdf(res, q, url) {
+  const format = url.searchParams.getAll('format');
+  if (format.length !== 1 || format[0] !== 'pdf') throw bad('Choose PDF.', 400);
+  await db.settle(); // Release the workspace snapshot before rendering a document.
+  const data = invoice.documentData(pay.displaySnapshot(q));
+  const bytes = await documentPdf(data, invoice.inr);
+  const name = `${data.number.replace(/[^\w-]+/g, '-')}.pdf`;
+  res.writeHead(200, {
+    ...SECURE, 'Content-Type': 'application/pdf', 'Content-Length': bytes.length,
+    'Content-Disposition': `attachment; filename="${name}"`, 'Cache-Control': 'no-store',
+  });
+  return res.end(bytes);
+}
 const log = (q, type, text) => { (q.events ||= []).push({ at: now(), type, text }); };
-const reprice = (q) => { q.pricing = price({ items: q.extraction.items, custom: q.extraction.custom || [], complexity: q.extraction.complexity, urgency: q.extraction.urgency, returning: q.client.returning, adjustment: q.adjustment }, db.getRateCard()); };
+function reprice(q, gstMode = q.pricing?.gstMode) {
+  const { items, custom, complexity, urgency } = q.extraction;
+  q.pricing = price({ items, custom, complexity, urgency, returning: q.client.returning,
+    adjustment: q.adjustment, gstMode }, db.getRateCard());
+}
 const LANE = { 'cache-exact': 'exact cache', 'cache-similar': 'similar past quote', rules: 'keyword rules', 'rules-lowconf': 'keyword rules (low confidence)', ai: 'AI', catalog: 'catalog selection' };
 
 // Standard = registered catalog picks or a repeat of a past quote. Dynamic = scope read from a free-text message.
@@ -197,8 +216,7 @@ function customLines(rows, rc) {
   });
 }
 
-// Only these client-supplied fields are accepted. Prices, discounts, approval
-// and the email on a signed-in account stay under server control.
+// Client details entered by a team member in New quote.
 const onboardingChoices = {
   clientType: ['Individual', 'Startup', 'Small business', 'Enterprise', 'Nonprofit', 'Agency'],
   platform: ['Website', 'Android', 'iOS', 'Android and iOS', 'Web and mobile', 'Internal tool'],
@@ -214,6 +232,7 @@ const onboardingChoices = {
   timeline: ['Within 2 weeks', '2–4 weeks', '1–3 months', 'Flexible'],
   contact: ['Email', 'Phone', 'WhatsApp'],
 };
+// Staff drafts can include these buyer fields but cannot set prices or discounts.
 function clientAnswers(b) {
   const allowed = [...Object.keys(onboardingChoices), 'phone', 'city', 'category', 'serviceId', 'units', 'selections'];
   return Object.fromEntries(allowed.map(key => [key, b[key]]));
@@ -319,14 +338,14 @@ function scopeChecks(q, rc) {
   return [...questions];
 }
 
-async function createQuote(body, base, { accountKey = null, manualPricing = false } = {}) {
+async function createQuote(body, base, { manualPricing = false } = {}) {
   const t0 = Date.now();
   const rc = db.getRateCard();
   const name = sec.cleanLine(body.name, 80);
   const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
   if (!name) throw bad('Client name is required');
   const mailCheck = email ? await checkEmail(email) : null;
-  // The client typed it on our public form: tell them now, so they can fix a typo before we try to send
+  // Validate the recipient before dispatching a quotation.
   if (mailCheck && !mailCheck.ok && (body.strictEmail || !PLAIN_EMAIL.test(email))) throw bad(mailCheck.reason);
 
   const answers = onboarding(body, rc);
@@ -357,13 +376,12 @@ async function createQuote(body, base, { accountKey = null, manualPricing = fals
   }
 
   const q = {
-    id: crypto.randomBytes(6).toString('hex'),
+    id: spaces.quoteId(db.workspaceId()),
     number: null,
-    ...(accountKey ? { accountKey } : {}),
     createdAt: now(),
     client: { name, email, company: sec.cleanLine(body.company, 120), returning: !!body.returning, onboarding: answers, ...billing },
     adjustment,
-    source: ['form', 'call', 'email', 'whatsapp', 'manual'].includes(body.source) ? body.source : 'form',
+    source: ['call', 'email', 'whatsapp', 'manual'].includes(body.source) ? body.source : 'manual',
     mode: body.mode === 'catalog' ? 'catalog' : 'message',
     kind: body.documentMode === 'provisional' ? 'dynamic' : kindOf(extraction.source),
     ...(body.documentMode === 'provisional' ? { provisional: { revision: 1 } } : {}),
@@ -373,7 +391,7 @@ async function createQuote(body, base, { accountKey = null, manualPricing = fals
     events: [],
     processingMs: 0,
   };
-  reprice(q);
+  reprice(q, manualPricing ? body.gstMode : undefined);
   q.number = db.nextQuoteNumber();
   q.scopeChecks = scopeChecks(q, rc);
   log(q, 'received', `Inquiry received from ${q.client.name} via ${({ form: 'website form', call: 'call notes', email: 'email', whatsapp: 'WhatsApp', manual: 'manual entry' })[q.source] || q.source}`);
@@ -410,12 +428,12 @@ async function saveDraft(original, b, rc, res) {
     const e = String(b.client.email ?? q.client.email).trim().toLowerCase();
     if (q.accountKey && e !== q.client.email) throw bad('For a different recipient, create a new quote. This draft belongs to a customer account.');
     if (e) { const chk = await checkEmail(e); if (!chk.ok) throw bad(chk.reason); }
-    const billing = buyerBilling(b.client);
+    const billing = buyerBilling({ ...q.client, ...b.client });
     q.client = { ...q.client, ...billing, name: sec.cleanLine(b.client.name ?? q.client.name, 80) || q.client.name, company: sec.cleanLine(b.client.company ?? q.client.company, 120), returning: !!(b.client.returning ?? q.client.returning), email: e };
   }
   if (typeof b.intro === 'string') q.extraction.intro = sec.cleanLine(b.intro, 400); // the admin's own words for the email opener
   const previousBucket = reviewBucket(q);
-  reprice(q);
+  reprice(q, b.gstMode);
   if (aboveCeiling(q)) {
     q.status = 'needs_review'; q.reason = archiveReason;
     if (previousBucket !== 'archive') log(q, 'held', archiveReason);
@@ -454,7 +472,7 @@ const withSla = (q, staff = null) => {
   delete out.staffId;
   delete out.accountKey; // portal ownership is not part of the workspace view
   if (q.invoiceNumber) {
-    out.schedule = pay.schedule(q);
+    out.schedule = pay.schedule(q).map(m => ({ ...m, term: invoice.paymentTerm(q, m) }));
     out.balance = pay.balanceOf(q);
     const pending = pay.unresolved(q);
     out.activePayment = pending ? { ...pending, destination: pay.destination(pending) } : null;
@@ -500,7 +518,7 @@ function stats(qs = db.load().quotes, restricted = false) {
     ...(restricted ? {} : { aiUsage: s.aiUsage, aiBudget: aiBudget(), cacheEntries: s.cache.length }),
     aiEnabled: aiAvailable() && db.getRateCard().aiAssist !== false,
     email: invoice.emailMode,
-    inbound: !!process.env.RESEND_WEBHOOK_SECRET,
+    inbound: db.isPrimary() && !!process.env.RESEND_WEBHOOK_SECRET,
     storage: db.storage,
     model: MODEL,
     slaMinutes: SLA_MIN, alertMinutes: ALERT_MIN, escalateMinutes: ESCALATE_MIN,
@@ -605,6 +623,8 @@ async function acceptQuote(q, by, base, receipt = null) {
   q.acceptedAt = now();
   q.acceptedBy = by;
   q.invoiceNumber = db.nextInvoiceNumber();
+  // Later business edits must not rewrite the seller on an issued invoice.
+  q.issuer = invoice.company();
   log(q, 'accepted', by === 'client' ? `Client accepted from the email. Tax invoice ${q.invoiceNumber} created` : `Marked accepted. Tax invoice ${q.invoiceNumber} created`);
   ledger.record(db.load(), q, 'invoice-issued', q.pricing.total, by === 'client' ? 'client' : 'admin');
   if (receipt) pay.recordPayment(q, receipt);
@@ -653,7 +673,7 @@ async function quoteAction(q, action, req, base) {
     await emailInvoice(q, base);
   } else if (action === 'pay') { // manual entry: UPI, bank transfer, cash, cheque, card
     const b = await readBody(req);
-    const amount = Math.round(Number(b.amount));
+    const amount = Number(b.amount);
     const ref = sec.cleanLine(b.ref, 40);
     const mode = b.mode || 'UPI';
     // A payment dialog owns one operation ID. Repeating that submission
@@ -673,9 +693,9 @@ async function quoteAction(q, action, req, base) {
       }
     }
     if (!['accepted', 'sent'].includes(q.status)) throw bad('Record payment on a sent or accepted quote');
-    if (!Number.isSafeInteger(amount) || amount <= 0) throw bad('Enter the amount received');
+    if (!Number.isSafeInteger(amount) || amount <= 0) throw bad('Enter the amount received in whole rupees.');
     if (amount > pay.balanceOf(q)) throw bad(`That is more than the balance due of ₹${pay.balanceOf(q).toLocaleString('en-IN')}`);
-    if (!pay.MODES.includes(mode)) throw bad('Choose how the money was paid');
+    if (!pay.MODES.includes(mode) || mode === 'Razorpay') throw bad('Choose a manual payment method. Razorpay verifies its own payments.');
     if (ref && pay.utrTaken(ref)) throw bad('Transaction ID is already recorded or awaiting verification');
     if (Object.hasOwn(b, 'expectedPaid')) pay.confirmSnapshot(q, b.expectedPaid);
     const receipt = { amount, mode, ref, date: b.date, by: 'team', operation };
@@ -737,18 +757,23 @@ async function quoteAction(q, action, req, base) {
 }
 
 // ---------- AI helpers: they draft, a person decides. Prices and sending stay with people. ----------
-const nextDue = (q) => (q.invoiceNumber ? pay.schedule(q).find((m) => m.due > 0) : null);
+function nextDue(q) {
+  if (invoice.paymentNotice(q)) throw bad('Check the current payment before requesting another collection.', 409);
+  return q.invoiceNumber ? pay.nextDue(q) : null;
+}
 
 function reminderDraft(q) {
   const due = nextDue(q);
   if (!due) throw bad('Nothing is due on this invoice');
   const amount = invoice.inr(due.due);
   const subject = `Payment reminder: ${due.label} for ${q.invoiceNumber}`;
-  const standard = `I hope you are doing well. This is a gentle reminder that the ${due.label.toLowerCase()} payment of ${amount} for invoice ${q.invoiceNumber} is now due.\n\nYou can pay by UPI with the button below. If you have already paid, do not pay again. Check your payment status on the invoice page.\n\nThank you for working with us.`;
+  const term = invoice.paymentTerm(q, due);
+  const standard = `A reminder about the next instalment for invoice ${q.invoiceNumber}: ${due.label}, ${amount}${term ? ` · ${term}` : ''}.\n\nYou can pay by UPI with the button below. If you have already paid, do not pay again. Check your payment status on the invoice page.\n\nThank you for working with us.`;
   return { subject, message: standard, ai: false };
 }
 
 async function sendReminder(q, b, base) {
+  if (Object.hasOwn(b, 'expectedPaid')) pay.confirmSnapshot(q, b.expectedPaid);
   const due = nextDue(q);
   if (!due) throw bad('Nothing is due on this invoice');
   const subject = sec.cleanLine(b.subject, 120);
@@ -806,21 +831,8 @@ async function catalogSuggestions(allowAi) {
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.woff2': 'font/woff2' };
 
-// ---------- Automatic intake: client enquiry form and inbound email ----------
+// ---------- Provider intake: inbound email and verified payments ----------
 async function intakeRoute(req, res, p, url, base) {
-  // Public enquiry form (frontend/enquiry.html): the client types their own details and requirement
-  if (p === '/api/public/enquiry' && req.method === 'POST') {
-    const b = await readBody(req);
-    if (b.website) { await json(res, 200, { ok: true }); return true; } // honeypot field, filled only by bots
-    if (!String(b.email || '').trim()) throw bad('Please add your email so we can send the quotation');
-    await rateLimit(req, res, b.email);
-    const q = await createQuote({ ...clientAnswers(b), name: b.name, email: b.email, company: b.company, source: 'form', text: b.text, strictEmail: true }, base);
-    await json(res, 201, () => ({
-      ok: true, number: q.number, email: q.client.email,
-      status: q.delivery?.status === 'accepted' ? 'sent' : q.delivery?.status === 'queued' ? 'queued' : 'review',
-    }));
-    return true;
-  }
   // Resend inbound email webhook (event email.received)
   if (p === '/api/intake/resend' && req.method === 'POST') {
     const raw = await readRaw(req);
@@ -902,12 +914,20 @@ async function quoteFromEmail(mail, base) {
 
 // ---------- Client-facing pages (links in the emails) ----------
 // GET shows the quote with an Accept button; only the POST accepts, so mail scanners that open links cannot accept by mistake.
+// No company details until the customer has a valid document grant.
+function invalidDocument(res) {
+  return html(res, 404, nonce => invoice.clientPage('Link not valid',
+    '<div class=card><h1>Reopen the latest email</h1><p class=muted>Please use the latest email we sent you, or reply to it and we will help.</p></div>', nonce, false));
+}
 async function publicRoute(req, res, { page, id, sub }, url, base) {
   const q = findQuote(id);
   const ok = q && accounts.published(q) && documents.grant(q, req, res, url, !sub);
   const { esc, inr, clientPage } = invoice;
-  if (!ok) { await html(res, 404, nonce => clientPage('Link not valid', '<div class=card><h1>Reopen the latest email</h1><p class=muted>Please use the latest email we sent you, or reply to it and we will help.</p></div>', nonce)); return true; }
-  if (page === 'doc') return html(res, 200, nonce => invoice.render(q, documents.links(q), nonce));
+  if (!ok) return invalidDocument(res);
+  if (page === 'doc') {
+    if (url.searchParams.has('format')) return sendDocumentPdf(res, q, url);
+    return html(res, 200, nonce => invoice.render(pay.displaySnapshot(q), documents.links(q), nonce));
+  }
   if (page === 'pay') return payRoute(req, res, q, sub, url);
   const { view, pay: payLink } = documents.links(q);
   if (req.method === 'POST' && q.status === 'sent') {
@@ -962,28 +982,76 @@ async function payRoute(req, res, q, sub, url) {
 
 // ---------- Admin: password sign-in, settings, history ----------
 const COMPANY_FIELDS = { name: 80, gstin: 15, email: 120, phone: 20, address: 200 };
+// Staff partitions share the business's prices, invoice numbering and owner
+// review workflow, but never the other members' records. Only verified admins
+// get this directory and the member review projection.
+function teamDirectory(store) {
+  const google = sec.googleMembers();
+  const counts = new Map();
+  for (const q of store.quotes) {
+    if (q.staffId) counts.set(q.staffId, (counts.get(q.staffId) || 0) + 1);
+  }
+  const linked = new Set((store.googleBindings || []).map(account => account.email));
+  return { ...google, profiles: google.profiles.map(member => ({
+    ...member, linked: linked.has(member.email), records: counts.get(member.id) || 0,
+  })) };
+}
+function staffWorkspace(id) {
+  const member = sec.googleMembers().profiles.find(row => row.role === 'staff' && row.workspaceId === id);
+  if (!member) throw bad('Staff workspace unavailable. Refresh the member list.', 404);
+  return member;
+}
+function reviewWorkspace(id) {
+  const staff = staffWorkspace(id);
+  const rows = db.load().quotes.filter(q => q.staffId === staff.id).map(q => ({
+    id: q.id, number: q.number, invoice: q.invoiceNumber || '', client: q.client.name,
+    status: q.status, total: q.pricing.total, createdAt: q.createdAt,
+  }));
+  return { email: staff.email, workspaceId: staff.workspaceId, company: invoice.company().name,
+    canDraft: staff.canDraft, canSeeInvoices: staff.canSeeInvoices, rows };
+}
+async function inviteStaff(req, res, base) {
+  const body = await readBody(req);
+  const member = staffWorkspace(body.workspaceId);
+  if (!adminMail.policy().mailReady) throw bad('Connect a verified sender or share the sign-in link.', 409);
+  const pending = await sec.authorizeChange('send staff invitation',
+    [member.workspaceId, member.email, base], body, req, res);
+  if (pending) return json(res, 200, pending);
+  const result = { ok: true, accepted: false, simulated: demoDelivery() };
+  sec.audit('settings', 'Administrator requested a staff sign-in invitation', req);
+  db.afterCommit(async () => {
+    result.accepted = await adminMail.sendStaffInvite(member.email, base, member.workspaceId);
+    sec.audit('mail', result.accepted ? 'Staff invitation accepted for sending' : 'Staff invitation delivery not confirmed', req);
+  });
+  return json(res, 200, result);
+}
 function adminView(req) {
   const s = db.load();
-  const a = s.admin || {};
+  const a = db.principal().admin || {};
   return {
     company: invoice.company(),
-    owner: business.summary(s),
+    isOwner: req.team.owner,
+    owner: req.team.owner ? business.summary(s) : null,
     assistance: { ...aiBudget(), connected: aiAvailable(), allowed: db.getRateCard().aiAssist !== false },
-    archiveStatus: archives.status(s),
-    payment: { ...pay.settings(), gateway: pay.gateway(), autoRefund: pay.autoRefund(),
+    archiveStatus: req.team.owner ? archives.status(s) : null,
+    payment: { ...pay.settings(), gateway: pay.gateway(), autoRefund: pay.autoRefund(), razorpayReady: pay.razorpayReady(),
       bankFeed: bankFeed.configured(), pendingDirect: s.quotes.filter(q => pay.bankCheck(q)).length },
-    google: sec.googleMembers(),
+    google: teamDirectory(s),
+    demo: demoDelivery(),
     devices: sec.adminDevices(req), notices: sec.accountNotices(),
     deliveries: outbox.summary(s),
     financialHistory: (s.journal || []).slice(-50).reverse(),
     security: { email: a.email, ...sec.adminSecurity(a), passwordChangedAt: a.passChangedAt || a.createdAt || null, activeSessions: sec.activeAdminCount() },
     integrations: {
-      email: invoice.emailMode === 'resend' ? `Resend, sending from ${process.env.EMAIL_FROM ? 'your domain' : 'onboarding@resend.dev (test mode, only to the Resend account owner)'}` : 'Not connected (RESEND_API_KEY missing)',
-      inbound: process.env.RESEND_WEBHOOK_SECRET ? 'On' : 'Off (RESEND_WEBHOOK_SECRET missing)',
+      // Expose configuration state, never deployment credentials or their values.
+      primary: db.isPrimary(),
+      reminderStatus: reminders.delivery(s).status,
+      email: demoDelivery() ? 'Preview only · no email sent' : adminMail.policy().mailReady ? 'Resend sender configured' : 'Resend setup required',
+      inbound: db.isPrimary() && process.env.RESEND_WEBHOOK_SECRET ? 'On' : 'Off (RESEND_WEBHOOK_SECRET missing)',
       ai: aiAvailable() && db.getRateCard().aiAssist !== false ? MODEL : 'Off (keyword rules only)',
       storage: db.storage === 'supabase' ? 'Supabase PostgreSQL' : db.storage === 'redis' ? 'Upstash Redis' : 'Local files',
       databaseArchives: db.storage === 'supabase',
-      payments: pay.gateway() === 'razorpay' ? `Razorpay${process.env.RAZORPAY_WEBHOOK_SECRET ? ', auto-confirm on' : ', webhook secret missing'}` : bankFeed.configured() ? 'Direct UPI · bank feed configured, matching required' : 'Direct UPI · manual bank verification',
+      payments: pay.gateway() === 'razorpay' ? `Razorpay${pay.razorpayReady() ? ', configured' : ', setup incomplete'}` : bankFeed.configured() ? 'Direct UPI · bank feed configured, matching required' : 'Direct UPI · manual bank verification',
     },
     audit: (s.audit || []).slice(0, 50).map(({ at, type, text, ip }) => ({
       at, type, text: ops.safeText(text), ip: ip?.endsWith('.x') || ip === 'IPv6' ? ip : ops.networkLabel(ip),
@@ -1069,10 +1137,8 @@ async function adminRoute(req, res, p) {
   }
   if (req.method === 'POST') {
     const operation = {
-      '/api/admin/authenticator': sec.manageAuthenticator,
       '/api/admin/recovery-code': sec.createRecoveryCode,
       '/api/admin/test-delivery': sec.testDelivery,
-      '/api/admin/email': sec.changeEmail,
       '/api/admin/password': sec.changePassword,
     }[p];
     if (operation) {
@@ -1098,7 +1164,6 @@ async function adminRoute(req, res, p) {
     if (c.gstin && !/^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$/i.test(c.gstin)) throw bad('GSTIN should be 15 characters, like 27ABCDE1234F1Z5');
     c.gstin = c.gstin.toUpperCase();
     db.load().settings.company = c;
-    invoice.applySettings(c);
     sec.audit('settings', 'Business details changed', req);
     db.save();
     await json(res, 200, adminView(req)); return true;
@@ -1107,8 +1172,17 @@ async function adminRoute(req, res, p) {
     const b = await readBody(req);
     const upiId = String(b.upiId || '').trim().toLowerCase();
     if (upiId && !pay.UPI_ID.test(upiId)) throw bad('UPI ID should look like yourname@okhdfcbank');
-    const qrSeconds = pay.duration(b);
     const existing = pay.settings();
+    const previousMode = pay.gateway();
+    const mode = Object.hasOwn(b, 'qrMode') ? b.qrMode : previousMode;
+    if (!['upi', 'razorpay'].includes(mode)) throw bad('Choose a valid payment QR method.');
+    if (mode !== previousMode && mode === 'razorpay' && !pay.razorpayReady()) {
+      throw bad('Connect a Razorpay merchant and webhook before switching.');
+    }
+    if (mode !== previousMode && mode === 'upi' && !upiId) {
+      throw bad('Enter your receiving UPI ID before switching to direct UPI.');
+    }
+    const qrSeconds = pay.duration(b, mode);
     if (Object.hasOwn(b, 'expectedVersion') && b.expectedVersion !== existing.version) {
       throw bad('Payment settings were updated on another device. Reload before saving.', 409);
     }
@@ -1118,15 +1192,15 @@ async function adminRoute(req, res, p) {
       throw bad('Verified automatic refunds need an approved Razorpay configuration.');
     }
     const payeeName = sec.cleanLine(b.payeeName ?? existing.payeeName, 60);
-    if (before !== upiId || payeeName !== existing.payeeName || refundPolicy !== existing.refundPolicy || db.load().admin?.authenticator) {
+    if (previousMode !== mode || before !== upiId || payeeName !== existing.payeeName || refundPolicy !== existing.refundPolicy || db.principal().admin?.authenticator) {
       sec.requireSecondFactor();
       // A saved QR is immutable: never rebuild its destination from current settings.
       if (before !== upiId && db.load().quotes.some(q => {
         const open = pay.bankCheck(q);
         return open && !pay.destination(open);
       })) throw bad('Resolve the legacy QR with an unknown destination before changing accounts.');
-      const pending = await sec.authorizeChange('change payment destination or refund policy',
-        [existing.version, before, upiId, payeeName, qrSeconds, existing.refundPolicy, refundPolicy], b, req, res);
+      const pending = await sec.authorizeChange('change payment method, destination or refund policy',
+        [existing.version, previousMode, mode, before, upiId, payeeName, qrSeconds, existing.refundPolicy, refundPolicy], b, req, res);
       if (pending) {
         await json(res, 200, pending);
         return true;
@@ -1134,7 +1208,12 @@ async function adminRoute(req, res, p) {
     } else {
       sec.requirePassword(b.current, req, 'change payment settings');
     }
-    db.load().settings.payment = { ...db.load().settings.payment, version: crypto.randomUUID(), upiId, payeeName, qrMinutes: qrSeconds / 60, qrSeconds, refundPolicy };
+    db.load().settings.payment = {
+      ...db.load().settings.payment, version: crypto.randomUUID(), upiId, payeeName,
+      qrMinutes: qrSeconds / 60, qrSeconds, refundPolicy,
+      ...(Object.hasOwn(b, 'qrMode') ? { qrMode: mode } : {}),
+    };
+    if (previousMode !== mode) sec.audit('finance', `Payment QR method changed to ${mode === 'upi' ? 'direct UPI' : 'Razorpay'}`, req);
     if (refundPolicy !== existing.refundPolicy) sec.audit('finance', `Duplicate payment policy changed: ${refundPolicy}`, req);
     sec.audit('upi', before !== upiId ? 'UPI receiving account changed' :
       payeeName !== existing.payeeName ? 'UPI payee name changed' : 'Payment settings changed', req);
@@ -1168,14 +1247,13 @@ function historyCsv() {
 // Per-visitor / workspace budgets per minute, shared across workers. Payment
 // webhooks have their own signed delivery path and do not compete with polling.
 const limits = [
+  ['switch-workspace', /^\/api\/workspaces(?:\/switch)?$/, 30, 600],
   ['status', /^\/api\/(?:account|team|auth)\/me$/, 120, 2400],
   ['account-flow', /^\/api\/account\/(?:start|callback)$/, 30, 300],
-  ['admin-login', /^\/api\/auth\/(?:login|(?:direct\/)?email-otp)$/, 30, 180],
-  ['reports', /^\/api\/history\.csv$/, 12, 100],
-  ['enquiry-burst', /^\/api\/public\/enquiry$/, 15, 300],
+  ['admin-login', /^\/api\/auth\/(?:setup|login|email-otp)$/, 30, 180],
+  ['reports', /^\/api\/(?:history\.csv|admin\/export)$/, 12, 100],
   ['payment-edit', /^\/api\/quotes\/\w+\/(?:pay|verify-claim|accept|revise|finalize|bank-extra|bank-return)$/, 30, 300],
   ['owner-tools', /^\/api\/admin\/(?:owner|compare|retention)$/, 15, 100],
-  ['app-factor', /^\/api\/admin\/authenticator$/, 9, 50],
   ['mail-retry', /^\/api\/admin\/mail\/retry$/, 6, 30],
   ['mail-provider', /^\/api\/intake\/(?:email|resend)$/, 120, 1200],
   ['payment-provider', /^\/api\/payments\/(?:razorpay|bank)$/, 240, 2400],
@@ -1184,9 +1262,10 @@ const limits = [
   ['payment-status', /^\/api\/public\/pay\/\w+\/status$/, 36, 1200],
   ['client-pages', /^\/api\/public\/(?:accept|doc|pay)\/\w+$/, 40, 600],
   ['drafting', /^\/api\/(?:admin\/ai\/catalog-suggestions|quotes\/\w+\/(?:brief|reminder-draft))$/, 6, 30],
+  ['staff-invites', /^\/api\/admin\/staff-invite$/, 12, 80],
   ['admin-mail', /^\/api\/quotes\/\w+\/(?:resend-invoice|reminder)$/, 8, 40],
   ['scope-preview', /^\/api\/public\/scope$/, 12, 200],
-  ['workspace-read', /^\/api\/(?:history|quotes|stats|ratecard|account\/enquiries)$/, 120, 2400],
+  ['workspace-read', /^\/api\/(?:history|quotes|stats|ratecard|admin\/(?:reminders|staff-workspace)|account\/enquiries)$/, 120, 2400],
   ['quote-preview', /^\/api\/(?:staff\/)?price$/, 100, 1000],
   ['admin-archives', /^\/api\/admin\/archives(?:\/download)?$/, 6, 12],
   ['admin-backup', /^\/api\/admin\/backup$/, 3, 6],
@@ -1207,18 +1286,6 @@ async function limitWork(req, path, res) {
   }
 }
 
-// Public enquiries: 5 per visitor and 200 overall per hour, counted across every server
-// instance, so bots cannot burn the AI quota or flood clients with email.
-async function rateLimit(req, res, recipient) {
-  const visitor = crypto.createHash('sha256').update(sec.clientIp(req)).digest('hex');
-  const mailbox = ops.digest('enquiry', String(recipient || '').trim().toLowerCase());
-  if (!await db.allow('enquiry', visitor, 5, 200, 3600) ||
-      !await db.allow('enquiry-recipient', mailbox, 5, 200, 3600)) {
-    res.setHeader('Retry-After', '3600');
-    throw Object.assign(new Error('Too many enquiries from this connection. Please try again in an hour or email us.'), { code: 429 });
-  }
-}
-
 // Requests that can change saved data take the workspace write lock, so two saves never
 // overwrite each other. These two POSTs only read.
 const READ_ONLY_POSTS = new Set(['/api/price', '/api/staff/price', '/api/team/google/start']);
@@ -1229,23 +1296,31 @@ const CLIENT_PAGE = /^\/api\/public\/(?:accept|doc|pay)\/\w+$/;
 
 // Published views use only the catalogue, never the private database.
 async function catalogRoute(req, res, p) {
+  // Private estimate previews must use the selected business's catalogue; the
+  // deployment's public catalogue still works with no session or workspace hint.
+  const internal = req.headers['x-quotedesk-context'] !== undefined;
+  if (internal) {
+    await db.init();
+    await authorization.authorize(req, 'workspace');
+  }
+  const readCard = () => internal ? db.getRateCard() : db.readCatalogCard();
   if (p === '/api/public/scope') {
-    const preview = scopePreview(await readBody(req), await db.readCatalogCard());
+    const preview = scopePreview(await readBody(req), await readCard());
     return await json(res, 200, preview);
   }
   if (p === '/api/public/onboarding') {
-    const rc = await db.readCatalogCard();
+    const rc = await readCard();
     const services = rc.catalog.map(({ id, name, unit, category, defaultQty, scopeNote }) => ({ id, name, unit, category, defaultQty, scopeNote }));
     return await json(res, 200, { choices: onboardingChoices, services });
   }
   if (p === '/api/public/templates') {
-    return await json(res, 200, templates.list(await db.readCatalogCard()));
+    return await json(res, 200, templates.list(await readCard()));
   }
   if (p === '/api/public/templates/estimate') {
-    return await json(res, 200, templates.estimate(await readBody(req), await db.readCatalogCard()));
+    return await json(res, 200, templates.estimate(await readBody(req), await readCard()));
   }
   if (p === '/api/public/ratecard') {
-    const rc = await db.readCatalogCard();
+    const rc = await readCard();
     // Explicit customer-facing fields only. Never serialize the entire settings object.
     const labels = [['dev', 'Developer'], ['design', 'Designer'], ['pm', 'Project manager'], ['qa', 'QA tester']];
     return await json(res, 200, {
@@ -1263,9 +1338,9 @@ function commandFor(req, route, path, started) {
   if (path === '/api/session/activity') return null;
   const action = route.id ? (route.page ? `${route.page} ${route.sub || ''}`.trim() : `quote ${route.action || 'edit'}`)
     : path.slice(5).replace(/[/-]/g, ' ');
-  const actor = ({ provider: 'Provider', link: 'Client link', enquiry: 'Enquiry', redirect: 'Account' })[route.access];
+  const actor = ({ provider: 'Provider', link: 'Client link', redirect: 'Account' })[route.access];
   return { started, action, actor: actor || 'Sign-in', ip: ops.networkLabel(sec.clientIp(req)),
-    interactive: route.action !== 'check-qr' && ['admin', 'team-login', 'standalone'].includes(route.access),
+    interactive: route.action !== 'check-qr' && ['admin', 'team-login'].includes(route.access),
     record: route.id ? findQuote(route.id)?.number || '' : '' };
 }
 
@@ -1286,28 +1361,46 @@ async function handler(req, res) {
       const publicAsset = ['.js', '.css', '.svg', '.woff2'].includes(ext);
       const cache = publicAsset ? 'public, max-age=0, s-maxage=60, must-revalidate' : 'no-cache';
       const type = MIME[ext] || 'text/plain';
-      res.writeHead(200, { ...SECURE, ...(file === path.join(FRONTEND, 'enquiry.html') ? ENQUIRY_HEADERS : FRONTEND_HEADERS), 'Content-Type': type.startsWith('font/') ? type : type + '; charset=utf-8', 'Cache-Control': cache });
+      res.writeHead(200, { ...SECURE, ...FRONTEND_HEADERS, 'Content-Type': type.startsWith('font/') ? type : type + '; charset=utf-8', 'Cache-Control': cache });
       return fs.createReadStream(file).pipe(res);
     }
 
     const route = authorization.match(req.method, p);
     if (!route) return await json(res, 404, { error: 'Not found' });
+    if (route.access === 'scheduler') {
+      if (!reminders.authorized(req.headers.authorization)) return await json(res, 401, { error: 'Not authorized' });
+      const result = await reminders.runAll(base);
+      const failed = ['unconfirmed', 'not-configured', 'changed'].includes(result.status);
+      return await json(res, failed ? 503 : 200, result);
+    }
     await limitWork(req, p, res);
-    const requiresAppHeader = route.access !== 'link' && route.access !== 'enquiry';
+    const requiresAppHeader = route.access !== 'link';
     if (route.access !== 'provider' && !urls.browserWrite(req, requiresAppHeader)) {
       return await json(res, 403, { error: 'Request blocked' });
     }
     if (route.access === 'catalog') return await catalogRoute(req, res, p);
     const writing = changesData(req, p);
     await db.init({ lock: writing });
+    // Resolve the active business *before* record lookups, activity tracking,
+    // pricing, rendering, and all other business operations. Background deliveries
+    // cannot select a different merchant with an operator cookie or request field.
+    let session;
+    if (route.access === 'link') {
+      const id = spaces.documentSpace(route.id);
+      if (!db.directory().some(space => space.id === id)) return await invalidDocument(res);
+      db.selectWorkspace(id);
+    } else if (!['provider', 'redirect'].includes(route.access)) {
+      session = await authorization.authorize(req, route.access, p);
+    } else if (route.access === 'redirect') {
+      req.team = sec.teamOf(req);
+    }
     const command = writing ? commandFor(req, route, p, started) : null;
     if (command) db.track(command);
-    if (writing && (['enquiry', 'link', 'provider', 'portal'].includes(route.access) ||
+    if (writing && (['link', 'provider'].includes(route.access) ||
         (route.id && route.action !== 'delete') || p === '/api/inquiries' || p === '/api/staff/drafts' || p === '/api/ratecard' ||
         p === '/api/admin/templates' || p === '/api/admin/mail/retry')) db.beginBusiness();
-    invoice.applySettings(db.load().settings.company);
     if (route.access === 'link') return await publicRoute(req, res, route, url, base);
-    if (['provider', 'enquiry'].includes(route.access) && await intakeRoute(req, res, p, url, base)) return;
+    if (route.access === 'provider' && await intakeRoute(req, res, p, url, base)) return;
     if (route.access === 'redirect' && p === '/api/account/start') {
       const method = url.searchParams.get('method');
       if (!['google', 'email', 'signup'].includes(method)) throw bad('Choose a sign-in method');
@@ -1315,11 +1408,45 @@ async function handler(req, res) {
     }
     if (route.access === 'redirect' && p === '/api/account/callback') return await accounts.callback(req, res, url, base, () => sec.teamLogout(req, res));
 
-    const session = await authorization.authorize(req, route.access);
     if (command) {
       command.actor = sec.activityActor(req, session?.role);
       // Track unsuccessful workspace operations only after the role check.
       command.operator = route.access === 'admin' || route.access === 'workspace';
+    }
+    if (p === '/api/workspaces' && req.method === 'GET') {
+      return await json(res, 200, sec.workspaceView(req.team));
+    }
+    if (p === '/api/workspaces' || p === '/api/workspaces/switch') {
+      const create = p === '/api/workspaces';
+      const result = sec.enterWorkspace(req, await readBody(req), create);
+      // Do not associate the previous workspace's actor label with another business.
+      db.track(null);
+      return await json(res, create ? 201 : 200, result);
+    }
+    if (p === '/api/admin/staff-workspace') {
+      return await json(res, 200, reviewWorkspace(url.searchParams.get('id')));
+    }
+    if (p === '/api/admin/staff-invite') return await inviteStaff(req, res, base);
+    if (p === '/api/admin/export') {
+      const params = await readBody(req, reports.validate);
+      const { kind, format } = params;
+      const store = db.load();
+      const source = kind === 'history' ? history(store.quotes) : kind === 'reminders' ? reminders.list(store).rows
+        : kind === 'quotes' ? store.quotes : store.quotes.filter(q => reviewBucket(q) === kind);
+      const report = reports.prepare(params, source);
+      sec.audit('export', `${report.title}: ${report.rows.length} rows requested as ${format.toUpperCase()}`, req);
+      await db.settle(); // Do not hold the workspace write lock while rendering the file.
+      const bytes = await reports.encode(report);
+      const name = `quotedesk-${kind}-${now().slice(0, 10)}.${format}`;
+      res.writeHead(200, { ...SECURE, 'Content-Type': report.type, 'Content-Length': bytes.length,
+        'Content-Disposition': `attachment; filename="${name}"`, 'Cache-Control': 'no-store' });
+      return res.end(bytes);
+    }
+    if (p === '/api/admin/reminders') {
+      const snapshot = reminders.list(db.load());
+      if (snapshot.rows.length) snapshot.preview = reminders.message(snapshot, base);
+      reports.identify('reminders', snapshot.rows);
+      return await json(res, 200, snapshot);
     }
     if (p === '/api/admin/activity') {
       const read = url.searchParams.get('view') === 'transactions' ? ledger.transactionPage : ops.activityPage;
@@ -1342,15 +1469,8 @@ async function handler(req, res) {
       if (expected !== undefined && expected !== accounts.portalView(req.account)) {
         throw sec.bad('Your account changed. Please reopen the workspace.', 401);
       }
-      if (req.method === 'GET') {
-        return await json(res, 200, accounts.enquiries(req.account, q => clientLinks(q, base)));
-      }
-      const key = accounts.accountKey(req.account);
-      const b = await readBody(req);
-      await rateLimit(req, res, req.account.email);
-      const q = await createQuote({ ...clientAnswers(b), name: b.name, company: b.company, text: b.text, email: req.account.email,
-        source: 'form', strictEmail: true }, base, { accountKey: key });
-      return await json(res, 201, { number: q.number });
+      // Previously linked client records remain readable. Only a team member can start new work here.
+      return await json(res, 200, accounts.enquiries(req.account, q => clientLinks(q, base)));
     }
     if (p === '/api/team/google/start') return await json(res, 200, sec.googleChallenge(req, res));
     if (p === '/api/team/google/verify') {
@@ -1366,11 +1486,13 @@ async function handler(req, res) {
       const admin = session?.role === 'admin';
       return await json(res, 200, {
         email: admin ? sec.sessionOf(req) : req.team?.email || req.account?.email || null,
-        workspace: admin || req.team ? 'team' : req.account ? 'personal' : null,
+        workspace: admin || staff ? 'team' : req.team?.privileged ? 'owner' : req.account ? 'personal' : null,
+        ...(req.team ? sec.workspaceView(req.team) : {}),
+        ...(session?.role === 'owner' ? { ownerAccess: sec.ownerAccess(req) } : {}),
         ...(admin || staff ? sec.tabIdentity(req) : {}),
-        ...(admin ? { lastChange: sec.accountNotices()[0] } : {}),
+        ...(admin ? { lastChange: sec.accountNotices()[0], reminderCount: reminders.count(db.load()) } : {}),
         ...(staff ? { canDraft: staff.canDraft, scope: staff.scope, canSeeInvoices: staff.canSeeInvoices } : {}),
-        admin, recoveryEnabled: sec.emailOtpEnabled(), session,
+        admin, session,
         portalView: accounts.portalView(req.account),
       });
     }
@@ -1383,11 +1505,11 @@ async function handler(req, res) {
       const step = start ? sec.requestRecovery : sec.finishRecovery;
       return await json(res, 200, await step(await readBody(req), req, res));
     }
-    if (p === '/api/auth/direct/login' || p === '/api/auth/login') {
-      if (route.access === 'standalone') await sec.directBudget(req);
+    if (p === '/api/auth/setup') return await json(res, 200, await sec.ownerSetup(await readBody(req), req, res));
+    if (p === '/api/auth/login') {
       return await json(res, 200, await sec.loginPassword(await readBody(req), req, res));
     }
-    if (p === '/api/auth/direct/email-otp' || p === '/api/auth/email-otp') {
+    if (p === '/api/auth/email-otp') {
       return await json(res, 200, await sec.verifyEmailOtp(await readBody(req), req, res));
     }
     if (p === '/api/auth/me') return await json(res, 200, { email: sec.sessionOf(req), configured: sec.configured() });
@@ -1411,7 +1533,12 @@ async function handler(req, res) {
       return await json(res, 200, await catalogSuggestions(body.useAssistant === true));
     }
     if (route.access === 'admin' && await adminRoute(req, res, p)) return;
-    if (p === '/api/history' && req.method === 'GET') return await json(res, 200, history(visible()));
+    if (p === '/api/history' && req.method === 'GET') {
+      const rows = history(visible());
+      if (staff) for (const row of rows) delete row.ref;
+      else reports.identify('history', rows);
+      return await json(res, 200, rows);
+    }
     if (p === '/api/history.csv' && req.method === 'GET') {
       sec.audit('export', 'Sales history export requested', req);
       await db.settle();
@@ -1426,6 +1553,7 @@ async function handler(req, res) {
     if (p === '/api/quotes' && req.method === 'GET') {
       const records = visible();
       const quotes = records.map(q => withSla(q, staff));
+      if (!staff) reports.identify('quotes', quotes);
       if (url.searchParams.get('view') === 'shortcuts') {
         const catalog = db.getRateCard().catalog;
         return await json(res, 200, { quotes, top: quoteTools.topServices(records, catalog),
@@ -1436,16 +1564,16 @@ async function handler(req, res) {
       // settings, staff list, audit log and ledger into every browser refresh.
       const settings = db.load().settings;
       const setup = session?.role === 'admin' ? {
-        company: { name: invoice.company().name }, owner: { profile: !!settings.ownerProfile },
+        company: { name: invoice.company().name }, owner: req.team.owner ? { profile: !!settings.ownerProfile } : null,
         priced: db.getRateCard().catalog.some(item => item.quickPick),
-        backupDue: archives.status(db.load()).due,
+        backupDue: req.team.owner && archives.status(db.load()).due,
         notices: sec.accountNotices().filter(row => Date.parse(row.at) > Date.now() - 7 * 86400000).slice(0, 3),
       } : null;
       return await json(res, 200, { quotes, stats: stats(records, staff?.scope === 'own'), setup });
     }
     if (p === '/api/stats') return await json(res, 200, stats(visible(), staff?.scope === 'own'));
     if (p === '/api/staff/drafts' || p === '/api/staff/price') {
-      if (!staff?.canDraft) throw bad('Ask the owner for draft access.', 403);
+      if (!staff?.canDraft) throw bad('Ask your admin for draft access.', 403);
       if (p.endsWith('/drafts')) {
         const b = await readBody(req);
         const draft = await createQuote({ ...clientAnswers(b), name: b.name, email: b.email, company: b.company,
@@ -1454,7 +1582,7 @@ async function handler(req, res) {
         command.record = draft.number;
         draft.staffId = staff.id;
         log(draft, 'info', 'Team draft submitted for administrator review.');
-        return await json(res, 201, withSla(draft));
+        return await json(res, 201, withSla(draft, staff));
       }
     }
     if (p === '/api/price' || p === '/api/staff/price') {
@@ -1468,6 +1596,7 @@ async function handler(req, res) {
         urgency: b.urgency === 'rush' ? 'rush' : 'normal',
         returning: manual && !!b.returning,
         adjustment: manual ? b.adjustment : null,
+        gstMode: manual ? b.gstMode : undefined,
       }, rc));
     }
     if (p === '/api/ratecard' && req.method === 'GET') return await json(res, 200, db.getRateCard());
@@ -1497,7 +1626,10 @@ async function handler(req, res) {
         // Work on a copy so failed pricing/validation cannot partially edit a draft.
         return await saveDraft(q, b, rc, res);
       }
-      if (action === 'invoice') return await html(res, 200, nonce => invoice.render(q, {}, nonce));
+      if (action === 'invoice') {
+        if (url.searchParams.has('format')) return await sendDocumentPdf(res, q, url);
+        return await html(res, 200, nonce => invoice.render(pay.displaySnapshot(q), {}, nonce));
+      }
       if (req.method === 'POST') {
         const r = await quoteAction(q, action, req, base);
         if (r && typeof r === 'object') return await json(res, 200, r);
@@ -1536,5 +1668,6 @@ module.exports = scopedHandler; // used by api/index.js on Vercel
 
 if (require.main === module) {
   const host = process.env.RAILWAY_ENVIRONMENT_ID ? '0.0.0.0' : undefined;
+  reminders.schedule(() => urls.publicBase(PORT));
   http.createServer(scopedHandler).listen(PORT, host, () => console.log(`Invoice automation running on http://localhost:${PORT}  (AI tier: ${aiAvailable() ? MODEL : 'off - rules + cache only'}, email: ${invoice.emailMode}, storage: ${db.storage})`));
 }

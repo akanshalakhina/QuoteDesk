@@ -1,6 +1,22 @@
 // Deterministic pricing engine. Same input -> same price, every time. No AI here.
 const round = (n) => Math.round(n);
 
+// Round once to whole rupees. Use integer basis points for common rates so
+// a decimal percentage cannot move a half-rupee tie below the rounding point.
+function percentOf(rupees, rate) {
+  const points = round(rate * 100);
+  if (!Number.isSafeInteger(rupees) || points / 100 !== rate) return round(rupees * rate / 100);
+  return Math.trunc(rupees / 10000) * points + round((rupees % 10000) * points / 10000);
+}
+
+// The applicable treatment is selected by the reviewer, not inferred from a
+// billing address. Both variants use the same pre-tax subtotal and total GST.
+function taxLines(gst, rate, mode) {
+  if (!rate) return [{ label: 'GST @ 0%', amount: 0 }];
+  if (mode === 'inter') return [{ label: `IGST @ ${rate}%`, amount: gst }];
+  return ['CGST', 'SGST'].map(name => ({ label: `${name} @ ${rate / 2}%`, amount: gst / 2 }));
+}
+
 // A single explicit adjustment replaces loyalty; never stack the two.
 function parseDiscount(input) {
   if (input == null || input.kind === 'none') return null;
@@ -11,7 +27,10 @@ function parseDiscount(input) {
   return { kind, value };
 }
 
-function price({ items, custom = [], complexity = 'medium', urgency = 'normal', returning = false, adjustment = null }, rc) {
+function price({ items, custom = [], complexity = 'medium', urgency = 'normal', returning = false, adjustment = null, gstMode = 'intra' }, rc) {
+  if (!['intra', 'inter'].includes(gstMode)) {
+    throw Object.assign(new Error('Choose intra-state or inter-state GST treatment.'), { code: 400 });
+  }
   const mult = rc.complexityMultiplier[complexity] || 1;
   const r = rc.rates;
   const o = rc.overheads;
@@ -59,16 +78,16 @@ function price({ items, custom = [], complexity = 'medium', urgency = 'normal', 
     add('Quality assurance & testing', devHours * o.qaPercentOfDevHours / 100, r.qa);
   }
   const base = lines.reduce((s, l) => s + l.amount, 0);
-  const contingency = round(base * o.contingencyPercent / 100);
-  const rush = urgency === 'rush' ? round((base + contingency) * o.rushPercent / 100) : 0;
+  const contingency = percentOf(base, o.contingencyPercent);
+  const rush = urgency === 'rush' ? percentOf(base + contingency, o.rushPercent) : 0;
   const gross = base + contingency + rush;
   const override = parseDiscount(adjustment);
   const percent = override?.kind === 'percent' ? override.value : returning ? o.returningClientDiscountPercent : 0;
-  const discount = override?.kind === 'fixed' ? override.value : round(gross * percent / 100);
+  const discount = override?.kind === 'fixed' ? override.value : percentOf(gross, percent);
   if (discount && discount >= gross) throw Object.assign(new Error('The discount must leave a positive pre-tax balance.'), { code: 400 });
   const discountLabel = override ? (override.kind === 'fixed' ? 'Fixed discount' : `Discount (${percent}%)`) : 'Returning client discount';
   const subtotal = gross - discount;
-  const gst = round(subtotal * rc.gstPercent / 100);
+  const gst = percentOf(subtotal, rc.gstPercent);
   const total = subtotal + gst;
   const totalHours = lines.reduce((s, l) => s + l.hours, 0);
   const days = Math.ceil(totalHours / (rc.team.people * rc.team.hoursPerDay) * (urgency === 'rush' ? 0.75 : 1));
@@ -76,7 +95,7 @@ function price({ items, custom = [], complexity = 'medium', urgency = 'normal', 
   return {
     lines, complexity, multiplier: mult, urgency,
     base, contingency, rush, discount, discountLabel, subtotal,
-    gstPercent: rc.gstPercent, gst, total,
+    gstPercent: rc.gstPercent, gst, gstMode, gstLines: taxLines(gst, rc.gstPercent, gstMode), total,
     totalHours: +totalHours.toFixed(1),
     timelineWeeks: Math.max(1, Math.ceil(days / 5)),
     currency: rc.currency,

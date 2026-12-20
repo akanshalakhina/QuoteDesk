@@ -1,8 +1,8 @@
 import { remember, recall } from '../session.js';
-import { api, esc, inr, bankAmount, I, clock, status, fmtDate, fmtTime, fmtDateTime, toast, openDialog, isDraft, LANE, KIND, SOURCE, STAGE, MODES, stageOf, setErr, $, $$ } from '../ui.js';
+import { api, esc, inr, bankAmount, I, clock, status, fmtDate, fmtTime, fmtDateTime, toast, openDialog, isDraft, LANE, KIND, SOURCE, STAGE, MODES, stageOf, setErr, mailStatus, $, $$ } from '../ui.js';
 import { bindReferences, referenceCard } from '../business.js';
 import { deleteQuotes, copyForClient } from '../selection.js';
-import { sheet, discountFields, chosenDiscount, syncDiscount } from '../sheet.js';
+import { sheet, discountFields, chosenDiscount, syncDiscount, gstField } from '../sheet.js';
 
 export async function detail(view, { id, rateCard, refreshNav, canManage }) {
   let q;
@@ -36,7 +36,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
     const d = q.invoiceDelivery;
     if (!d) return '';
     return d.error ? `<div class="u-mt-8px notice">Invoice email: ${esc(d.error)}</div>`
-      : `<p class="u-m-8px-0-0_fs-13px muted">Invoice emailed to ${esc(d.to)} on ${esc(fmtDate(d.at))}, ${esc(fmtTime(d.at))}</p>`;
+      : `<p class="u-m-8px-0-0_fs-13px muted">${esc(mailStatus('Invoice', d))} · ${esc(fmtDateTime(d.at))}</p>`;
   }
 
   const closedUPI = () => (q.payRequests || []).filter(r => r.gateway === 'upi' && ['paid', 'rejected'].includes(r.status));
@@ -89,14 +89,14 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
           <button class="btn block" data-provisional="revise">Revise &amp; request new approval</button>
         </div>`;
     } else if (q.status === 'sent') {
-      body = `${clock(q)}<p class="u-m-8px-0-0_fs-13px muted">${q.delivery?.error ? esc(q.delivery.error) : `Emailed to ${esc(q.client.email)}.`} When ${esc(q.client.name)} clicks <b class="u-fwt-500">Accept quotation</b> in the email, the tax invoice is raised and emailed to them automatically. If they confirm by phone instead, mark it here.</p>
+      body = `${clock(q)}<p class="u-m-8px-0-0_fs-13px muted">${esc(mailStatus('Quotation', q.delivery))} When ${esc(q.client.name)} clicks <b class="u-fwt-500">Accept quotation</b> in the email, the tax invoice is raised automatically. If they confirm by phone instead, mark it here.</p>
         <div class="actions">
           <button class="primary block lg" data-act="accept">${I.stamp}Client accepted, raise tax invoice</button>
           <button class="btn block" data-act="pay">${I.rupee}Record advance payment</button>
         </div>`;
     } else if (q.status === 'accepted') {
       body = `<div class="notice info">Tax invoice <span class="mono">${esc(q.invoiceNumber)}</span> raised on ${esc(fmtDate(q.acceptedAt))}${q.acceptedBy === 'client' ? ', accepted by the client from the email' : ''}</div>${invoiceMail()}
-        <div class="actions">${q.activePayment ? '' : `<button class="primary block lg" data-act="pay">${I.rupee}Record payment</button>`}${!q.activePayment || q.activePayment.status === 'open' ? `<button class="btn block" data-act="qr">${I.qr}Show payment QR</button>` : ''}<button class="ghostbtn block sm" data-act="resend-invoice">${I.send}Email invoice again</button>${balance > 0 ? `<span class="help">Editable reminder · no AI</span>
+        <div class="actions">${q.activePayment ? '' : `<button class="primary block lg" data-act="pay">${I.rupee}Record payment</button>`}${!q.activePayment || q.activePayment.status === 'open' ? `<button class="btn block" data-act="qr">${I.qr}Show payment QR</button>` : ''}<button class="ghostbtn block sm" data-act="resend-invoice">${I.send}Email invoice again</button>${balance > 0 && !q.activePayment ? `<span class="help">Editable client reminder · no AI</span>
           <button class="ghostbtn block sm" data-reminder>${I.message}Send payment reminder</button>` : ''}</div>
         ${q.reminders?.length ? `<p class="u-m-8px-0-0_fs-12px muted">Last reminder ${esc(fmtDateTime(q.reminders[q.reminders.length - 1].at))} · ${q.reminders.length} sent</p>` : ''}`;
     } else if (q.status === 'paid') {
@@ -154,6 +154,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
       <label class="f"><span class="lbl">Company <span class="opt">optional</span></span><input class="in" name="company" value="${esc(c.company)}"></label>
       <label class="f">Client GSTIN<input class="in" name="buyerGstin" value="${esc(c.buyerGstin || '')}" maxlength="15"></label>
       <label class="f">Billing address<input class="in" name="billingAddress" value="${esc(c.billingAddress || '')}" maxlength="220"></label>
+      ${gstField(q.pricing.gstMode)}
       <div class="u-d-flex_gap-8px_jc-flex-end"><button type="button" class="btn sm" data-cancelclient>Cancel</button><button class="primary sm" type="submit">Save client</button></div></form></section>`;
     return `<section class="card"><div class="u-d-flex_jc-space-between_ai-center"><h2>Client</h2>${canManage && isDraft(q) ? `<button class="edit-link" data-editclient>Edit</button>` : ''}</div>
       <dl class="kv client-kv"><dt>Name</dt><dd>${esc(c.name)}</dd><dt>Email</dt><dd class="trunc" title="${esc(c.email)}">${c.email ? esc(c.email) : `<span class="u-c-warn">Missing</span>`}</dd>${c.company ? `<dt>Company</dt><dd>${esc(c.company)}</dd>` : ''}${c.buyerGstin ? `<dt>GSTIN</dt><dd>${esc(c.buyerGstin)}</dd>` : ''}${c.billingAddress ? `<dt>Billing address</dt><dd>${esc(c.billingAddress)}</dd>` : ''}<dt>Returning</dt><dd>${c.returning ? (q.adjustment ? 'Yes, custom discount' : 'Yes, loyalty discount') : 'No'}</dd>${requested}${details}</dl></section>`;
@@ -161,8 +162,9 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
 
   function docsCard() {
     return `<section class="card"><h2>Documents</h2><div class="links">
-      <a href="/api/quotes/${esc(q.id)}/invoice" target="_blank" rel="noopener">${I.file}${q.invoiceNumber ? 'Tax invoice' : 'Quotation'}, print or save as PDF<span class="ext">${I.ext}</span></a>
-      ${q.delivery && !q.delivery.error ? `<span class="u-fs-12px_p-0-8px muted">Last sent to ${esc(q.delivery.to)} via ${esc(q.delivery.channel)}</span>` : ''}
+      <a href="/api/quotes/${esc(q.id)}/invoice?format=pdf" download>${I.download}Download ${q.invoiceNumber ? 'tax invoice' : 'quotation'} PDF</a>
+      <a href="/api/quotes/${esc(q.id)}/invoice" target="_blank" rel="noopener">${I.file}Open print view<span class="ext">${I.ext}</span></a>
+      ${q.delivery && !q.delivery.error && !q.invoiceNumber ? `<span class="u-fs-12px_p-0-8px muted">${esc(mailStatus('Quotation', q.delivery))}</span>` : ''}
     </div>${canManage && q.canRemove && q.status === 'discarded' ? `<button class="u-mt-12px_c-neg ghostbtn sm" data-act="delete">${I.trash}Delete permanently</button>` : ''}</section>`;
   }
 
@@ -190,8 +192,9 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
     return `<section class="balance-panel card" aria-label="Invoice balances and payment schedule">
       <div class="balance-head"><div><span class="eyebrow">Payment overview</span><h2>${esc(q.invoiceNumber)}</h2></div>${status(q.status)}</div>
       <dl class="balance-values"><div><dt>Invoice total</dt><dd>${inr(total)}</dd></div><div><dt>Received</dt><dd class="received">${inr(paid)}</dd></div><div><dt>Pending</dt><dd>${inr(pending)}</dd></div></dl>
-      <ol class="milestones">${(q.schedule || []).map(m => `<li class="milestone-${esc(m.status)}"><div class="milestone-top"><b>${esc(m.label)} · ${esc(m.pct)}%</b><span class="tag">${m.status === 'paid' ? 'Paid' : m.status === 'due' ? 'Due now' : 'Upcoming'}</span></div>
-        <strong>${inr(m.amount)}</strong><small>Paid ${inr(m.paid)} · Pending ${inr(m.due)}</small></li>`).join('')}</ol>
+      <ol class="milestones">${(q.schedule || []).map(m => `<li class="milestone-${esc(m.status)}"><div class="milestone-top"><b>${esc(m.label)} · ${esc(m.pct)}%</b><span class="tag">${m.status === 'paid' ? 'Paid' : m.status === 'due' ? 'Next' : 'Upcoming'}</span></div>
+        <strong>${inr(m.amount)}</strong><small>Paid ${inr(m.paid)} · Pending ${inr(m.due)}</small>
+        ${m.term ? `<small>${esc(m.term)}</small>` : ''}</li>`).join('')}</ol>
       ${q.toVerify?.length ? '<p class="claim-note">Check the previous QR before requesting another payment. Only confirmed deposits count as received.</p>' : ''}</section>`;
   }
 
@@ -354,7 +357,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
       const a = b.dataset.act;
       if (a === 'approve') {
         b.disabled = true;
-        act('approve', null, (r) => r.delivery?.error || `${r.number} sent to ${r.client.email}`).catch((e) => { toast(e.message, 'err'); b.disabled = false; });
+        act('approve', null, r => mailStatus(r.number, r.delivery)).catch((e) => { toast(e.message, 'err'); b.disabled = false; });
       } else if (a === 'discard') {
         openDialog({ title: 'Discard this draft?', body: `<p>${esc(q.number)} for ${esc(q.client.name)} will not be sent. You can reopen it later from Quotes.</p>`, confirm: 'Discard draft', danger: true, onSubmit: () => act('discard', null, 'Draft discarded') });
       } else if (a === 'reopen') {
@@ -363,7 +366,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
         openDialog({ title: 'Raise the tax invoice?', body: `<p>This marks ${esc(q.number)} as accepted by ${esc(q.client.name)}, creates the next number in the GST invoice series and emails the invoice to ${esc(q.client.email)}. Invoice numbers cannot be reused, so only do this once the client has confirmed.</p>`, confirm: 'Raise and email invoice', onSubmit: () => act('accept', null, (r) => `Tax invoice ${r.invoiceNumber} raised`) });
       } else if (a === 'resend-invoice') {
         b.disabled = true;
-        act('resend-invoice', null, (r) => (r.invoiceDelivery?.error ? r.invoiceDelivery.error : `Invoice emailed to ${r.client.email}`)).catch((e) => { toast(e.message, 'err'); b.disabled = false; });
+        act('resend-invoice', null, r => mailStatus('Invoice', r.invoiceDelivery)).catch((e) => { toast(e.message, 'err'); b.disabled = false; });
       } else if (a === 'pay') {
         const paymentAttempt = crypto.randomUUID();
         const expectedPaid = q.paidAmount || 0;
@@ -380,7 +383,7 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
           confirm: 'Record payment',
           onSubmit: (fd) => {
             const amount = Number(String(fd.get('amount')).replace(/[,₹\s]/g, ''));
-            if (!amount || amount <= 0) throw new Error('Enter the amount received');
+            if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error('Enter the amount received in whole rupees.');
             return act('pay', { amount, paymentAttempt, expectedPaid, ref: fd.get('ref'), mode: fd.get('mode'), date: fd.get('date') }, (r) => (r.status === 'paid' ? 'Fully paid' : `${inr(amount)} recorded`));
           },
         });
@@ -505,13 +508,14 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
       const b = e.currentTarget;
       b.disabled = true;
       try {
+        const expectedPaid = q.paidAmount || 0;
         const d = await api(`/api/quotes/${q.id}/reminder-draft`, { method: 'POST', body: {} });
         openDialog({
           title: 'Payment reminder', confirm: 'Send reminder',
-          body: `<p class="muted">Standard reminder. Edit it before sending. It goes to ${esc(q.client.email)} with the amount due and a Pay button.</p>
+          body: `<p class="muted">Standard reminder. Edit it before sending. It goes to ${esc(q.client.email)} with the next instalment, its due date and a Pay button.</p>
             <label class="f"><span class="lbl">Subject</span><input class="in" name="subject" maxlength="120" value="${esc(d.subject)}" required></label>
             <label class="f"><span class="lbl">Message</span><textarea class="in" name="message" rows="9" maxlength="2000" required>${esc(d.message)}</textarea></label>`,
-          onSubmit: (fd) => act('reminder', { subject: String(fd.get('subject') || ''), message: String(fd.get('message') || '') }, r => r.reminders.at(-1)?.delivery?.error || `Reminder emailed to ${q.client.email}`),
+          onSubmit: (fd) => act('reminder', { expectedPaid, subject: String(fd.get('subject') || ''), message: String(fd.get('message') || '') }, r => mailStatus('Reminder', r.reminders.at(-1)?.delivery)),
         });
       } catch (ex) { toast(ex.message, 'err'); } finally { b.disabled = false; }
     });
@@ -524,7 +528,11 @@ export async function detail(view, { id, rateCard, refreshNav, canManage }) {
       const em = f.email.value.trim();
       if (em && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) return setErr(f.email, 'Check this email address');
       try {
-        q = await api(`/api/quotes/${q.id}`, { method: 'PUT', body: { client: { name: f.name.value.trim(), email: em, company: f.company.value.trim(), buyerGstin: f.buyerGstin.value, billingAddress: f.billingAddress.value } } });
+        q = await api(`/api/quotes/${q.id}`, { method: 'PUT', body: {
+          gstMode: f.gstMode.value,
+          client: { name: f.name.value.trim(), email: em, company: f.company.value.trim(),
+            buyerGstin: f.buyerGstin.value, billingAddress: f.billingAddress.value },
+        } });
         editingClient = false; toast('Client saved'); render();
       } catch (ex) { toast(ex.message, 'err'); }
     });

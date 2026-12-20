@@ -7,7 +7,8 @@
     "start": "node backend/server.js",
     "backup:plan": "node scripts/archive.cjs",
     "backup:due": "node scripts/archive.cjs --apply",
-    "test": "node --test tests/security.test.cjs tests/workflow.test.cjs tests/admin-mfa.test.cjs tests/sessions.test.cjs tests/authorization.test.cjs tests/defenses.test.cjs tests/operations.test.cjs tests/meeting.test.cjs",
+    "test": "node --test tests/security.test.cjs tests/workflow.test.cjs tests/admin-mfa.test.cjs tests/sessions.test.cjs tests/authorization.test.cjs tests/defenses.test.cjs tests/operations.test.cjs tests/meeting.test.cjs tests/workspaces.test.cjs",
+    "test:workspaces": "node --test tests/workspaces.test.cjs",
     "test:meeting": "node --test tests/meeting.test.cjs",
     "docs:build": "node scripts/architecture.cjs",
     "docs:check": "node scripts/architecture.cjs --check",
@@ -27,7 +28,10 @@
     "node": ">=20.19.0"
   },
   "dependencies": {
+    "@expo-google-fonts/noto-sans-devanagari": "0.4.2",
     "jose": "6.3.1",
-    "qrcode": "^1.5.4"
+    "pdfkit": "0.21.0",
+    "qrcode": "^1.5.4",
+    "write-excel-file": "4.1.21"
   }
 }

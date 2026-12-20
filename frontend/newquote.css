@@ -340,14 +340,6 @@
   .nq-active [data-go] { margin-top: 10px; height: 42px; }
 }
 
-.nq-enquiry { font-size: 12px; color: var(--nq-focus); display: inline-flex; align-items: center; padding: 6px 0; gap: 4px; }
-.nq-enquiry svg.i { width: 13px; height: 13px; }
-.nq-workspace .nq-head > div:first-child { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 18px; }
-@container quote (max-width: 540px) {
-  .nq-workspace .nq-head > div:first-child { width: 100%; justify-content: space-between; }
-  .nq-enquiry { min-height: 40px; }
-}
-
 /* Add and price an item in place. Keep the action next to search on phones. */
 .nq-search:has(.nq-add) { grid-template-columns: minmax(0, 1fr) minmax(130px, 27%) auto; align-items: end; }
 .nq-search .nq-add { align-self: end; gap: 6px; height: 40px; padding: 0 14px; background: var(--nq-focus); font-size: 13px; font-weight: 600; white-space: nowrap; }

@@ -13,30 +13,50 @@ export const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
 // ---------- API ----------
 let offlineCb = () => {};
 let authCb = () => {};
+let workspaceContext = '';
+export function setWorkspaceContext(value) {
+  workspaceContext = value || '';
+}
 export const onOffline = (cb) => { offlineCb = cb; };
 export const onSignedOut = (cb) => { authCb = cb; };
+export function mailStatus(label, delivery) {
+  if (!delivery) return `${label}: no delivery information.`;
+  if (delivery.error) return delivery.error;
+  if (delivery.channel === 'demo preview') return `${label} preview only. No email sent.`;
+  if (delivery.channel === 'local outbox') return `${label} saved to the local outbox. No email sent.`;
+  if (delivery.status === 'queued') return `${label} queued for sending.`;
+  return `${label} submitted for sending to ${delivery.to}.`;
+}
+
 export async function api(url, opts = {}) {
-  const { keepSession, portalView, headers: extraHeaders, ...request } = opts;
+  const { keepSession, portalView, download, headers: extraHeaders, ...request } = opts;
   let r;
   try {
     const headers = { ...extraHeaders, 'Content-Type': 'application/json', 'X-Requested-With': 'quotedesk' };
+    // A context identifies the view that sent the request. The session, not
+    // this header, determines which records and privileges the server grants.
+    // A status refresh discovers a changed session; compare its marker in
+    // watchSession instead of treating a deliberate switch like an API error.
+    if (workspaceContext && url !== '/api/team/me') headers['X-QuoteDesk-Context'] = workspaceContext;
     if (portalView) headers['X-QuoteDesk-View'] = portalView;
     r = await fetch(url, {
       ...request, mode: 'same-origin', credentials: 'same-origin', redirect: 'error', referrerPolicy: 'same-origin', headers,
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
-  } catch {
+  } catch (error) {
+    if (request.signal?.aborted) throw error;
     offlineCb(true);
     throw new Error('Cannot reach the server');
   }
   offlineCb(false);
+  if (r.ok && download) return r.blob();
   const data = await r.json().catch(() => ({}));
   if (r.status === 401 && !url.startsWith('/api/auth/') && !keepSession) authCb();
   if (!r.ok) throw Object.assign(new Error(data.error || 'Something went wrong'), { status: r.status });
   if (r.ok && typeof window !== 'undefined' && opts.method === 'POST' && (
     ['/api/team/logout', '/api/auth/logout', '/api/admin/logout-all', '/api/account/logout',
-      '/api/team/google/verify', '/api/auth/recovery/finish'].includes(url) ||
-    (data.ok && /^\/api\/auth\/(direct\/)?(login|email-otp)$/.test(url))
+      '/api/team/google/verify', '/api/auth/recovery/finish', '/api/workspaces', '/api/workspaces/switch'].includes(url) ||
+    (data.ok && /^\/api\/auth\/(setup|login|email-otp)$/.test(url))
   )) notifySessionChange();
   return data;
 }
@@ -79,6 +99,8 @@ export const I = {
   arrow: svg('<path d="M4 12h16m-6-6 6 6-6 6"/>'),
   next: svg('<path d="m9 6 6 6-6 6"/>'),
   down: svg('<path d="m6 9 6 6 6-6"/>'),
+  member: svg('<path d="M15 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M19 8v6m-3-3h6"/><circle cx="8.5" cy="6.5" r="3.5"/>'),
+  building: svg('<rect x="4" y="3" width="12" height="18" rx="2"/><path d="M16 10h3a2 2 0 0 1 2 2v9h-5M8 7h4M8 11h4M8 15h4M10 21v-2"/>'),
   overview: svg('<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>'),
   archive: svg('<rect x="3" y="3" width="18" height="5" rx="1.5"/><path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/>'),
   inbox: svg('<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>'),

@@ -4,7 +4,7 @@ import { remember, recall } from '../session.js';
 import { bindOwner, ownerCard, bindServiceSetup, serviceSetup } from '../business.js';
 import { quickAdd } from './newquote.js';
 import { pack, verifyArchive } from '../backup.js';
-import { api, esc, I, inr, bankAmount, toast, openDialog, KEEP_DIALOG_OPEN, fmtDateTime, $ } from '../ui.js';
+import { api, esc, I, inr, bankAmount, toast, openDialog, KEEP_DIALOG_OPEN, fmtDateTime, fmtDate, status, $ } from '../ui.js';
 
 const AUDIT = { finance: 'Financial activity', mail: 'Email delivery', export: 'History export', backup: 'Business export', recovery: 'Password recovery', login: 'Signed in', login_failed: 'Failed sign-in', logout: 'Signed out', upi: 'Payment settings', settings: 'Business details', password: 'Password', delete: 'Deleted', '2fa_enrolled': 'Two-factor on', admin_created: 'Admin created' };
 
@@ -74,8 +74,7 @@ function confirmAdmin({ title, path, appRequired = false, fields = '', method = 
       const result = await api(path, { method, body: { ...values, ...data } });
       const dialog = form.closest('dialog');
       if (!form.isConnected || !dialog?.open) return KEEP_DIALOG_OPEN;
-      if (result.step === 'email-otp' || result.step === 'new-email-otp') {
-        const changed = result.step === 'new-email-otp';
+      if (result.step === 'email-otp') {
         const section = $('[data-verification]', form);
         const password = form.elements.namedItem('current');
         password.value = '';
@@ -84,8 +83,8 @@ function confirmAdmin({ title, path, appRequired = false, fields = '', method = 
         if (app) { app.value = ''; app.disabled = true; }
         $('[data-pending]', form).hidden = true;
         section.hidden = false;
-        section.innerHTML = `<p>Enter the code sent to ${changed ? 'your new email address' : 'your registered admin inbox'}. It expires in five minutes.</p>
-          <label class="f">Email code<input class="in mono" type="text" name="${changed ? 'addressCode' : 'code'}" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+        section.innerHTML = `<p>Enter the code sent to your registered inbox. It expires in five minutes.</p>
+          <label class="f">Email code<input class="in mono" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
           <p class="help">To change the details or request a new code, cancel and start again after a minute.</p>`;
         $('[data-ok]', form).textContent = 'Verify';
         $('input', section).focus();
@@ -126,7 +125,8 @@ function termsForm(rc) {
         <input class="in" name="label" value="${esc(m.label)}" maxlength="30" placeholder="${i ? `Milestone ${i + 1}` : 'Advance'}" aria-label="Milestone ${i + 1} name">
         <div class="affix"><input class="in" name="pct" inputmode="numeric" value="${esc(m.pct)}" aria-label="Milestone ${i + 1} share in percent"><span>%</span></div>
         <input class="in" name="when" value="${esc(m.when)}" maxlength="80" placeholder="For example: on go-live" aria-label="When milestone ${i + 1} is due"></div>`).join('')}
-      <p class="ms-sum" data-sum></p></div></div>
+      <p class="ms-sum" data-sum></p>
+      <p class="help">Reminders use these terms automatically. “Net 14” means 14 days from the invoice date. For milestones such as “on go-live”, admins get a follow-up date, not a payment deadline.</p></div></div>
     <div class="setsec"><div><h3>Kick-off</h3><p>Shown to the client after they accept: when the kick-off call happens.</p></div><div class="formgrid">
       <label class="f"><span class="lbl">Kick-off call within</span><div class="affix"><select class="in" name="kickoffDays">${integerOptions(0, 30, terms.kickoffDays ?? 1)}</select><span>working days</span></div><span class="help">Counted from the first payment. 0 means the same day.</span></label>
     </div></div>
@@ -138,59 +138,240 @@ function termsForm(rc) {
     <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save billing terms</button></div></form>`;
 }
 
-function teamOptions(view, google) {
+function paymentStatus(payment, demo) {
+  const direct = payment.gateway === 'upi';
+  const ready = direct ? !!payment.upiId : payment.razorpayReady;
+  const name = direct ? (payment.bankFeed ? 'Direct UPI' : 'Manual UPI QR') : 'Razorpay QR';
+  const label = demo ? 'Test only' : !ready ? 'Setup needed' : 'Configured';
+  const info = demo ? 'Sample payee only. Do not send money.' : direct ?
+    (ready ? `New codes use ${payment.upiId}.` : 'Save a receiving UPI ID below before showing a QR.') :
+    ready ? 'Check merchant activation and webhook delivery before accepting live payments.' :
+      'Razorpay setup is incomplete. You can select direct UPI for new requests.';
+  return `<div class="payment-mode" data-qr-mode>
+      <span class="member-icon">${I.qr}</span>
+      <div><b>${name}</b><p>${esc(info)}${direct ? ' A payment report is not a receipt. Verify the deposit in your bank.' : ''}</p></div>
+      <span class="member-state ${ready && !demo ? 'is-linked' : ''}">${label}</span>
+    </div>`;
+}
+
+function connections({ demo, google, security, integrations, payment, isOwner }) {
+  const state = (ready, missing = 'Setup needed') => demo ? 'Demo only' : ready ? 'Configured' : missing;
+  const panel = (icon, title, badge, steps, link, label) => `
+    <section class="card connection-card">
+      <header><h2>${icon}${title}</h2><span class="member-state ${badge === 'Configured' ? 'is-linked' : ''}">${badge}</span></header>
+      <ol>${steps.map(step => `<li>${step}</li>`).join('')}</ol>
+      <a class="btn sm" href="${link}">${label} ${I.next}</a>
+    </section>`;
+  const reminderState = integrations.reminderStatus;
+  const reminderLabel = {
+    mail: 'Connect Resend', scheduler: 'Schedule needed', setup: 'Verify admins', suppressed: 'Delivery paused',
+  }[reminderState];
+  const email = panel(I.send, 'Resend email', state(security.mailReady), [
+    'Verify your sending domain in <a href="https://resend.com/domains" target="_blank" rel="noopener noreferrer">Resend</a> and create a sending key for that domain.',
+    'Set <code>RESEND_API_KEY</code> and <code>EMAIL_FROM</code> on the server. Use a sender on the verified domain, such as billing@yourcompany.com.',
+    'Redeploy or restart the live server. In Security, choose <b>Check email delivery</b> and confirm the code in your inbox.',
+  ], '#admin-security', 'Open Security');
+  const reminders = panel(I.bell, 'Daily payment reminders', state(reminderState === 'configured', reminderLabel), [
+    'On Vercel, set <code>CRON_SECRET</code> to a separate random value of at least 16 characters. Redeploy and check the daily job under Schedules. A running standalone Node server uses its own timer.',
+    'The owner can grant the Admin role in Staff workspaces. Each admin signs in with Google and completes verification. No manual recipient list is needed.',
+    'At 9:00 am IST, each verified owner and admin gets a private summary if invoices are unpaid. A preview never sends email.',
+  ], '#reminders', 'Review reminders');
+  const signIn = panel(I.shield, 'Google & workspace access', state(google.configured), [
+    'In Google Cloud, use a Web application client. Add the exact HTTPS origin of your site under Authorized JavaScript origins.',
+    'Set <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_OWNER_EMAIL</code> and <code>PUBLIC_URL</code>. For initial setup, provision a private <code>QD_TOTP_KEY</code> (64 random hex characters). Keep the existing key on upgrades.',
+    'After Google sign-in, admins verify their password and authenticator. Save each approved staff email to create a private workspace.',
+  ], '#invite', 'Staff workspaces');
+  const merchant = integrations.primary;
+  const paymentSteps = [
+    'For manual UPI, the owner saves the receiving UPI ID in Payments. Match the actual bank deposit before confirming a receipt.',
+    ...(merchant ? [
+      'For Razorpay, enable UPI QR Codes on the merchant account. Set <code>RAZORPAY_KEY_ID</code>, <code>RAZORPAY_KEY_SECRET</code> and <code>RAZORPAY_WEBHOOK_SECRET</code> on the server.',
+      'Subscribe to <code>qr_code.credited</code> at your HTTPS site’s <code>/api/payments/razorpay</code> endpoint. Redeploy, select Razorpay for new codes and verify a test payment before going live.',
+    ] : ['This business uses its own UPI destination. The installation’s Razorpay merchant is reserved for the original business.']),
+  ];
+  const payments = panel(I.qr, merchant ? 'Razorpay & manual UPI' : 'Manual UPI',
+    state(merchant ? payment.razorpayReady : payment.upiId, merchant ? 'Razorpay not connected' : 'Add UPI ID'),
+    paymentSteps, '#admin', isOwner ? 'Payment settings' : 'Payment terms');
+  return `<section class="connections" data-connections>
+    <div class="notice info"><strong>${demo ? 'Local preview. No live email, Google login or money transfer.' : 'Server configuration'}</strong>
+      <p>Enter these settings only on the live server. On Vercel, use Project → Environment Variables → Production. Never paste keys into QuoteDesk. Configuration alone does not confirm delivery or settlement.</p>
+    </div>
+    ${email}${reminders}${signIn}${payments}
+  </section>`;
+}
+
+function bindPaymentMode(form, payment) {
+  const mode = form?.elements.namedItem('qrMode');
+  if (!mode) return;
+  const refresh = () => {
+    const direct = mode.value === 'upi';
+    const duration = form.elements.namedItem('qrSeconds');
+    const short = duration.querySelector('[value="30"]');
+    if (!direct && duration.value === '30') duration.value = '120';
+    short.hidden = short.disabled = !direct;
+    $('[data-upi-settings]', form).hidden = !direct;
+    $('[data-payee-settings]', form).hidden = !direct;
+    const refund = form.elements.namedItem('refundPolicy');
+    if (refund) refund.closest('label').hidden = direct;
+    const changed = mode.value !== payment.gateway;
+    $('[data-mode-help]', form).textContent = changed ?
+      'Applies after you save. Active requests keep their original method and destination.' :
+      direct ? 'No Razorpay keys required. Match each deposit on your bank statement.' :
+        'Uses the connected Razorpay merchant, not a direct UPI ID.';
+  };
+  mode.onchange = refresh;
+  refresh();
+}
+
+function teamOptions(view, settings, confirmChange) {
+  const { google, isOwner, security, demo } = settings;
   const input = $('[data-members]', view);
   const host = $('[data-staff-options]', view);
   const editor = $('[data-staff-add]', view);
   const person = editor.elements.namedItem('staff');
-  const choices = new Map(google.profiles.map(p => [p.email, p]));
-  const emails = () => [...new Set(input.value.toLowerCase().split(/[\n,]/).map(v => v.trim()).filter(v => v && v !== google.owner))];
+  const saved = new Map(google.profiles.map(profile => [profile.email, profile]));
+  const choices = new Map(saved);
+  const emails = () => [...new Set(input.value.toLowerCase().split(/[\n,]/).map(value => value.trim())
+    .filter(value => value && value !== google.owner))];
+  const memberFor = email => choices.get(email) || {
+    email, role: 'staff', canDraft: true, canSeeInvoices: false,
+  };
+  const access = email => {
+    const { role, canDraft, canSeeInvoices } = memberFor(email);
+    return { email, role, scope: 'own', canDraft, canSeeInvoices };
+  };
+  const selected = () => {
+    const members = emails();
+    return { members, profiles: members.map(access) };
+  };
   function render() {
-    host.innerHTML = emails().slice(0, 50).map(email => {
-      const grant = choices.get(email);
-      const value = grant ? `${grant.scope}:${Number(grant.canDraft)}` : 'own:0';
-      return `<div class="staff-rule"><label class="f"><strong>${esc(email)}</strong>
-        <select class="in" data-staff-email="${esc(email)}">${[
-          ['own:0', 'Own submissions · read only'], ['own:1', 'Own submissions · create drafts'],
-          ['workspace:0', 'All records · read only'], ['workspace:1', 'All records · create drafts'],
-        ].map(([id, label]) => `<option value="${id}" ${id === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
-        <label class="check"><input type="checkbox" data-invoices ${grant?.canSeeInvoices ? 'checked' : ''}> View invoices &amp; payments</label>
-        <button class="btn sm" type="button" data-remove-staff aria-label="Remove ${esc(email)}">Remove</button>
-        ${grant?.id ? `<small class="muted">Activity ID: ${esc(grant.id.slice(0, 8))}</small>` : ''}</div>`;
-    }).join('') || '<p class="muted">No additional staff yet. Add a team member to set their access.</p>';
+    const members = emails();
+    $('[data-member-count]', view).textContent = `${members.length} of 50`;
+    host.innerHTML = members.slice(0, 50).map(email => {
+      const grant = memberFor(email);
+      const admin = grant.role === 'admin';
+      const previous = saved.get(email);
+      const ready = previous?.role === 'staff' && !admin;
+      const state = !previous ? 'Save to create' : previous.role !== grant.role ? 'Role change pending' :
+        previous.linked ? 'Signed in' : 'Awaiting sign-in';
+      const role = isOwner ? `<label class="f member-role">Role
+        <select class="in" data-member-role aria-label="Role for ${esc(email)}">
+          <option value="staff">Staff</option><option value="admin" ${admin ? 'selected' : ''}>Admin</option>
+        </select></label>` : `<span class="member-badge">${admin ? 'Admin' : 'Staff'}</span>`;
+      const tools = ready ? `<div class="member-tools">
+        <a class="btn sm" href="#invite-${esc(previous.workspaceId)}" data-review-space>View workspace ${I.next}</a>
+        ${security.mailReady ? `<button type="button" class="ghostbtn sm" data-invite-staff>${I.send}Email invitation</button>` : ''}
+      </div>` : '';
+      return `<section class="staff-rule" data-member-email="${esc(email)}">
+        <div class="member-top">
+          <span class="member-icon" aria-hidden="true">${admin ? I.shield : esc(email[0]?.toUpperCase())}</span>
+          <div class="member-id"><strong>${esc(email)}</strong>
+            <small>${admin ? 'Business admin' : 'Private workspace'}${ready ? ` · ${previous.records} record${previous.records === 1 ? '' : 's'}` : ''}
+              ${previous ? ` · Activity ID ${esc(previous.id.slice(0, 8))}` : ''}</small></div>
+          <span class="member-state ${previous?.linked && previous.role === grant.role ? 'is-linked' : ''}">${state}</span>
+          ${!admin || isOwner ? `<button class="iconbtn" type="button" data-remove-staff aria-label="Remove ${esc(email)}" title="Remove access">${I.trash}</button>` : ''}
+        </div>
+        <div class="member-controls">${role}
+          ${admin ? '<div class="member-grant">Manages staff, billing and all business records. No ownership rights.</div>' :
+            `<label class="f">Draft access<select class="in" data-staff-email="${esc(email)}" aria-label="Draft access for ${esc(email)}">
+              <option value="own:1" ${grant.canDraft ? 'selected' : ''}>Create drafts for review</option>
+              <option value="own:0" ${grant.canDraft ? '' : 'selected'}>Read only</option></select></label>
+            <label class="check"><input type="checkbox" data-invoices ${grant.canSeeInvoices ? 'checked' : ''}> View own invoices</label>`}
+          ${tools}
+        </div>
+      </section>`;
+    }).join('') || `<div class="staff-empty">${I.member}<div><b>No members yet</b><p>Add a Google email above to create the first staff workspace.</p></div></div>`;
   }
   input.oninput = render;
   editor.onsubmit = event => {
     event.preventDefault();
     const email = person.value.trim().toLowerCase();
     const list = emails();
-    if (!email || email === google.owner || list.includes(email)) return toast('Use a new staff email, not the owner address.', 'err');
-    if (list.length >= 50) return toast('Up to 50 staff members are supported.', 'err');
+    if (!email || email === google.owner || list.includes(email)) return toast('Enter a new member email, not the owner address.', 'err');
+    if (list.length >= 50) return toast('Up to 50 members are supported.', 'err');
+    const role = editor.elements.namedItem('newRole')?.value || 'staff';
+    choices.set(email, { ...memberFor(email), role });
     input.value = [...list, email].join('\n');
-    person.value = '';
+    editor.reset();
     render();
     host.querySelector('.staff-rule:last-child select')?.focus();
   };
-  function read(row) {
-    const select = $('select', row);
-    const [scope, create] = select.value.split(':');
-    const email = select.dataset.staffEmail;
-    return { ...choices.get(email), email, scope, canDraft: create === '1', canSeeInvoices: $('[data-invoices]', row).checked };
-  }
   host.onchange = event => {
-    const grant = read(event.target.closest('.staff-rule'));
-    choices.set(grant.email, grant);
+    const row = event.target.closest('.staff-rule');
+    const email = row.dataset.memberEmail;
+    const previous = memberFor(email);
+    const role = $('[data-member-role]', row)?.value || previous.role;
+    const canDraft = $('[data-staff-email]', row)?.value === 'own:1';
+    const canSeeInvoices = $('[data-invoices]', row)?.checked === true;
+    choices.set(email, { email, role, canDraft, canSeeInvoices });
+    if (role !== previous.role) {
+      render();
+      host.querySelectorAll('[data-member-role]')[emails().indexOf(email)]?.focus();
+    }
   };
   host.onclick = event => {
-    const button = event.target.closest('[data-remove-staff]');
-    if (!button) return;
-    const { email } = read(button.closest('.staff-rule'));
-    choices.delete(email);
-    input.value = emails().filter(item => item !== email).join('\n');
-    render();
+    const row = event.target.closest('.staff-rule');
+    if (!row) return;
+    const email = row.dataset.memberEmail;
+    if (event.target.closest('[data-remove-staff]')) {
+      choices.delete(email);
+      input.value = emails().filter(item => item !== email).join('\n');
+      render();
+      return;
+    }
+    if (!event.target.closest('[data-invite-staff]')) return;
+    const member = saved.get(email);
+    if (member?.role !== 'staff') return;
+    confirmChange({
+      title: 'Email sign-in instructions?', path: '/api/admin/staff-invite',
+      fields: `<p>To: <strong>${esc(email)}</strong></p><p>Includes the site link and Google sign-in instructions. No passwords or business records are shared. This does not save access changes.</p>
+        ${demo ? '<p class="notice info">Demo only. No real email will be sent.</p>' : ''}`,
+      values: { workspaceId: member.workspaceId },
+      onDone: result => {
+        if (!result.accepted) return toast('Invitation not confirmed. You can share the sign-in link instead.', 'err');
+        toast(result.simulated ? 'Demo invitation simulated. No email sent.' : 'Invitation accepted for sending.');
+      },
+    });
+  };
+  const copy = $('[data-copy-signin]', view);
+  if (copy) copy.onclick = async () => {
+    const link = new URL('/?access=account#overview', location.origin).href;
+    try {
+      await navigator.clipboard.writeText(link);
+      toast('Google sign-in link copied');
+    } catch {
+      openDialog({ title: 'Share this sign-in link', confirm: 'Done',
+        body: `<input class="in" readonly aria-label="Sign-in link" value="${esc(link)}">` });
+      $('#dlg input').select();
+    }
   };
   render();
-  return () => ({ members: emails(), profiles: [...host.querySelectorAll('.staff-rule')].map(read) });
+  return selected;
+}
+
+// An administrator reviews staff submissions without assuming the member's identity.
+export async function staffReview(view, id) {
+  const back = `<a class="btn sm" href="#invite">${I.back}Staff workspaces</a>`;
+  view.innerHTML = '<p class="muted" role="status">Loading staff workspace…</p>';
+  try {
+    const workspace = await api('/api/admin/staff-workspace?id=' + encodeURIComponent(id));
+    if (!view.isConnected) return;
+    const { email, rows, canDraft, canSeeInvoices, company } = workspace;
+    const drafts = rows.filter(row => ['needs_review', 'ready'].includes(row.status));
+    view.innerHTML = `<div class="head staff-review-head"><div><h1>${esc(email)}</h1>
+      <p>${esc(company)} · Staff workspace · Admin view</p></div>${back}</div>
+      <section class="card staff-review"><div class="team-intro"><div>
+        <h2>${rows.length} record${rows.length === 1 ? '' : 's'} · ${drafts.length} awaiting review</h2>
+        <p>Staff access: ${canDraft ? 'Create drafts for review' : 'Read only'} · ${canSeeInvoices ? 'Own invoices visible' : 'Invoices hidden'}</p>
+        </div><span class="member-state is-linked">${I.shield}Admin review</span></div>
+        ${rows.map(row => `<a class="staff-record" href="#quote-${encodeURIComponent(row.id)}">
+          <div><strong>${esc(row.client)}</strong><small>${esc(row.invoice || row.number)} · ${esc(fmtDate(row.createdAt))}</small></div>
+          ${status(row.status)}<strong>${inr(row.total)}</strong>${I.next}</a>`).join('') ||
+          '<p class="muted">No records yet. Submissions from this member will appear here.</p>'}
+      </section>`;
+  } catch (error) {
+    view.innerHTML = `<section class="card"><p>${esc(error.message)}</p>${back}</section>`;
+  }
 }
 
 function transactions(data) {
@@ -204,7 +385,7 @@ function transactions(data) {
 
 function accountPanel(a) {
   return `<section class="card account-panel"><h2>Admin sessions</h2>
-    <p class="muted">Closing a page or signing out here does not cancel a payment on another screen. Password and sign-in email changes sign out other admins.</p>
+    <p class="muted">Closing a page or signing out here does not cancel a payment on another screen. Changing your password ends other admin sessions.</p>
     ${a.devices.map(d => `<div class="account-event"><strong>${esc(d.label)} ${d.current ? '· This device' : ''}</strong>
       <span>Signed in ${esc(fmtDateTime(d.signedIn))}</span><span>Last active ${esc(fmtDateTime(d.lastActive))}</span></div>`).join('')}
     <h3>Account changes</h3>
@@ -245,25 +426,39 @@ export async function admin(view, { sub, setRateCard }) {
   let [a, rc] = await Promise.all([api('/api/admin/settings'), api('/api/ratecard')]);
   const confirmChange = options => confirmAdmin({ ...options, appRequired: a.security.authenticator && options.path !== '/api/admin/test-delivery' });
   const staticSetup = sub === 'business-static';
-  const tab = staticSetup ? 'business' : ['payments', 'business', 'workspace', 'transactions', 'security', 'activity'].includes(sub) ? sub : 'payments';
+  const directInvite = sub === 'invite';
+  const tabs = [['payments', 'Payments'], ['business', 'Business details'], ['workspace', 'Staff workspaces'],
+    ['connections', 'Connections'], ['transactions', 'Transactions'], ['security', 'Security'], ['activity', 'Activity']];
+  const tab = directInvite ? 'workspace' : staticSetup ? 'business' : tabs.some(([key]) => key === sub) ? sub : 'payments';
 
   function draw() {
-    const tabs = [['payments', 'Payments'], ['business', 'Business details'], ['workspace', 'Workspace'], ['transactions', 'Transactions'], ['security', 'Security'], ['activity', 'Activity']];
-    // Email codes on: changes need working mail. Codes switched off by the owner: the current password is enough.
+    // Password and a fresh app code are mandatory. The optional email step needs working mail.
     const verified = !a.security.emailOtp || a.security.mailReady;
-    const locked = verified ? '' : '<p class="notice info">Set up email delivery to change the receiving account, staff access, password or sign-in email.</p>';
+    const locked = verified ? '' : '<p class="notice info">Set up email delivery to change the receiving account, staff access or password.</p>';
     let inner = '';
-    if (tab === 'payments') {
+    if (tab === 'connections') {
+      inner = connections(a);
+    } else if (tab === 'payments') {
       const p = a.payment;
-      inner = `<form class="card" data-form novalidate>
-        ${locked}<div class="setsec"><div><h3>Payment QR codes</h3>${p.gateway === 'razorpay' ? `<p>Razorpay receives payments through your linked merchant account, not the UPI ID below. Extra captures: ${p.autoRefund ? 'automatic refund checks enabled.' : 'manual refund review.'}</p>` : ''}</div><div class="formgrid">
-          <label class="f"><span class="lbl">UPI ID</span><input class="in mono" name="upiId" ${verified ? '' : 'readonly'} value="${esc(p.upiId)}" placeholder="business@okhdfcbank" autocomplete="off"><span class="help">${p.upiId ? `Changes apply to new codes only. ${p.pendingDirect} unresolved code(s) keep their original receiving account.` : 'Not set yet: clients cannot pay by QR until you add it'}</span></label>
-          <label class="f"><span class="lbl">Name shown to the payer</span><input class="in" name="payeeName" ${verified ? '' : 'readonly'} value="${esc(p.payeeName)}" placeholder="Your business name"></label>
+      inner = !a.isOwner ? `<section class="card"><h2>Payment settings</h2>
+        <p class="muted">Only the workspace owner can change the receiving account or refund policy. Manage invoice milestones below.</p></section>${termsForm(rc)}` :
+        `<form class="card" data-form novalidate>
+        ${locked}${paymentStatus(p, a.demo)}
+        <div class="setsec"><div><h3>Payment QR codes</h3><p>One active code per invoice. Existing codes keep their original receiving account.</p>
+          <a href="#admin-connections">Payment setup guide</a></div><div class="formgrid">
+          <label class="f u-gc-full"><span class="lbl">Payment method for new QRs</span>
+            <select class="in" name="qrMode" ${verified ? '' : 'disabled'}>
+              <option value="upi" ${p.gateway === 'upi' ? 'selected' : ''}>Direct UPI · ${p.bankFeed ? 'Bank matching' : 'Manual bank verification'}</option>
+              <option value="razorpay" ${p.gateway === 'razorpay' ? 'selected' : ''} ${p.razorpayReady || p.gateway === 'razorpay' ? '' : 'disabled'}>Razorpay${p.razorpayReady ? '' : ' · Setup required'}</option>
+            </select><span class="help" data-mode-help></span>
+          </label>
+          <label class="f" data-upi-settings><span class="lbl">Receiving UPI ID</span><input class="in mono" name="upiId" ${verified ? '' : 'readonly'} value="${esc(p.upiId)}" placeholder="business@okhdfcbank" autocomplete="off"><span class="help">${p.pendingDirect ? `${p.pendingDirect} unresolved code(s) keep their original receiving account.` : 'Use the ID linked to your business bank account.'}</span></label>
+          <label class="f" data-payee-settings><span class="lbl">Name shown to the payer</span><input class="in" name="payeeName" ${verified ? '' : 'readonly'} value="${esc(p.payeeName)}" placeholder="Your business name"></label>
           <label class="f"><span class="lbl">QR display time</span><select class="in" name="qrSeconds">
-            ${p.gateway === 'upi' ? `<option value="30" ${p.qrSeconds === 30 ? 'selected' : ''}>30 seconds</option>` : ''}
+            <option value="30" ${p.qrSeconds === 30 ? 'selected' : ''}>30 seconds</option>
             ${Array.from({ length: 9 }, (_, i) => `<option value="${(i + 2) * 60}" ${p.qrMinutes === i + 2 ? 'selected' : ''}>${i + 2} minutes</option>`).join('')}
           </select><span class="help">One code at a time. Check the last payment before issuing another.</span></label>
-          ${p.gateway === 'razorpay' ? `<label class="f"><span class="lbl">Extra captured payments on the same QR</span>
+          ${p.razorpayReady || p.gateway === 'razorpay' ? `<label class="f"><span class="lbl">Extra captured payments on the same QR</span>
             <select class="in" name="refundPolicy" ${verified ? '' : 'disabled'}><option value="review">Review in Razorpay</option>
             <option value="verified" ${p.refundsConfigured ? '' : 'disabled'} ${p.autoRefund ? 'selected' : ''}>Refund verified duplicates only</option></select>
             <span class="help">${p.refundsConfigured ? 'Only a later, fully verified charge can be refunded. The first payment stays booked.' : 'Requires merchant approval and server configuration. Extra charges stay in review.'}</span></label>` : ''}
@@ -281,17 +476,27 @@ export async function admin(view, { sub, setRateCard }) {
         </div></div>
         <div class="savebar"><span class="muted"></span><button class="primary" type="submit">Save business details</button></div></form>${serviceSetup(rc)}${ownerCard(a.owner)}`;
     } else if (tab === 'workspace') {
-      inner = `<section class="card staff-panel"><h2>Workspace members</h2>
-        <p class="muted">Use separate Google sign-ins rather than sharing an admin password. Staff cannot send, set prices, manage accounts or record payments.</p>
-        <p>Workspace owner: <b>${esc(a.google.owner || a.security.email || 'Not set')}</b></p>
-        ${a.google.configured ? '' : '<p class="help">Google sign-in is not connected. Staff cannot sign in until the operator enables it.</p>'}
+      inner = `<section class="card staff-panel">
+        <div class="team-intro"><div><h2>${I.member}Add a member</h2>
+          <p>Only admins can grant access to <strong>${esc(a.company.name)}</strong>.</p></div>
+          <div class="team-owner"><small>Owner</small><strong>${esc(a.google.owner || 'Not set')}</strong></div></div>
+        ${a.google.configured ? '' : '<p class="help">Google sign-in must be connected for team access.</p>'}
         ${locked}
-        <form class="staff-add" data-staff-add><label class="f">Staff email<input class="in" name="staff" type="email" placeholder="team@example.in" maxlength="254" required></label>
-          <button type="submit" class="btn">+ Add staff</button></form>
-        <details><summary>Enter multiple email addresses</summary><label class="f">One per line<textarea class="in" data-members rows="3">${esc(a.google.members.join('\n'))}</textarea></label></details>
+        <form class="staff-add" data-staff-add>
+          <label class="f">Google account email<input class="in" name="staff" type="email" placeholder="name@company.com" maxlength="254" required></label>
+          ${a.isOwner ? `<label class="f member-role">Role<select class="in" name="newRole">
+            <option value="staff">Staff</option><option value="admin">Admin</option></select></label>` : ''}
+          <button type="submit" class="btn">${I.plus}Add member</button>
+        </form>
+        <p class="help">Save to create a private workspace for each staff email. Staff use their own Google sign-in, never your password.
+          ${a.isOwner ? 'An Admin can manage all business records and staff.' : 'Only the owner can appoint another admin.'}</p>
+        <details ${a.isOwner ? '' : 'hidden'}><summary>Enter multiple email addresses</summary><label class="f">One per line<textarea class="in" data-members rows="3">${esc(a.google.members.join('\n'))}</textarea></label></details>
+        <div class="team-list-head"><h3>Members <span data-member-count></span></h3>
+          ${a.demo ? '<span>Demo · No live emails</span>' : `<button class="ghostbtn sm" type="button" data-copy-signin>${I.ext}Copy sign-in link</button>`}</div>
         <div data-staff-options></div>
-        <div class="savebar"><span class="muted">Changes take effect after verification. New staff start with own records only.</span>
-          <button class="primary" type="button" data-members-save ${verified ? '' : 'disabled'}>Save team access</button></div></section>`;
+        <div class="savebar"><span class="muted">${a.demo ? 'Use sample emails only. Demo changes stay on this computer.' :
+          a.security.mailReady ? 'Save access first. Then use Email invitation or share the sign-in link.' : 'Save access and share the sign-in link. Email delivery is not connected.'}</span>
+          <button class="primary" type="button" data-members-save ${verified ? '' : 'disabled'}>${I.check}Save team access</button></div></section>`;
     } else if (tab === 'transactions') {
       inner = `<section class="card"><h2>Transactions</h2>
         <p class="muted">All recorded invoice, payment and return events, newest first. Only recorded payments count as receipts. A return entry does not send money.</p>
@@ -304,31 +509,26 @@ export async function admin(view, { sub, setRateCard }) {
         <div data-activity-rows aria-live="polite">Loading…</div></section>`;
     } else if (tab === 'security') {
       const s = a.security;
-      const status = !s.emailOtp ? 'Off · non-production' : !s.mailReady ? 'Configuration incomplete' : 'Enabled';
       const recoveryHint = s.recoverySet
-        ? `Your saved code expires ${esc(fmtDateTime(s.recoveryExpiresAt))}.`
+        ? `Your saved recovery code expires ${esc(fmtDateTime(s.recoveryExpiresAt))}.`
         : 'No active recovery code. Save one before you need it.';
-      inner = `<section class="card"><div class="setsec"><div><h3>Sign in</h3>
-          <p><strong>Email MFA: ${status}</strong></p>${locked}
-          <p>${s.emailOtp ? (s.mandatory ? 'Required for production.' : 'An email code follows your password.') : 'Password-only sign-in for testing.'}</p>
-          ${!s.mailReady ? '<p>Ask the owner to configure the Resend sender and API key.</p>' : ''}
+      inner = `<section class="card"><div class="setsec"><div><h3>Google sign-in &amp; two-factor authentication</h3>
+          <p><strong>Authenticator linked</strong></p>${locked}
+          <p>Use your verified Google account, admin password and a fresh app code to sign in. Sensitive changes also require a fresh code.</p>
+          <p>${s.emailOtp ? 'Extra email verification is enabled.' : 'Your inbox receives account notices. Automatic payment reminders go to verified owners and admins.'}</p>
+          ${a.demo || !s.mailReady ? `<p>${a.demo ? 'The demo cannot send a real verification email.' : 'Connect a verified Resend sender to enable recovery and notifications.'} <a href="#admin-connections">Email setup guide</a></p>` : ''}
           ${s.deliveryCheckedAt ? `<p>Last test confirmed ${esc(fmtDateTime(s.deliveryCheckedAt))}</p>` : ''}
-          <button type="button" class="u-mt-12px btn sm" data-test-mail ${s.mailReady ? '' : 'disabled'}>Check email delivery</button>
+          <button type="button" class="u-mt-12px btn sm" data-test-mail ${s.mailReady && !a.demo ? '' : 'disabled'}>Check email delivery</button>
         </div><div>
-          <dl class="kv"><dt>Admin email</dt><dd>${esc(s.email || '')}</dd>
+          <dl class="kv"><dt>Google account</dt><dd>${esc(s.email || '')}</dd>
           <dt>Password changed</dt><dd>${s.passwordChangedAt ? esc(fmtDateTime(s.passwordChangedAt)) : '—'}</dd><dt>Active admin sessions</dt><dd>${s.activeSessions}</dd></dl>
-          <p class="muted">Admin access ends after 30 minutes of inactivity, after 12 hours, or when the linked account signs out, whichever comes first.</p>
-          <div class="u-d-flex_gap-8px_fw-wrap_mt-16px"><button class="btn" data-email ${verified ? '' : 'disabled'}>Change admin email</button><button class="btn" data-pw ${verified ? '' : 'disabled'}>Change password</button><button class="btn" data-all>${I.logout}Sign out all admin sessions</button></div></div></div>
+          <p class="muted">Admin access ends after 30 minutes of inactivity or when the linked Google session ends, whichever comes first.</p>
+          <div class="u-d-flex_gap-8px_fw-wrap_mt-16px"><button class="btn" data-pw ${verified ? '' : 'disabled'}>Change password</button><button class="btn" data-all>${I.logout}Sign out all admin sessions</button></div></div></div>
         </section>
-        <section class="u-mt-16px card"><h2>Forgot password &amp; recovery</h2>
-          ${s.emailOtp ? `<p class="muted">${recoveryHint} Keep it separate from your password. It works once: with your password if email is unavailable, or with an email code to reset a forgotten password.</p>
-            <button class="btn" data-create-backup ${s.mailReady ? '' : 'disabled'}>${s.recoverySet ? 'Replace' : 'Create'} recovery code</button>`
-            : '<p class="muted">Turn on email verification in this test environment to configure recovery.</p>'}
+        <section class="u-mt-16px card"><h2>Forgot password or lost your authenticator?</h2>
+          <p class="muted">${recoveryHint} Keep it separate from your password. Use it once with Google and a code from your inbox to reset the password and re-link your authenticator.</p>
+          <button class="btn" data-create-backup ${s.mailReady ? '' : 'disabled'}>${s.recoverySet ? 'Replace' : 'Create'} recovery code</button>
           <div data-recovery-result role="status"></div></section>
-        <section class="u-mt-16px card"><h2>Authenticator app · ${s.authenticator ? 'Linked' : 'Optional'}</h2>
-          <p class="muted">${s.authenticator ? 'Use a fresh app code at sign-in and for sensitive changes. Lost your phone? Use recovery and your inbox to reset and re-link.' : !s.appAvailable ? 'Setup requires an encryption key on the server. Email verification remains independent.' : 'Save a recovery code first. An app code adds a check to password and email verification.'}</p>
-          <button type="button" class="btn" data-app-change ${s.appAvailable && s.mailReady && (s.authenticator || s.recoverySet) ? '' : 'disabled'}>${s.authenticator ? 'Unlink' : 'Link'} authenticator</button>
-          <div data-app-pending></div></section>
         ${accountPanel(a)}
         <section class="u-mt-16px card"><h2>Business email delivery</h2>
           <p class="muted">${esc(a.deliveries.pending)} pending · ${esc(a.deliveries.due)} ready to retry</p>
@@ -342,7 +542,7 @@ export async function admin(view, { sub, setRateCard }) {
             <tbody>${a.financialHistory.map(row => `<tr><td>${esc(fmtDateTime(row.at))}</td><td>${esc(row.invoice)}</td><td>${esc(row.event.replaceAll('-', ' '))}</td><td>${esc(row.actor)}</td><td class="num">${Number.isInteger(row.amount) ? inr(row.amount) : bankAmount(row.amount)}</td></tr>`).join('')}</tbody></table></div>`
             : '<p class="muted">New financial events will appear here.</p>'}
         </section>
-        <section class="u-mt-16px card"><h2>Business backup</h2>
+        ${a.isOwner ? `<section class="u-mt-16px card"><h2>Business backup</h2>
           <p class="muted">Save an encrypted copy of client details, rate card, quotations, invoices and payments. No sign-in data or payment links. Use managed database backups for full recovery.</p>
           ${a.archiveStatus ? `<div class="owner-health" data-storage-status>
             <div><span>Database</span><strong>${esc(a.integrations.storage)}</strong></div>
@@ -360,16 +560,18 @@ export async function admin(view, { sub, setRateCard }) {
             <p class="help">${a.archiveStatus.last ? `Last verified: ${esc(fmtDateTime(a.archiveStatus.last.at))} · ${esc(a.archiveStatus.last.target)}.${a.archiveStatus.next ? ` Next due ${esc(fmtDateTime(a.archiveStatus.next))}.` : ''}` : 'No scheduled copy verified yet.'} Eligible drafts: ${a.archiveStatus.eligible}.</p>
             <button class="btn sm" type="submit">Save backup preference</button></form>` : ''}
           <div class="verify-b"><button class="btn" data-export-business>Create backup</button><button class="btn" data-check-business>Check a backup</button>
-            ${a.integrations.databaseArchives ? '<button class="btn" data-database-files>Database copies</button>' : ''}</div></section>
+            ${a.integrations.databaseArchives ? '<button class="btn" data-database-files>Database copies</button>' : ''}</div></section>` : ''}
         <section class="u-mt-16px card"><h2>Security log</h2>${a.audit.length ? `<div class="scroll"><table class="list"><thead><tr><th>When</th><th>Event</th><th>Details</th><th>Network</th></tr></thead><tbody>
           ${a.audit.map((x) => `<tr><td class="u-ws-nowrap mono">${esc(fmtDateTime(x.at))}</td><td>${x.type === 'login_failed' ? `<span class="u-c-neg">${esc(AUDIT[x.type])}</span>` : esc(AUDIT[x.type] || x.type)}</td><td class="muted">${esc(x.text)}</td><td class="mono muted">${esc(x.ip)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nothing yet.</p>'}</section>`;
     }
-    view.innerHTML = `<div class="head"><div><h1>Admin</h1><p>Your business, rates, billing and records.</p></div></div>
+    view.innerHTML = directInvite ? `<div class="head"><div><h1>Staff workspaces</h1><p>Each staff member sees only their work. Admins can review all submissions.</p></div></div>${inner}` :
+      `<div class="head"><div><h1>Admin</h1><p>Your business, rates, billing and records.</p></div></div>
       <nav class="tabs admin-tabs" aria-label="Admin sections">${tabs.map(([k, l]) => `<a href="#admin${k === 'payments' ? '' : '-' + k}" class="${tab === k ? 'on' : ''}">${l}</a>`).join('')}</nav>${inner}`;
     bind();
   }
 
   function bind() {
+    if (tab === 'connections') return;
     if (tab === 'activity' || tab === 'transactions') return loadActivity(view, tab === 'transactions');
     bindServiceSetup(view, updated => {
       rc = updated;
@@ -568,77 +770,60 @@ export async function admin(view, { sub, setRateCard }) {
         });
       } catch (ex) { toast(ex.message, 'err'); }
     });
-    const getTeam = tab === 'workspace' ? teamOptions(view, a.google) : null;
-    $('[data-app-change]', view)?.addEventListener('click', () => confirmChange({
-      title: a.security.authenticator ? 'Unlink this authenticator?' : 'Link an authenticator app',
-      path: '/api/admin/authenticator', values: { operation: a.security.authenticator ? 'remove' : 'enroll' },
-      onDone: async result => {
-        const refresh = async () => {
-          a = await api('/api/admin/settings');
-          draw();
-          toast('Authenticator settings saved. Other administrator sessions ended.');
-        };
-        if (!result.image) return refresh();
-        const mount = $('[data-app-pending]', view);
-        if (!mount?.isConnected) return;
-        mount.innerHTML = `<form class="fields"><p>Scan in your authenticator app. Enter its first code below within five minutes. Do not share this QR.</p>
-          <img alt="Private enrollment QR" class="u-maxw-100pc">
-          <label class="f">App code<input class="in" name="appCode" maxlength="6" inputmode="numeric" pattern="[0-9]{6}" required></label>
-          <button type="submit" class="primary">Verify and link</button><button class="btn" type="button" data-cancel>Cancel</button></form>`;
-        $('img', mount).src = result.image;
-        const hide = () => mount.replaceChildren();
-        const timer = setTimeout(hide, 300000);
-        $('[data-cancel]', mount).onclick = hide;
-        $('form', mount).onsubmit = async e => {
-          e.preventDefault();
-          const appCode = e.target.appCode.value;
-          e.target.appCode.value = '';
-          try {
-            await api('/api/admin/authenticator', { method: 'POST', body: { operation: 'activate', appCode } });
-            clearTimeout(timer);
-            hide();
-            await refresh();
-          } catch (error) { toast(error.message, 'err'); }
-        };
-        $('input', mount).focus();
-      },
-    }));
+    const getTeam = tab === 'workspace' ? teamOptions(view, a, confirmChange) : null;
+    if (directInvite) $('[data-staff-add] [name=staff]', view)?.focus({ preventScroll: true });
     $('[data-members-save]', view)?.addEventListener('click', () => {
+      const pendingEmail = $('[data-staff-add] [name=staff]', view);
+      if (pendingEmail.value.trim()) {
+        pendingEmail.form.requestSubmit();
+        if (pendingEmail.value.trim()) return;
+      }
       const { members, profiles } = getTeam();
+      const admins = profiles.filter(row => row.role === 'admin');
+      const staff = profiles.filter(row => row.role === 'staff');
+      const removed = a.google.members.filter(email => !members.includes(email));
+      if (members.length > 50) return toast('Up to 50 members are supported.', 'err');
       confirmChange({
-        title: 'Change Google workspace access?', path: '/api/admin/google-members', method: 'PUT', values: { members, profiles },
+        title: 'Save team access?', path: '/api/admin/google-members', method: 'PUT',
+        fields: `<p>Apply to <strong>${esc(a.company.name)}</strong> only. Each staff member will have a private workspace.</p>
+          ${staff.length ? `<p>Staff (${staff.length}): ${staff.map(member => esc(member.email)).join(', ')}</p>` : ''}
+          ${removed.length ? `<p class="notice">Remove access: ${removed.map(esc).join(', ')}. Business records will be retained.</p>` : ''}
+          ${admins.length ? `<p>Admin: ${admins.map(member => esc(member.email)).join(', ')}</p>` : ''}`,
+        values: { members, profiles, expectedVersion: a.google.version },
         onDone: result => {
           a = result;
           draw();
-          toast('Team access updated');
+          toast('Access saved. Staff workspaces are ready.');
         },
       });
     });
     const form = $('[data-form]', view);
+    if (tab === 'payments') bindPaymentMode(form, a.payment);
     if (form) form.addEventListener('submit', e => {
       e.preventDefault();
       const values = Object.fromEntries(new FormData(form));
       const payments = tab === 'payments';
-      if (payments) values.expectedVersion = a.payment.version;
+      if (payments) {
+        values.expectedVersion = a.payment.version;
+        if (values.qrMode !== a.payment.gateway && values.qrMode === 'upi' && !values.upiId.trim()) {
+          return toast('Enter the receiving UPI ID before switching to direct UPI.', 'err');
+        }
+      }
       if (payments && values.upiId && !/^[a-z0-9._-]{2,64}@[a-z][a-z0-9.-]{1,40}$/i.test(values.upiId.trim())) {
         return toast('UPI ID should look like name@bank', 'err');
       }
       confirmChange({
         title: payments ? 'Save payment settings?' : 'Save business details?',
+        fields: payments ? `<p>New payment requests: <strong>${values.qrMode === 'razorpay' ? 'Razorpay' : values.upiId.trim() ? 'UPI · ' + esc(values.upiId.trim()) : 'No receiving ID'}</strong>. Existing requests will not change.</p>` : '',
         path: payments ? '/api/admin/payment' : '/api/admin/company', method: 'PUT', values,
         onDone: result => {
           a = result;
+          if (!payments) window.dispatchEvent(new Event('quotedesk-workspaces-updated'));
           toast(payments ? 'Payment settings saved' : 'Business details saved. New emails and invoices use them.');
           draw();
         },
       });
     });
-    $('[data-email]', view)?.addEventListener('click', () => confirmChange({
-      title: 'Change admin sign-in email', path: '/api/admin/email',
-      fields: `<p>${a.security.emailOtp ? 'Confirm your current inbox, then the new one. Your saved recovery code will expire.' : 'This changes only the administrator login.'}</p>
-        <label class="f">New admin email<input class="in" type="email" name="next" autocomplete="off" required></label>`,
-      onDone: () => location.reload(),
-    }));
     $('[data-pw]', view)?.addEventListener('click', () => confirmChange({
       title: 'Change password', path: '/api/admin/password',
       fields: `<label class="f">New password<input class="in" type="password" name="next" autocomplete="new-password" minlength="12" maxlength="256" required>
