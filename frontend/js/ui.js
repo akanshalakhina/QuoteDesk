@@ -184,7 +184,24 @@ export function openDialog({ title, body = '', confirm = 'Confirm', cancel = 'Ca
     e.preventDefault();
     const ok = form.querySelector('[data-ok]');
     const err = form.querySelector('[data-err]');
-    ok.disabled = true; err.hidden = true;
+    err.hidden = true;
+    // The form is novalidate for custom styling, so check visible fields here
+    // instead of sending an empty or malformed value to the server.
+    const invalid = [...form.elements].find(el => el.willValidate && el.getClientRects().length && !el.checkValidity());
+    form.querySelectorAll('[aria-invalid="true"]').forEach(el => el.setAttribute('aria-invalid', 'false'));
+    if (invalid) {
+      const label = invalid.closest('label');
+      const name = label?.querySelector('.lbl')?.textContent.trim()
+        || [...(label?.childNodes || [])].filter(n => n.nodeType === 3).map(n => n.textContent).join(' ').trim();
+      const lower = name && /^[A-Z][a-z]/.test(name) ? name[0].toLowerCase() + name.slice(1) : name;
+      err.textContent = invalid.validity.valueMissing && name
+        ? `${invalid.tagName === 'SELECT' ? 'Choose' : 'Enter'} ${lower}.` : invalid.validationMessage;
+      err.hidden = false;
+      invalid.setAttribute('aria-invalid', 'true');
+      invalid.focus();
+      return;
+    }
+    ok.disabled = true;
     try {
       const result = await onSubmit?.(new FormData(form), form);
       if (result !== KEEP_DIALOG_OPEN && form.isConnected) d.close();

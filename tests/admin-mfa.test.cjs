@@ -456,6 +456,27 @@ test('authenticator uses the RFC 6238 device and accepts a time step only once',
   assert.equal((await login()).ok, true);
 });
 
+test('repeated wrong app codes lock sign-in with 429 and Retry-After, even for the right code', async () => {
+  process.env.ADMIN_EMAIL_OTP_ENABLED = 'false';
+  await identity.google(request);
+  await fixture.enroll(request);
+  await request('/api/auth/logout', {});
+  const wrong = () => { const code = nextApp(); return code.slice(0, 5) + String((Number(code[5]) + 1) % 10); };
+  for (let i = 0; i < 5; i++) await request('/api/auth/login', { appCode: wrong() }, 401);
+  assert.match((await request('/api/auth/login', { appCode: wrong() }, 429)).error, /Too many wrong attempts/);
+  const locked = await sendLocal(origin + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'quotedesk', Cookie: [...jar.values()].join('; ') },
+    body: JSON.stringify({ appCode: nextApp() }),
+  });
+  assert.equal(locked.status, 429, 'The correct code stays locked out');
+  const wait = Number(locked.headers.get('retry-after'));
+  assert.ok(wait > 0 && wait <= 15 * 60, `Retry-After should be the seconds left, got ${wait}`);
+  advance(15 * 60000);
+  await identity.google(request);
+  assert.equal((await login()).ok, true, 'Sign-in works again after the lockout');
+});
+
 // Scheduled GETs use a separate server credential. No browser session is sent.
 async function runCron(secret, expected = 200) {
   const answer = await sendLocal(origin + '/api/cron/reminders', {

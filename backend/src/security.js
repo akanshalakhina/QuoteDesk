@@ -137,11 +137,17 @@ function lockedOut(s) {
   const l = s.loginFails;
   return l && l.count >= MAX_FAILS && Date.now() - l.at < LOCK_MIN * 60000;
 }
+// A locked account answers 429 with the seconds left, so clients and monitoring
+// can tell a lockout apart from an ordinary wrong code.
+function lockedError(s) {
+  const left = Math.max(1, Math.ceil((s.loginFails.at + LOCK_MIN * 60000 - Date.now()) / 1000));
+  return Object.assign(bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 429), { retryAfter: left });
+}
 function fail(s, req, why) {
   const l = s.loginFails && Date.now() - s.loginFails.at < LOCK_MIN * 60000 ? s.loginFails : { count: 0 };
   s.loginFails = { count: l.count + 1, at: Date.now() };
   audit('login_failed', why, req);
-  return bad(s.loginFails.count >= MAX_FAILS ? `Too many wrong attempts. Try again in ${LOCK_MIN} minutes.` : 'Verification failed. Please try again.', 401);
+  return s.loginFails.count >= MAX_FAILS ? lockedError(s) : bad('Verification failed. Please try again.', 401);
 }
 
 // Google authenticates an identity; only the owner or explicitly approved staff
@@ -455,7 +461,7 @@ async function verifyEmailOtp(body, req, res) {
 
 function confirmAdministrator(req) {
   if (!sessionOf(req)) throw bad('Please sign in', 401);
-  if (lockedOut(db.principal())) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`);
+  if (lockedOut(db.principal())) throw lockedError(db.principal());
 }
 function requireSecondFactor() {
   if (!db.principal().admin?.authenticator || !authenticator.ready()) throw bad('Set up two-factor authentication first.', 403);
@@ -670,7 +676,7 @@ async function completeLogin(a, req, res) {
 async function login(body, req, res) {
   const a = ownerAccount(req);
   const store = db.principal();
-  if (lockedOut(store)) throw bad(`Too many wrong attempts. Try again in ${LOCK_MIN} minutes.`, 401);
+  if (lockedOut(store)) throw lockedError(store);
   if (!configured() || !a) throw bad('Finish authenticator setup first.', 403);
   const legacy = needsLink(a);
   if (legacy && (typeof body.password !== 'string' || body.password.length > 256 || !checkSecret(body.password, a.passHash))) {

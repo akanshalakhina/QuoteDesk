@@ -1640,6 +1640,7 @@ async function handler(req, res) {
     if (!known) console.error('Request failed; details withheld.');
     if (!res.destroyed && !res.headersSent) {
       const code = known ? e.code : 500;
+      if (code === 429 && Number.isSafeInteger(e.retryAfter)) res.setHeader('Retry-After', String(e.retryAfter));
       const message = known ? e.message : 'Something went wrong on the server';
       // Error handling must finish even if storage cannot flush.
       try {
